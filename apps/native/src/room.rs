@@ -60,7 +60,14 @@ fn revision(db: &Connection) -> Result<i64> {
 }
 fn config(db: &Connection) -> Result<V> {
     let value: String = db.query_row("SELECT value FROM options WHERE id=1", [], |r| r.get(0))?;
-    Ok(serde_json::from_str(&value)?)
+    let mut c: V = serde_json::from_str(&value)?;
+    if c["limits"]["parallel_agents"].is_null() {
+        c["limits"]["parallel_agents"] = json!(3);
+    }
+    if c["limits"]["project_seconds"].is_null() {
+        c["limits"]["project_seconds"] = json!(0);
+    }
+    Ok(c)
 }
 fn save(db: &Connection, c: &V) -> Result<()> {
     db.execute("UPDATE options SET value=?1 WHERE id=1", [c.to_string()])?;
@@ -74,7 +81,7 @@ fn profile(who: &str) -> V {
 }
 fn defaults() -> V {
     let mut v = json!({"lead":"codex","backup":"opus","channel":"general","agents":{},"goal":null,
-        "limits":{"ready_task_wakes":1,"agent_turns":6,"input_chars":48000,"turn_seconds":600},
+        "limits":{"ready_task_wakes":1,"agent_turns":6,"input_chars":48000,"turn_seconds":600,"parallel_agents":3,"project_seconds":0},
         "audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"remaining":8,"next":0}});
     for k in providers::NAMES {
         v["agents"][k] = profile(k);
@@ -361,6 +368,13 @@ impl Room {
             self.project(op, b)?;
             return Ok(String::new());
         }
+        if action == "control" && op == "goal" && b["action"] == "start" && b["folder"].is_string() {
+            let root = self.repository()?;
+            ensure!(
+                b["folder"] == root && Path::new(&root).is_absolute() && Path::new(&root).is_dir(),
+                "Link this project folder first"
+            );
+        }
         let tx = self
             .data
             .db
@@ -588,6 +602,129 @@ impl Link {
         Ok(false)
     }
 }
+// One SQLite writer claims and commits turns. Each in-flight CLI owns its
+// cancellation flag. A disconnected provider cannot disconnect its peers.
+struct Flight {
+    key: String,
+    stop: Arc<AtomicBool>,
+    rx: Receiver<Result<V>>,
+    started: std::time::Instant,
+    timeout: Duration,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Flight {
+    fn launch(frame: V, folder: Option<PathBuf>, seconds: u64) -> Result<Self> {
+        let timeout = if seconds == 0 { Duration::MAX } else { Duration::from_secs(seconds) };
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let key = text(&frame,"key").to_owned();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new().name("project-turn".into()).spawn(move || {
+            let result = if frame["provider"] == "local" {
+                providers::local_turn(&frame, &flag)
+            } else {
+                providers::on_this_pc(&frame, &flag, folder.as_deref(), timeout)
+            };
+            let _ = tx.send(result);
+        })?;
+        Ok(Self {key, stop, rx, started:std::time::Instant::now(), timeout})
+    }
+}
+
+struct LocalTeam {
+    folder: Option<String>,
+    active: Vec<Flight>,
+    used: u64,
+    standby: bool,
+    next_poll: std::time::Instant,
+}
+
+impl LocalTeam {
+    fn connect(room: &Room, body: &V) -> Result<Self> {
+        let folder = body["folder"].as_str().map(str::to_owned);
+        if let Some(path) = &folder {
+            ensure!(room.repository()? == *path && Path::new(path).is_absolute() && Path::new(path).is_dir(),
+                "Choose the current project folder");
+            ensure!(config(&room.data.db)?["goal"]["folder"] == *path, "The goal belongs to another folder");
+        }
+        Ok(Self {folder,active:Vec::new(),used:0,standby:body["standby"] == true,next_poll:std::time::Instant::now()})
+    }
+
+    fn receipt(&self) -> V {
+        let status = if self.active.is_empty() {
+            "Listening for ready work".to_owned()
+        } else {
+            format!("{} active locally", self.active.len())
+        };
+        json!({"connected":true,"status":status,"used":self.used,"folder":self.folder})
+    }
+
+    fn tick(&mut self, room: &mut Room) -> Result<bool> {
+        if self.next_poll > std::time::Instant::now() {
+            return Ok(false);
+        }
+        let db = &mut room.data.db;
+        let mut i = 0;
+        while i < self.active.len() {
+            let job = &self.active[i];
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE token=?1 AND state='running')",[&job.key],|r|r.get::<_,bool>(0))? {
+                self.active.swap_remove(i);
+                continue;
+            }
+            let outcome = match job.rx.try_recv() {
+                Ok(result) => result.and_then(|v| scheduler::finish(db,&job.key,&v)),
+                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("Provider disconnected")),
+                Err(mpsc::TryRecvError::Empty) if job.started.elapsed() >= job.timeout => Err(anyhow::anyhow!("Turn timed out")),
+                Err(mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if let Err(e) = outcome {
+                scheduler::failure(db,&job.key,&format!("{e:#}"))?;
+            }
+            self.active.swap_remove(i);
+        }
+        let c = config(db)?;
+        let parallel = c["limits"]["parallel_agents"].as_u64().unwrap_or(3).clamp(1,32) as usize;
+        while self.active.len() < parallel {
+            let before = revision(db)?;
+            let Some(frame) = scheduler::claim_for(db,self.used,self.folder.as_deref())? else {
+                if revision(db)? != before {
+                    continue;
+                }
+                break;
+            };
+            let project = frame["project"] == true;
+            let dir = if project {self.folder.as_deref().map(PathBuf::from)} else {None};
+            let limit = if project {"project_seconds"} else {"turn_seconds"};
+            let seconds = c["limits"][limit].as_u64().unwrap_or(600);
+            let key = text(&frame,"key").to_owned();
+            self.used += 1;
+            match Flight::launch(frame,dir,seconds) {
+                Ok(turn) => self.active.push(turn),
+                Err(e) => scheduler::failure(db,&key,&format!("{e:#}"))?,
+            }
+        }
+        if !self.active.is_empty() {
+            self.next_poll = std::time::Instant::now() + Duration::from_millis(120);
+            return Ok(false);
+        }
+        let future: Option<i64> = db.query_row("SELECT min(due-unixepoch()) FROM jobs WHERE state='queued' AND due>unixepoch() AND (phase!='project' OR json_extract(info,'$.folder')=?1)",[self.folder.as_deref()],|r|r.get(0))?;
+        let checkins = c["audit"]["enabled"] == true && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued' AND phase='delegate' AND json_extract(info,'$.automatic')=1)",
+            [], |r|r.get::<_,bool>(0))?;
+        self.next_poll = std::time::Instant::now() + Duration::from_secs(future.unwrap_or(30).clamp(1,30) as u64);
+        Ok(!self.standby && future.is_none() && !checkins)
+    }
+}
+
 pub(crate) fn run(
     root: PathBuf,
     create: bool,
@@ -596,6 +733,7 @@ pub(crate) fn run(
 ) -> Result<()> {
     let mut room = Room::open(root, create)?;
     let mut worker: Option<Link> = None;
+    let mut local: Option<LocalTeam> = None;
     let mut checking: Option<checks::Pending> = None;
     let mut lab: Option<super::team::Run> = None;
     let mut refresh = true;
@@ -622,6 +760,24 @@ pub(crate) fn run(
             refresh |= scheduler::checkin(&mut room.data.db)?;
             next_check = std::time::Instant::now() + Duration::from_secs(30);
         }
+        if let Some(team) = local.as_mut() {
+            let before = (team.used, team.active.len());
+            match team.tick(&mut room) {
+                Ok(true) => {
+                    status = format!("Local queue finished • {} turns",team.used);
+                    local = None;
+                    refresh = true;
+                }
+                Ok(false) => refresh |= before != (team.used, team.active.len()),
+                Err(e) => {
+                    status = format!("Local queue interrupted. {e:#}");
+                    scheduler::interrupt(&room.data.db,"",&status)?;
+                    local = None;
+                    publish(json!({"type":"room_error","text":status}))?;
+                    refresh = true;
+                }
+            }
+        }
         if let Some(link) = worker.as_mut() {
             let before = link.status.clone();
             match link.tick(&mut room) {
@@ -647,6 +803,7 @@ pub(crate) fn run(
             let state = worker
                 .as_ref()
                 .map(Link::receipt)
+                .or_else(|| local.as_ref().map(LocalTeam::receipt))
                 .unwrap_or_else(|| json!({"status":status}));
             room.present(publish, state)?;
             seen = rev;
@@ -654,6 +811,8 @@ pub(crate) fn run(
         }
         let wait = if lab.is_some() || checking.is_some() {
             Duration::from_millis(120)
+        } else if let Some(team) = &local {
+            team.next_poll.min(next_check).saturating_duration_since(std::time::Instant::now())
         } else if let Some(link) = &worker {
             link.next_poll
                 .saturating_duration_since(std::time::Instant::now())
@@ -697,6 +856,7 @@ pub(crate) fn run(
                             lab.is_none()
                                 && checking.is_none()
                                 && worker.is_none()
+                                && local.is_none()
                                 && paused(&room.data.db)?,
                             "Stop the team before copying a room"
                         );
@@ -744,6 +904,7 @@ pub(crate) fn run(
                 ensure!(
                     lab.is_none()
                         && worker.is_none()
+                        && local.is_none()
                         && input["room"] == room.id
                         && input["stream"] == room.stream
                         && input["rev"] == rev,
@@ -791,7 +952,7 @@ pub(crate) fn run(
                     "Stale project"
                 );
                 ensure!(
-                    worker.is_none() && !paused(&room.data.db)?,
+                    local.is_none() && worker.is_none() && !paused(&room.data.db)?,
                     "Resume the room or disconnect the current worker first"
                 );
                 let standby = input["body"]["standby"] == true;
@@ -804,17 +965,27 @@ pub(crate) fn run(
                         )?,
                     "Mark work ready before connecting"
                 );
-                worker = Some(Link::begin(
-                    input["body"]["paired"] == true,
-                    standby,
-                    input["body"]["invite"].as_str().map(str::to_owned),
-                )?);
+                if input["body"]["paired"] == true || input["body"]["invite"].is_string() {
+                    worker = Some(Link::begin(
+                        input["body"]["paired"] == true,
+                        standby,
+                        input["body"]["invite"].as_str().map(str::to_owned),
+                    )?);
+                } else {
+                    local = Some(LocalTeam::connect(&room,&input["body"])?);
+                }
                 return Ok(String::new());
             }
             if a == "control" && op == "project_switch" {
-                ensure!(worker.is_none(), "Stop first");
+                ensure!(worker.is_none() && local.is_none(), "Stop first");
+            }
+            if a == "control" && op == "repository" && local.as_ref().is_some_and(|t|t.folder.is_some()) {
+                ensure!(input["body"]["forget"] == true,"Stop the folder session before switching repositories");
             }
             let id = room.command(&input)?;
+            if let Some(team) = local.as_mut() {
+                team.next_poll = std::time::Instant::now();
+            }
             if a == "control" && matches!(op, "project_switch" | "lead") {
                 next_check = std::time::Instant::now();
             }
@@ -840,6 +1011,7 @@ pub(crate) fn run(
                                 .unwrap_or(true)
                     })
             {
+                local = None;
                 worker = None;
                 status = "Stopped".into();
             }

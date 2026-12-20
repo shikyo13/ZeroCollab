@@ -335,7 +335,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 let n = v.as_i64().context("Expected a number")?;
                 ensure!(
                     match k.as_str() {
-                        "agent_turns" => (1..=12).contains(&n),
+                        "agent_turns" => (1..=1000000).contains(&n),
+                        "parallel_agents" => (1..=32).contains(&n),
+                        "project_seconds" => (0..=i64::from(u32::MAX)).contains(&n),
                         "input_chars" => (4000..=192000).contains(&n),
                         "turn_seconds" => (10..=600).contains(&n),
                         "ready_task_wakes" => n == 0 || n == 1,
@@ -357,6 +359,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             label(name)?;
             let engine = text(b, "engine");
             let mut member = profile(engine);
+            if !text(b, "model").is_empty() {
+                member["model"] = b["model"].clone();
+            }
             if engine == "local" {
                 member["port"] = b["port"].clone();
                 member["model"] = b["model"].clone();
@@ -528,26 +533,33 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 let who = text(b, "owner");
                 agents(c, who)?;
                 let task = create(db, msg, msg, who)?;
-                let budget = b["max_rounds"].as_i64().unwrap_or(6);
-                ensure!((1..=100).contains(&budget), "Choose a bounded goal");
-                c["goal"] = json!({"id":task,"owner":who,"text":msg,"status":"active","rounds":0,"max_rounds":budget});
-                scheduler::enqueue(
-                    db,
-                    c,
-                    &task,
-                    who,
-                    (
-                        if budget < 3 { "answer" } else { "delegate" },
-                        "Goal started",
-                    ),
-                    0,
-                    &json!({}),
-                )?;
+                let project = b["folder"].is_string();
+                let budget = b["max_rounds"].as_i64().unwrap_or(if project { 0 } else { 6 });
+                ensure!(budget > 0 || project && budget == 0, "Choose a valid turn count");
+                let phase = if project {
+                    ensure!(c["agents"][who]["engine"] != "local", "Choose a teammate with project tools");
+                    "project"
+                } else if budget < 3 {
+                    "answer"
+                } else {
+                    "delegate"
+                };
+                c["goal"] = json!({"id":task,"owner":who,"text":msg,"status":"active","rounds":0,"max_rounds":budget,"folder":b["folder"]});
+                scheduler::enqueue(db, c, &task, who, (phase, "Goal started"), 0, &json!({"folder":b["folder"]}))?;
             } else {
                 ensure!(
                     b["goal_id"] == c["goal"]["id"] && b["goal_id"].is_string(),
                     "Stale goal"
                 );
+                let task = text(b, "goal_id");
+                if action == "steer" {
+                    let note = text(b, "evidence").trim();
+                    ensure!(!note.is_empty() && note.len() <= 32768, "Enter the new direction");
+                    ensure!(db.execute("UPDATE jobs SET due=unixepoch() WHERE task=?1 AND phase='project'", [task])? == 1, "No active project goal");
+                    c["goal"]["direction"] = json!(note);
+                    c["goal"]["direction_id"] = json!(activity(db,task,"user","steer",note)?);
+                    return Ok(());
+                }
                 let state = match action {
                     "pause" => "paused",
                     "resume" => "active",
@@ -555,7 +567,6 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     "block" => "blocked",
                     _ => bail!("Unsupported goal action"),
                 };
-                let task = text(b, "goal_id");
                 ensure!(
                     !db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND state='running')",
@@ -569,13 +580,36 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 }
                 if action == "complete" {
                     cancel_pending(db, task)?;
+                } else if action == "resume" {
+                    db.execute("UPDATE jobs SET state='queued',due=unixepoch() WHERE task=?1 AND state='blocked'",[task])?;
                 }
                 c["goal"]["status"] = json!(state);
                 c["goal"]["evidence"] = b["evidence"].clone();
             }
         }
         "retry" => {
-            ensure!(db.execute("UPDATE jobs SET state='queued',due=unixepoch(),token='' WHERE task=?1 AND state IN ('interrupted','failed')",[id])?==1,"Only interrupted or failed work can be retried");
+            let (state, raw): (String, String) = db.query_row(
+                "SELECT state,info FROM jobs WHERE task=?1 AND state IN ('interrupted','failed','blocked','budget')",
+                [id],|r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional()?.context("Choose a held turn")?;
+            let mut info: V = serde_json::from_str(&raw)?;
+            if state == "budget" {
+                let add = c["limits"]["agent_turns"].as_u64().unwrap_or(6);
+                info["limit"] = json!(info["step"].as_u64().unwrap_or(0) + add);
+                info["extended"] = json!(true);
+                if c["goal"]["id"] == id {
+                    c["goal"]["max_rounds"] = info["limit"].clone();
+                }
+            }
+            if info["folder"].is_string() {
+                info["unavailable"] = json!([]);
+                info["repair"] = json!(false);
+                info["recovery"] = json!("Inspect current files and existing jobs before continuing. Do not repeat completed work.");
+            }
+            if c["goal"]["id"] == id && c["goal"]["status"] == "blocked" {
+                c["goal"]["status"] = json!("active");
+            }
+            db.execute("UPDATE jobs SET state='queued',due=unixepoch(),token='',info=?2 WHERE task=?1",params![id,info.to_string()])?;
         }
         "drop_job" => {
             ensure!(
@@ -587,6 +621,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 "End the discussion from Chat to preserve missing opinions"
             );
             ensure!(cancel_pending(db, id)?, "Stop the running turn first");
+            if c["goal"]["id"] == id {
+                c["goal"]["status"] = json!("withdrawn");
+            }
             db.execute(
                 "UPDATE work SET status='open' WHERE id=?1 AND status IN ('working','blocked')",
                 [id],

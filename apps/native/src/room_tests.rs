@@ -34,6 +34,134 @@ fn call(room: &mut Room, n: u64, engine: &str) -> V {
 fn deliver(room: &mut Room, f: &V, word: &str, to: &str) -> Result<()> {
     finish(&mut room.data.db, text(f, "key"), &reply(f, word, to))
 }
+fn start_project(room: &mut Room, folder: &str, brief: &str, rounds: u64) -> Result<String> {
+    control(room, "repository", json!({"path":folder}))?;
+    control(room, "goal", json!({"action":"start","folder":folder,"owner":"codex","text":brief,"max_rounds":rounds}))?;
+    send(room, json!({"action":"resume"}))?;
+    Ok(text(&config(&room.data.db)?["goal"],"id").to_owned())
+}
+
+#[test]
+fn project_handoff_recovery_steering_and_more_than_24_turns() -> Result<()> {
+    let (dir,mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = start_project(&mut room,folder,"Track an experiment",0)?;
+    assert!(claim(&mut room.data.db,0)?.is_none());
+    assert!(scheduler::claim_for(&mut room.data.db,0,Some("elsewhere"))?.is_none());
+    let next = |r:&mut Room,seq| scheduler::claim_for(&mut r.data.db,seq,Some(folder))?.context("missing work");
+    let first = next(&mut room,0)?;
+    assert_eq!(first["project"],true);
+    deliver(&mut room,&first,"handoff","gemini")?;
+    let root = room.root.clone();
+    drop(room);
+    let mut room = Room::open(root,false)?;
+    let second = next(&mut room,1)?;
+    assert_eq!(second["provider"],"gemini");
+    assert!(text(&second,"prompt").contains("Result of handoff for gemini"));
+    scheduler::failure(&mut room.data.db,text(&second,"key"),"synthetic provider outage")?;
+    assert!(deliver(&mut room,&second,"finish","").is_err());
+    let recovered = next(&mut room,2)?;
+    assert_ne!(recovered["provider"],"gemini");
+    assert!(text(&recovered,"prompt").contains("synthetic provider outage"));
+    control(&mut room,"goal",json!({"action":"steer","goal_id":id,"evidence":"measure the tail"}))?;
+    deliver(&mut room,&recovered,"finish","")?;
+    for seq in 3..30 {
+        let turn = next(&mut room,seq)?;
+        assert!(text(&turn,"prompt").contains("measure the tail"));
+        deliver(&mut room,&turn,"continue","")?;
+    }
+    let last = next(&mut room,30)?;
+    deliver(&mut room,&last,"finish","")?;
+    assert_eq!(config(&room.data.db)?["goal"]["status"],"review");
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM receipts WHERE task=?1",[id],|r|r.get::<_,i64>(0))?,30);
+    assert!(scheduler::claim_for(&mut room.data.db,31,Some(folder))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn local_claims_are_parallel_and_failed_jobs_do_not_strand_peers() -> Result<()> {
+    let (_t,mut room) = home();
+    for name in ["codex","codex","gemini","opus"] {
+        send(&mut room,json!({"action":"message","route":name,"update":"Check this","channel":"general"}))?;
+    }
+    send(&mut room,json!({"action":"resume"}))?;
+    let frames = (0..3).map(|n| claim(&mut room.data.db,n)?.context("missing concurrent turn")).collect::<Result<Vec<_>>>()?;
+    let engines: BTreeSet<_> = frames.iter().map(|f|text(f,"provider")).collect();
+    assert_eq!(engines.len(),3);
+    assert!(claim(&mut room.data.db,3)?.is_none());
+    for f in frames {
+        if f["provider"]=="codex" {
+            scheduler::failure(&mut room.data.db,text(&f,"key"),"synthetic outage")?;
+        } else {
+            deliver(&mut room,&f,"answer","")?;
+        }
+    }
+    let mut pool = LocalTeam::connect(&room,&json!({"standby":true}))?;
+    pool.used = 25;
+    let remaining = call(&mut room,25,"codex");
+    deliver(&mut room,&remaining,"answer","")?;
+    assert!(!pool.tick(&mut room)?);
+    assert_eq!(pool.receipt()["used"],25);
+    Ok(())
+}
+
+#[test]
+fn continue_at_a_checkpoint_keeps_the_same_run_and_defers_without_polling_a_model() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = start_project(&mut room,folder,"Watch the job",1)?;
+    let mut pool = LocalTeam::connect(&room,&json!({"folder":folder}))?;
+    let f = scheduler::claim_for(&mut room.data.db,0,Some(folder))?.unwrap();
+    let mut later = reply(&f,"handoff","opus");
+    later["report"]["wait_seconds"] = json!(86400);
+    finish(&mut room.data.db,text(&f,"key"),&later)?;
+    assert!(!pool.tick(&mut room)?);
+    assert!(pool.active.is_empty());
+    room.data.db.execute("UPDATE jobs SET due=0",[])?;
+    assert!(scheduler::claim_for(&mut room.data.db,1,Some(folder))?.is_none());
+    control(&mut room,"retry",json!({"task_id":id}))?;
+    let f = scheduler::claim_for(&mut room.data.db,1,Some(folder))?.unwrap();
+    assert_eq!(f["provider"],"opus");
+    assert!(text(&f,"prompt").contains("Result of handoff for opus"));
+    deliver(&mut room,&f,"block","")?;
+    control(&mut room,"goal",json!({"action":"resume","goal_id":id}))?;
+    let f = scheduler::claim_for(&mut room.data.db,2,Some(folder))?.unwrap();
+    deliver(&mut room,&f,"finish","")?;
+    assert_eq!(room.data.db.query_row("SELECT count(DISTINCT run) FROM receipts",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses the three signed-in local CLIs in a disposable project"]
+fn signed_in_project_handoff() -> Result<()> {
+    let (_room_dir,mut room) = home();
+    let dir = tempfile::tempdir()?;
+    let marker = tempfile::Builder::new().prefix("sample-").tempdir_in(dir.path())?;
+    let stem = marker.path().file_name().unwrap().to_str().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    start_project(&mut room, folder,
+        "Isolated local tooling check. Each participant must use their own local tool to list the current folder (including directories, e.g. PowerShell Get-ChildItem -Directory). Report the exact name of the sample- subdirectory in text. Codex, use decision handoff to gemini. Gemini, independently verify it, then handoff to opus. Opus, verify it and finish. No other tasks, network, delegation or file changes.",3)?;
+    let mut team = LocalTeam::connect(&room,&json!({"folder":folder}))?;
+    loop {
+        if team.tick(&mut room)? {break;}
+        if let Some(job) = team.active.first() {
+            // Wake on receipt without polling a CLI or replaying it.
+            let answer = job.rx.recv_timeout(Duration::from_secs(240))??;
+            let rep = &answer["report"];
+            eprintln!("provider={} requested={} reported={} tools={} decision={}",
+                answer["provider"],answer["model"],answer["reported_model"],answer["tools"],rep["decision"]);
+            ensure!(text(rep,"text").contains(stem),"Missing project observation");
+            ensure!(answer["tools"].as_array().is_some_and(|t|!t.is_empty()),"No reported tool use");
+            scheduler::finish(&mut room.data.db,&job.key,&answer)?;
+            team.active.remove(0);
+        }
+        team.next_poll=std::time::Instant::now();
+    }
+    assert_eq!(config(&room.data.db)?["goal"]["status"],"review");
+    assert_eq!(room.data.db.query_row("SELECT count(DISTINCT actor) FROM receipts",[],|r|r.get::<_,i64>(0))?,3);
+    Ok(())
+}
+
 #[test]
 fn approved_plugin_only_reaches_matching_agent_and_turn() {
     let (dir, mut r) = home();

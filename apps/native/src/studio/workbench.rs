@@ -243,6 +243,9 @@ impl Studio {
         let paused = self.runtime["paused"] != false;
         let jobs = items(&self.runtime, "jobs");
         let count = jobs.iter().filter(|j| j["state"] == "queued").count();
+        let project = jobs.iter().any(|j| j["phase"] == "project" && j["state"] == "queued");
+        let folder = field(&self.runtime["goal"],"folder").to_owned();
+        let linked = folder == field(&self.settings,"repository") && !folder.is_empty();
         let needs = jobs
             .iter()
             .filter(|j| !matches!(field(j, "state"), "queued" | "running"))
@@ -284,7 +287,7 @@ impl Studio {
                 });
             }
             if !waiting {
-                ui.checkbox(&mut self.desk.standby,"Stay available for 20 minutes after the last turn").on_hover_text("New eligible work starts automatically. Waiting sends no prompts. Stop all ends the session.");
+                ui.checkbox(&mut self.desk.standby,"Stay available for new work").on_hover_text("Local sessions listen until Stop all or exit. Idle time sends no prompts. Paired sessions have a 20 minute idle limit.");
                 if paused {
                     ui.horizontal_wrapped(|ui|{
                         if primary(ui,p,"Resume project",true){self.change(json!({"action":"resume"}));}
@@ -296,14 +299,22 @@ impl Studio {
                     ui.label("Run here or pair with a signed-in host. Local models always run on this PC.");
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, p, "Run locally", can) {
+                    if project {
+                        ui.label(format!("Project tools • {folder}"));
+                        if primary(ui,p,"Run in folder",can && linked) {
+                            self.control("connect","",json!({"standby":self.desk.standby,"folder":folder}));
+                        }
+                        if !linked {
+                            ui.label("Link the original folder to resume.");
+                        }
+                    } else if primary(ui, p, "Run locally", can) {
                         self.control(
                             "connect",
                             "",
                             json!({"paired":false,"standby":self.desk.standby}),
                         );
                     }
-                    if cfg!(windows)
+                    if !project && cfg!(windows)
                         && ui
                             .add_enabled(can, Button::new("Pair room"))
                             .on_hover_text(
@@ -317,12 +328,9 @@ impl Studio {
                             json!({"paired":true,"standby":self.desk.standby}),
                         );
                     }
-                    ui.small(if self.desk.standby {
-                        "Up to 24 calls, including newly queued work."
-                    } else {
-                        "Ends when idle or after 24 provider calls."
-                    });
+                    ui.small("Local work has no session call limit. Paired workers accept up to 24 calls per invitation.");
                 });
+                if project { return; }
                 ui.collapsing("Network worker",|ui|{
                     ui.small("Run zc-provider.exe --serve-room PRIVATE_IP:0 on the signed-in PC. Paste its one-use invitation below within 3 minutes. Only connect to a worker you trust with these tasks and files.");
                     let label=ui.label("Worker invitation");
@@ -348,7 +356,7 @@ impl Studio {
         for j in jobs {
             let state = field(j, "state");
             let id = field(j, "task_id");
-            let held = matches!(state, "failed" | "interrupted");
+            let held = matches!(state, "failed" | "interrupted" | "budget" | "blocked");
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
@@ -370,6 +378,7 @@ impl Studio {
                 });
                 let actor = field(j, "agent");
                 let role = match field(j, "phase") {
+                    "project" => "Work in the linked project folder",
                     "delegate" => "Choose an editor and agree on a check",
                     "deliver" => "Prepare the solution",
                     "correct" => "Address review feedback",
@@ -394,7 +403,7 @@ impl Studio {
                         }
                     });
                 }
-                if held || state == "blocked" {
+                if held {
                     ui.colored_label(p.stages[2], field(j, "reason"));
                 }
                 if let Some(wait) = j["remaining"].as_i64().filter(|x| *x > 0) {
@@ -403,7 +412,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     if held
                         && ui
-                            .button("Retry this turn")
+                            .button(if state == "budget" { "Continue from checkpoint" } else { "Retry this turn" })
                             .on_hover_text(
                                 "The provider may have charged for the previous attempt.",
                             )
@@ -507,9 +516,14 @@ impl Studio {
             let providers=["codex","opus","gemini","local"];
             if !exists{
                 ui.horizontal_wrapped(|ui|{
-                    for (i,k) in ["Astra 6.3","Opus 5.5","Gemini Neon","Local model"].into_iter().enumerate(){ui.selectable_value(&mut self.desk.engine,i,k);}
+                    for (i,k) in ["Astra 6.3","Opus 5.5","Gemini Neon","Local model"].into_iter().enumerate(){
+                        if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();}
+                    }
                 });
-                if providers[self.desk.engine]=="local" {
+                if providers[self.desk.engine]!="local" {
+                    let label=ui.label("Provider model ID (optional, local sessions)");
+                    ui.add(TextEdit::singleline(&mut self.desk.local_model).char_limit(192).hint_text("Blank uses the default above").desired_width(320.)).labelled_by(label.id);
+                } else {
                     ui.small("Use a trusted OpenAI-compatible chat server on this PC. Even when paired, this teammate receives project context here. It must return structured JSON.");
                     ui.horizontal_wrapped(|ui|{
                         let port=ui.label("Local port");
@@ -639,11 +653,15 @@ impl Studio {
                         if field(&r["reply"], "reported_model").is_empty() {
                             format!("{model} (requested only)")
                         } else {
-                            format!("{model} (reported)")
+                            format!("{} (reported) • {model} requested",field(&r["reply"],"reported_model"))
                         },
                         r["bytes"],
                         r["reply"]["ms"]
                     ));
+                    let tools = items(&r["reply"],"tools").iter().filter_map(V::as_str).collect::<Vec<_>>();
+                    if !tools.is_empty() {
+                        ui.small(format!("Tool activity • {}",tools.join(", ")));
+                    }
                     for skill in items(r, "skills") {
                         ui.small(format!(
                             "Skill  ·  {} v{}  ·  {}",

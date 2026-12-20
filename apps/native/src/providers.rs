@@ -1,5 +1,5 @@
-//! Subscription adapters. The worker accepts data, never executables, paths,
-//! shell fragments, environment overrides, model overrides or tool grants.
+//! Only the local room owner can supply a working directory. The paired
+//! protocol cannot grant tools, select a path or override a model.
 use crate::runner;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
@@ -32,7 +32,17 @@ pub fn field<'a>(v: &'a V, k: &str) -> Result<&'a str> {
 pub(crate) fn profile_model(profile: &V) -> Result<&str> {
     let engine = field(profile, "engine")?;
     if engine != "local" {
-        return model(engine);
+        let default = model(engine)?;
+        let Some(name) = profile["model"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(default);
+        };
+        ensure!(
+            name.len() <= 192
+                && name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)),
+            "Use the model ID shown by the provider"
+        );
+        return Ok(name);
     }
     let id = field(profile, "model")?;
     ensure!(
@@ -258,12 +268,69 @@ fn allowed(key: &str) -> bool {
     )
 }
 
-fn command(who: &str, prompt: &str) -> Result<(Command, Vec<u8>)> {
+fn command(who: &str, name: &str, prompt: &str, project: bool) -> Result<(Command, Vec<u8>)> {
     let mut cmd = Command::new(executable(who)?);
     cmd.env_clear()
         .envs(env::vars_os().filter(|(k, _)| allowed(&k.to_string_lossy().to_ascii_uppercase())));
-    let name = model(who)?;
     let mut body = match who {
+        "codex" if project => {
+            cmd.args([
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--json",
+                "--color",
+                "never",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "-c",
+                r#"web_search="live""#,
+                "-c",
+                r#"model_reasoning_effort="high""#,
+                "--model",
+                name,
+                "-",
+            ]);
+            prompt.as_bytes().to_vec()
+        }
+        "opus" if project => {
+            cmd.args([
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch",
+                "--model",
+                name,
+                "--effort",
+                "high",
+            ]);
+            prompt.as_bytes().to_vec()
+        }
+        "gemini" if project => {
+            cmd.args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "accept-edits",
+                "--settings",
+                r#"{"permissions":{"allow":["command(*)","read_file(*)","write_file(*)","read_url(*)","mcp(*)"]}}"#,
+                "--disable-slash-commands",
+                "--effort",
+                "high",
+                "--model",
+                name,
+            ]);
+            serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))?
+        }
         "codex" => {
             cmd.args([
                 "exec",
@@ -380,7 +447,13 @@ fn explain(bytes: &[u8]) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn parse(who: &str, bytes: &[u8]) -> Result<V> {
+    parse_turn(who, model(who)?, bytes, false)
+}
+
+fn parse_turn(who: &str, requested: &str, bytes: &[u8], project: bool) -> Result<V> {
+    let mut tools = std::collections::BTreeSet::new();
     let mut text = String::new();
     let mut session = String::new();
     let mut actual = String::new();
@@ -401,7 +474,7 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
             );
             if let Some(id) = v["model"].as_str().or_else(|| v["turn"]["model"].as_str()) {
                 ensure!(
-                    id.eq_ignore_ascii_case(model(who)?),
+                    id.eq_ignore_ascii_case(requested),
                     "Unexpected Codex model"
                 );
                 actual = id.to_string();
@@ -419,6 +492,9 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
                             code_messages += 1;
                         }
                         "agent_message" | "reasoning" => {}
+                        kind if project => {
+                            tools.insert(item["tool"].as_str().unwrap_or(kind).to_owned());
+                        }
                         _ => bail!("Unexpected Codex tool activity"),
                     }
                 }
@@ -435,15 +511,12 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
                     actual = field(&v, "model")?.into();
                 }
                 "assistant" => {
-                    ensure!(
-                        v["message"]["content"]
-                            .as_array()
-                            .is_none_or(|a| a.iter().all(|e| !matches!(
-                                e["type"].as_str(),
-                                Some("tool_use" | "server_tool_use")
-                            ))),
-                        "Unexpected Opus tool activity"
-                    );
+                    for item in v["message"]["content"].as_array().into_iter().flatten() {
+                        if matches!(item["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                            ensure!(project, "Unexpected Opus tool activity");
+                            tools.insert(item["name"].as_str().unwrap_or("tool").to_owned());
+                        }
+                    }
                     if let Some(m) = v["message"]["model"].as_str() {
                         actual = m.to_owned();
                     }
@@ -468,10 +541,10 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
                 }
                 "step_update" => {
                     let step = &v["step_update"];
-                    ensure!(
-                        step["step_type"] != "tool",
-                        "Unexpected Gemini tool activity"
-                    );
+                    if step["step_type"] == "tool" {
+                        ensure!(project, "Unexpected Gemini tool activity");
+                        tools.insert(step["tool_name"].as_str().unwrap_or("tool").to_owned());
+                    }
                     if step["step_type"] == "agent_response"
                         && let Some(delta) = step["text_delta"].as_str()
                     {
@@ -500,13 +573,12 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
         done && !session.is_empty() && !text.trim().is_empty(),
         "Incomplete provider stream"
     );
-    let requested = model(who)?;
     if who == "codex" {
         ensure!(code_messages != 0, "Missing Codex message");
     } else {
         ensure!(
             actual.eq_ignore_ascii_case(requested)
-                || (who == "opus" && actual.starts_with("claude-opus-5-5-")),
+                || (who == "opus" && actual.starts_with(&format!("{requested}-"))),
             "Unexpected {who} model: {}",
             actual.chars().take(70).collect::<String>()
         );
@@ -524,8 +596,20 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
     } else {
         text
     };
-    ensure!(text.len() <= 48000, "Team answer too large");
-    let report: V = serde_json::from_str(text).context("Expected a structured handoff")?;
+    let report: V = if project {
+        // Preserve a usable answer even when a CLI adds prose around its JSON.
+        serde_json::from_str::<V>(text)
+            .ok()
+            .or_else(|| {
+                let start = text.find('{')?;
+                serde_json::from_str(text.get(start..=text.rfind('}')?)?).ok()
+            })
+            .filter(|v| v["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| json!({"decision":"note","text":text}))
+    } else {
+        ensure!(text.len() <= 48000, "Team answer too large");
+        serde_json::from_str(text).context("Expected a structured handoff")?
+    };
     let counters = usage.as_object().map(|u| {
         u.iter()
             .filter(|(k, v)| v.is_number() && k.len() < 48)
@@ -533,19 +617,31 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
             .collect::<serde_json::Map<_, _>>()
     });
     Ok(
-        json!({"provider":who,"model":requested,"reported_model":actual,"report":report,"usage":counters,
+        json!({"provider":who,"model":requested,"reported_model":actual,"report":report,"usage":counters,"tools":tools,
         "session_hash":format!("{:x}",Sha256::digest(&session)),"stream_hash":format!("{:x}",Sha256::digest(bytes))}),
     )
 }
 
 pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
+    ensure!(
+        frame["model"] == model(field(frame, "provider")?)?,
+        "The paired app and worker disagree on the model. Update both."
+    );
+    on_this_pc(frame, stop, None, TURN)
+}
+
+pub(crate) fn on_this_pc(
+    frame: &V,
+    stop: &AtomicBool,
+    folder: Option<&std::path::Path>,
+    timeout: Duration,
+) -> Result<V> {
     let who = field(frame, "provider")?;
     let prompt = field(frame, "prompt")?;
     let key = field(frame, "key")?;
-    ensure!(
-        frame["version"] == 2 && frame["model"] == model(who)?,
-        "The paired app and worker disagree on the model. Update both."
-    );
+    let profile = json!({"engine":who,"model":frame["model"]});
+    let requested = profile_model(&profile)?;
+    ensure!(frame["version"] == 2, "Unknown request format");
     ensure!(
         key.len() == 32
             && key.bytes().all(|x| x.is_ascii_hexdigit())
@@ -554,8 +650,12 @@ pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
         "Invalid team request"
     );
     let start = Instant::now();
-    let (cmd, body) = command(who, prompt)?;
-    let result = runner::run(cmd, body, stop, TURN)?;
+    let (cmd, body) = command(who, requested, prompt, folder.is_some())?;
+    let result = if let Some(dir) = folder {
+        runner::run_in(cmd, body, stop, timeout, dir)?
+    } else {
+        runner::run(cmd, body, stop, timeout)?
+    };
     ensure!(
         result.status.success(),
         "{who} exited {}. {}",
@@ -566,7 +666,8 @@ pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
             &result.stdout
         })
     );
-    let mut parsed = parse(who, &result.stdout).with_context(|| format!("{who} reply"))?;
+    let mut parsed = parse_turn(who, requested, &result.stdout, folder.is_some())
+        .with_context(|| format!("{who} reply"))?;
     parsed["key"] = json!(key);
     parsed["ms"] = json!(start.elapsed().as_millis() as u64);
     parsed["input_hash"] = json!(digest(prompt));
@@ -586,6 +687,26 @@ mod tests {
             .join("\n")
             .into_bytes()
     }
+    #[test]
+    fn tools_belong_only_to_explicit_project_turns() -> Result<()> {
+        let name = model("codex")?;
+        let rows = stream(&[
+            json!({"type":"thread.started","thread_id":"A"}),
+            json!({"type":"item.started","item":{"type":"command_execution"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"checkpoint without JSON"}}),
+            json!({"type":"turn.completed"}),
+        ]);
+        assert!(parse("codex", &rows).is_err());
+        let turn = parse_turn("codex", name, &rows, true)?;
+        assert_eq!(turn["tools"], json!(["command_execution"]));
+        assert_eq!(turn["report"]["decision"], "note");
+        assert_eq!(turn["reported_model"], "");
+        assert!(profile_model(&json!({"engine":"opus","model":"--other"})).is_err());
+        let frame = json!({"provider":"opus","model":"different","version":2,"folder":"C:/"});
+        assert!(invoke(&frame, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn reject_missing_end_wrong_model_and_tool_calls() -> Result<()> {
         assert_eq!(model("codex")?, "gpt-6.3-astra");

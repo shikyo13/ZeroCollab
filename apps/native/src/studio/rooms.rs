@@ -14,6 +14,7 @@ pub(super) struct RoomControls {
     pub goal: String,
     pub owner: String,
     pub rounds: u32,
+    pub project_turns: u32,
     pub tab: u8,
     pub evidence: String,
     pub review: String,
@@ -655,17 +656,25 @@ impl Studio {
     }
     fn goals_panel(&mut self, ui: &mut Ui, p: Paint) {
         let goal = self.runtime["goal"].clone();
+        if self.native {
+            self.queue_bar(ui, p);
+        }
         card(ui, p, |ui| {
             ui.label(title("Shared goal", 19.));
             if !field(&goal, "text").is_empty() {
                 ui.label(field(&goal, "text"));
-                ui.label(format!(
-                    "{}    /    @{}    /    {} of {} rounds",
-                    field(&goal, "status"),
-                    field(&goal, "owner"),
-                    goal["rounds"],
-                    goal["max_rounds"]
-                ));
+                let count = if goal["max_rounds"] == 0 {
+                    format!("{} turns", goal["rounds"])
+                } else {
+                    format!("{} of {} turns",goal["rounds"],goal["max_rounds"])
+                };
+                ui.label(format!("{}    /    @{}    /    {count}",field(&goal,"status"),field(&goal,"owner")));
+                if let Some(path) = goal["folder"].as_str() {
+                    ui.monospace(path);
+                    if let Some(note) = goal["direction"].as_str() {
+                        ui.label(format!("Current direction • {note}"));
+                    }
+                }
                 if !field(&goal, "evidence").is_empty() {
                     ui.label(field(&goal, "evidence"));
                 }
@@ -678,6 +687,9 @@ impl Studio {
                         .hint_text("Completion evidence or a concrete blocker"),
                 );
                 ui.horizontal_wrapped(|ui|{
+                    if goal["folder"].is_string() && ui.add_enabled(!self.admin.evidence.trim().is_empty(),Button::new("Steer next turn")).clicked(){
+                        self.control("goal","",json!({"goal_id":goal["id"],"action":"steer","evidence":self.admin.evidence}));
+                    }
                     let pause=if goal["status"]=="active"{("Pause goal","pause")}else{("Resume goal","resume")};
                     for (name,op) in [pause,("Report blocker","block"),("Complete goal","complete")]{
                         let required=matches!(op,"block"|"complete");
@@ -710,8 +722,7 @@ impl Studio {
                         egui::DragValue::new(&mut self.admin.rounds)
                             .range(
                                 1..=if self.native {
-                                    self.runtime["limits"]["agent_turns"].as_u64().unwrap_or(6)
-                                        as u32
+                                    1_000_000
                                 } else {
                                     100
                                 },
@@ -719,6 +730,30 @@ impl Studio {
                             .suffix(" rounds"),
                     );
                 });
+                if self.native {
+                    let path = field(&self.settings,"repository").to_owned();
+                    ui.separator();
+                    ui.strong("Research and development in a project folder");
+                    if path.is_empty() {
+                        if ui.button("Link a project folder").clicked() {
+                            self.admin.tab = 5;
+                        }
+                    } else {
+                        ui.monospace(&path);
+                        ui.label("Agents can edit this folder directly, run commands and tests, and use their configured tools and web access. They share checkpoints and choose the next specialist. Run only in a workspace you trust.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.admin.project_turns).suffix(" turns"));
+                            ui.small("0 continues until finished, blocked or stopped.");
+                        });
+                        let ready = !self.admin.goal.trim().is_empty() && !self.admin.owner.is_empty();
+                        if primary(ui,p,"Queue project goal",ready) {
+                            self.control("goal","",json!({"action":"start","text":self.admin.goal,"owner":self.admin.owner,"folder":path,"max_rounds":self.admin.project_turns}));
+                        }
+                        ui.small("Resume the room and choose Run in folder above. Stop all cancels active turns.");
+                    }
+                    ui.separator();
+                    ui.strong("Discussion only");
+                }
                 ui.small("Starting a goal schedules real work in the selected chat.");
                 if primary(
                     ui,
@@ -879,12 +914,13 @@ impl Studio {
                 .limit
                 .get_or_insert_with(|| self.runtime["limits"].clone());
             for (id, name, low, high) in [
-                ("parallel_agents", "Concurrent agents", 0, 64),
+                ("parallel_agents", "Concurrent agents", if self.native {1} else {0}, if self.native {32} else {64}),
+                ("project_seconds", "Seconds per folder turn (0 for no timeout)", 0, i64::from(u32::MAX)),
                 (
                     "agent_turns",
                     "Turns per chain",
                     if self.native { 1 } else { 0 },
-                    if self.native { 12 } else { 32 },
+                    if self.native { 1_000_000 } else { 32 },
                 ),
                 (
                     "input_chars",
