@@ -211,7 +211,9 @@ where
                 tls.sock.set_nonblocking(true)?;
                 return Ok(answer);
             }
-            match tls.sock.peek(&mut [0]) {
+            // Process TLS maintenance (including KeyUpdate) before deciding
+            // whether a peer closed or sent an out-of-order application byte.
+            match tls.read(&mut [0]) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -249,6 +251,38 @@ pub fn host(address: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_update_during_a_paired_turn() -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            serve(
+                "127.0.0.1:0".parse().unwrap(),
+                |code| tx.send(code).unwrap(),
+                |_, stop, _| {
+                    // Hold the turn through several worker checks for disconnect.
+                    let start = Instant::now();
+                    while !stop.load(Ordering::Acquire)
+                        && start.elapsed() < Duration::from_millis(300)
+                    {
+                        std::thread::park_timeout(Duration::from_millis(20));
+                    }
+                    Ok(json!({"value":42}))
+                },
+            )
+        });
+        let stop = AtomicBool::new(false);
+        let mut peer = Peer::connect(&rx.recv()?, &stop)?;
+        let turn = json!({"seq":0,"room_tools":1,"version":2,"prompt":"ZeroCollab team\nNative room. rotation"});
+        packet(&mut peer.0, &serde_json::to_vec(&turn)?)?;
+        peer.0.conn.refresh_traffic_keys()?;
+        peer.0.flush()?;
+        let result: V =
+            serde_json::from_slice(&receive(&mut peer.0, MAX_FRAME, &stop, HANDSHAKE)?)?;
+        peer.finish();
+        server.join().unwrap()?;
+        assert_eq!(result, json!({"value":42}));
+        Ok(())
+    }
     #[test]
     fn real_tls_pair_bad_ticket_wrong_order_and_commit() -> Result<()> {
         assert!(private("100.80.1.1:64531".parse()?));

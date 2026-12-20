@@ -267,7 +267,7 @@ impl Workspace {
                         ensure!(target == text(input, "owner"), "Handoff changed");
                         tx.execute("UPDATE work SET owner=?1,status='open',submitted=NULL,reviewer=NULL,approved=NULL WHERE id=?2",params![target,id])?;
                         tx.execute("DELETE FROM handoff WHERE task=?1", [&id])?;
-                        note = format!("Transferred to {target} by user");
+                        note = format!("Transferred to {target}");
                     }
                     "submit" => {
                         let who = text(input, "reviewer");
@@ -301,6 +301,7 @@ impl Workspace {
                         }
                     }
                     _ => {
+                        let mut brief_changed = false;
                         if input.get("title").is_some() || input.get("details").is_some() {
                             if input.get("title").is_some() {
                                 ensure!(!title.is_empty(), "Enter a title");
@@ -310,8 +311,8 @@ impl Workspace {
                                 [&id],
                                 |r| r.get(0),
                             )?;
-                            tx.execute("UPDATE work SET title=coalesce(?2,title),details=coalesce(?3,details) WHERE id=?1",
-                                params![id,input["title"].as_str().map(str::trim),input["details"].as_str()])?;
+                            brief_changed=tx.execute("UPDATE work SET title=coalesce(?2,title),details=coalesce(?3,details) WHERE id=?1 AND (title!=coalesce(?2,title) OR details!=coalesce(?3,details))",
+                                params![id,input["title"].as_str().map(str::trim),input["details"].as_str()])? != 0;
                             note = format!("Previous brief\n{before}\n{note}");
                         }
                         let change_owner = input.get("owner").is_some();
@@ -323,7 +324,14 @@ impl Workspace {
                         if !new_owner.is_empty() {
                             label(new_owner)?;
                         }
-                        let desired = if text(input, "status").is_empty() {
+                        // A different assignment cannot inherit the old evidence or approval.
+                        let desired = if brief_changed && status == "review" {
+                            ensure!(
+                                text(input, "status") != "done",
+                                "The new brief needs fresh evidence"
+                            );
+                            "open"
+                        } else if text(input, "status").is_empty() {
                             &status
                         } else {
                             text(input, "status")
@@ -337,7 +345,7 @@ impl Workspace {
                             || ["paths", "depends_on", "next_action"]
                                 .iter()
                                 .any(|k| input.get(*k).is_some());
-                        if status == "review" {
+                        if status == "review" && !brief_changed {
                             ensure!(!change, "Return for revision before changing reviewed work");
                         }
                         if desired == "done" {
@@ -352,9 +360,7 @@ impl Workspace {
                             )?;
                             ensure!(!pending, "Complete the pending transfer first");
                         }
-                        if desired == "working" {
-                            ensure!(!new_owner.is_empty(), "Assign an owner first");
-                        }
+                        // The board also tracks work done by the owner without an agent.
                         if change_owner {
                             tx.execute("DELETE FROM handoff WHERE task=?1", [&id])?;
                         }

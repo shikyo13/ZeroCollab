@@ -1030,8 +1030,9 @@ ui.label("Paired Rust lab");
         let mut open = true;
         let editing = self.draft.editing.is_some();
         let caption = if editing { "Edit task" } else { "New task" };
-        egui::Window::new(caption).title_bar(false).collapsible(false).resizable(true).default_width(512.).max_height((ctx.content_rect().height()-70.).max(180.)).vscroll(true).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
+        egui::Window::new(caption).title_bar(false).collapsible(false).resizable(false).default_width(512.).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
 ui.label(design::title(caption,22.));
+            egui::ScrollArea::vertical().id_salt(("task_fields",editing)).max_height((ctx.content_rect().height()-160.).max(96.)).auto_shrink([false,true]).show(ui,|ui|{
             ui.add_enabled_ui(active,|ui|{
                 if !editing{let starts=[("Blank",""),("Research","State a testable claim, find contrary evidence and cite primary sources."),("Development","Reproduce the issue, implement the change and report the tests."),("Creative","Sketch two directions, compare tradeoffs and develop the stronger one.")];
                 let standard=starts.iter().any(|(_,s)|*s==self.draft.step);
@@ -1069,7 +1070,9 @@ ui.horizontal_wrapped(|ui|{
                 });
             });
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}
-            ui.horizontal(|ui|{
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui|{
                 let ready=active&&!self.draft.title.trim().is_empty();
                 let run=!editing&&self.native&&!self.draft.owner.is_empty()&&text_button(ui,"Create and run",true,p,ready);
                 if text_button(ui,if editing{"Save changes"}else{"Create task"},editing||self.draft.owner.is_empty()||!self.native,p,ready)||run{

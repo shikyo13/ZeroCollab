@@ -80,7 +80,7 @@ pub(crate) mod platform {
                     }
                     return Err(e);
                 }
-                // Snapshot only after try_wait observed process exit. A
+                // Snapshot after process exit or the protocol terminator. A
                 // grandchild writing later cannot prolong this turn.
                 if done {
                     self.2 = Some(bytes as usize);
@@ -145,13 +145,33 @@ pub fn run_in(
 }
 
 pub(crate) fn stream<T: Send>(
-    mut cmd: Command,
+    cmd: Command,
     body: Vec<u8>,
     stop: &AtomicBool,
     timeout: Duration,
     cwd: &std::path::Path,
     consume: impl FnOnce(&mut dyn Read) -> T + Send,
 ) -> Result<(std::process::ExitStatus, T, Vec<u8>)> {
+    let (status, output, diagnostic) =
+        stream_until(cmd, body, stop, timeout, cwd, |pipe, _| consume(pipe))?;
+    Ok((
+        status.context("Missing process status")?,
+        output,
+        diagnostic,
+    ))
+}
+
+// A signed-in client can keep its process and pipes open during cleanup
+// after an explicit protocol terminator. None means exit is unobserved.
+// Normal commands still need an exit status. Never signal on partial text.
+pub(crate) fn stream_until<T: Send>(
+    mut cmd: Command,
+    body: Vec<u8>,
+    stop: &AtomicBool,
+    timeout: Duration,
+    cwd: &std::path::Path,
+    consume: impl FnOnce(&mut dyn Read, &AtomicBool) -> T + Send,
+) -> Result<(Option<std::process::ExitStatus>, T, Vec<u8>)> {
     ensure!(!stop.load(Ordering::Acquire), "Team stopped");
     cmd.current_dir(cwd)
         .stdin(Stdio::piped())
@@ -185,9 +205,11 @@ pub(crate) fn stream<T: Send>(
         platform::Drain(out, &closed, None),
         platform::Drain(err, &closed, None),
     );
+    let finished = AtomicBool::new(false);
     thread::scope(|s| {
         let mut out = out;
-        let stdout = s.spawn(move || consume(&mut out));
+        let signal = &finished;
+        let stdout = s.spawn(move || consume(&mut out, signal));
         let stderr = s.spawn(move || collect(err));
         let sent = s.spawn(move || input.write_all(&body));
         let status = loop {
@@ -200,7 +222,13 @@ pub(crate) fn stream<T: Send>(
                 break Err(anyhow::anyhow!("Provider response timed out"));
             }
             match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
+                Ok(Some(st)) => break Ok(Some(st)),
+                #[cfg(windows)]
+                Ok(None) if finished.load(Ordering::Acquire) && sent.is_finished() => {
+                    // Drain remaining bytes, then let the client and its jobs
+                    // exit normally. Dropping a Windows Child closes a handle.
+                    break Ok(None);
+                }
                 Ok(None) => thread::park_timeout(Duration::from_millis(25)),
                 Err(e) => {
                     let _ = child.kill();
@@ -225,7 +253,7 @@ pub(crate) fn stream<T: Send>(
             anyhow::anyhow!("Provider pipe failed")
         };
         let write = sent.join().map_err(joined)?;
-        if status.success() && write.is_err() {
+        if status.as_ref().is_none_or(|s| s.success()) && write.is_err() {
             bail!("Provider closed its input");
         }
         Ok((

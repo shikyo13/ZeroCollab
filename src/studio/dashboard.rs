@@ -145,7 +145,15 @@ impl Studio {
             let mut point = center_at;
             if !self.reduced {
                 point.y += 2.5 * (phase * 1.5 + i as f32 * 2.).sin();
-                if !self.preview && g.clip_rect().is_positive() {
+                if !self.preview
+                    && g.clip_rect().is_positive()
+                    && (res.hovered()
+                        || self.replay.is_some()
+                        || self.team["actor"].is_string()
+                        || items(&self.runtime, "jobs")
+                            .iter()
+                            .any(|j| j["state"] == "running"))
+                {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(40));
                 }
@@ -184,18 +192,30 @@ impl Studio {
                 bold(if stage { 16. } else { 14. }),
                 if emphasis { c } else { rgb(0xf5f3ff) },
             );
-            if stage && r.height() > 197. {
+            let model = if self.native {
+                field(
+                    &self.runtime["agents"][IDS[i]]["controls"]["selected"],
+                    "model",
+                )
+            } else {
+                MODELS[i]
+            };
+            if stage && r.height() > 197. && !model.is_empty() {
                 center(
                     &g,
                     point.x,
                     y + 19.,
-                    MODELS[i],
+                    model,
                     FontId::proportional(12.5),
                     rgb(0xbebbd9),
                 );
             }
             if res
-                .on_hover_text(format!("{}   ·   {}", NAMES[i], MODELS[i]))
+                .on_hover_text(if model.is_empty() {
+                    NAMES[i].to_owned()
+                } else {
+                    format!("{}   ·   {}", NAMES[i], model)
+                })
                 .clicked()
             {
                 pick = Some(i)

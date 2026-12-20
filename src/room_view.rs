@@ -14,6 +14,40 @@ pub(super) fn message(db: &Connection, request: &V) -> Result<V> {
     Ok(json!({"post":id,"channel":request["channel"],"action":request["action"],"text":body}))
 }
 
+fn earlier(db: &Connection, channel: &str, first: i64) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM posts p JOIN channels c ON c.id=p.channel WHERE p.channel=?1 AND p.id<?2 AND c.closed=0 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0))",params![channel,first], |r|r.get(0))?)
+}
+
+pub(super) fn page_messages(db: &Connection, request: &V) -> Result<V> {
+    let channel = text(request, "channel");
+    let newer = request["after"].is_i64();
+    let (op, order, field) = if newer {
+        (">", "ASC", "after")
+    } else {
+        ("<", "DESC", "before")
+    };
+    let edge = request[field].as_i64().context("Missing message")?;
+    let mut q=db.prepare_cached(&format!("SELECT json_object('id',p.id,'channel',p.channel,'sender',p.actor,'text',substr(p.body,1,1024),'more',length(p.body)>1024,'task',p.task,'kind',p.kind,'time',p.created)
+        FROM posts p JOIN channels c ON c.id=p.channel
+        WHERE p.channel=?1 AND p.id{op}?2 AND c.closed=0
+        AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0)
+        ORDER BY p.id {order} LIMIT 193"))?;
+    let mut it = q.query(params![channel, edge])?;
+    let mut messages: Vec<V> = Vec::new();
+    while let Some(r) = it.next()? {
+        messages.push(serde_json::from_str(r.get_ref(0)?.as_str()?)?);
+    }
+    let more = messages.len() > 192;
+    messages.truncate(192);
+    if !newer {
+        messages.reverse();
+    }
+    let first = messages.first().and_then(|m| m["id"].as_i64()).unwrap_or(0);
+    Ok(
+        json!({"channel":channel,"messages":messages,"earlier":earlier(db,channel,first)?,"newer":!newer || more,"forward":newer}),
+    )
+}
+
 fn index_turns(db: &Connection) -> Result<()> {
     let last: i64 = db.query_row("SELECT coalesce(max(id),0) FROM turn_headers", [], |r| {
         r.get(0)
@@ -390,7 +424,12 @@ impl Room {
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
         )?;
         let panel = decisions::state(db, text(&c, "channel"))?;
-        let settings = json!({"worktree_root":c["worktree_root"],"archived_tasks":archived,"panel":panel,"folders":folders,"project_name":project["name"],"repository":project["path"],"project_id":self.id,"sessions":sessions,"closed_chats":closed,"last_session":c["channel"],"materials":materials::library(db)?,"room_folder":self.root,"alerts":c["alerts"],"tools":c["tools"],"access":c["access"]});
+        let first = messages
+            .iter()
+            .find(|m| m["channel"] == c["channel"])
+            .and_then(|m| m["id"].as_i64())
+            .unwrap_or(i64::MAX);
+        let settings = json!({"earlier":earlier(db,text(&c,"channel"),first)?,"worktree_root":c["worktree_root"],"archived_tasks":archived,"panel":panel,"folders":folders,"project_name":project["name"],"repository":project["path"],"project_id":self.id,"sessions":sessions,"closed_chats":closed,"last_session":c["channel"],"materials":materials::library(db)?,"room_folder":self.root,"alerts":c["alerts"],"tools":c["tools"],"access":c["access"]});
         publish(json!({"type":"project_state","data":state}))?;
         publish(json!({"type":"settings","data":settings}))?;
         publish(json!({"type":"runtime_state","data":runtime}))?;

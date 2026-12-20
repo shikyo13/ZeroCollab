@@ -115,8 +115,29 @@ struct ChatDraft {
     request: Option<(String, V)>,
 }
 
+fn matches_sent(
+    request: &V,
+    message: &str,
+    quote: Option<i64>,
+    attachment: &V,
+    share: bool,
+) -> bool {
+    if request["update"] != message || request["quote"] != json!(quote) {
+        return false;
+    }
+    let mut file = request["attachment"].clone();
+    let include = file
+        .as_object_mut()
+        .and_then(|o| o.remove("include"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    file == *attachment && share == include
+}
+
 pub struct Studio {
     source: Option<Source>,
+    room_source: Option<(std::path::PathBuf, bool)>,
+    history_page: V,
     media: Option<crate::media::Media>,
     zoom: Option<egui::TextureHandle>,
     reduced: bool,
@@ -209,6 +230,11 @@ impl Studio {
             still: None,
             link_time: -100.,
             clock: 0.,
+            room_source: match &source {
+                Source::Room { path, create } => Some((path.clone(), *create)),
+                _ => None,
+            },
+            history_page: V::Null,
             source: Some(source),
             board: Board::default(),
             live: Live::default(),
@@ -325,6 +351,7 @@ impl Studio {
             self.conversations.insert(self.channel.clone(), old);
         }
         self.expanded_posts.clear();
+        self.history_page = V::Null;
         self.channel = channel.to_owned();
         let current = self
             .conversations
@@ -524,6 +551,7 @@ impl Studio {
         self.channel.clear();
         self.conversations.clear();
         self.expanded_posts.clear();
+        self.history_page = V::Null;
         self.clipboard_post = None;
         self.outgoing = None;
         self.filter.clear();
@@ -750,6 +778,15 @@ impl Studio {
                             }
                         }
                     }
+                } else if v["stream"] == self.board.stream && v["op"] == "page_messages" {
+                    if data["channel"] == self.channel && self.owns(&data) {
+                        self.scroll_to_end = data["forward"] != true;
+                        self.history_page = if items(&data, "messages").is_empty() {
+                            V::Null
+                        } else {
+                            data
+                        };
+                    }
                 } else if v["stream"] == self.board.stream && v["op"] == "journal" {
                     if data["detail"].is_object() {
                         self.desk.detail = data["detail"].clone();
@@ -826,6 +863,33 @@ impl Studio {
                         .as_ref()
                         .is_none_or(|(id, _)| v["request_id"] != *id)
                 {
+                    // Settings can switch the visible chat while its send is in flight.
+                    // Acknowledge only the matching packet, including across a reconnect.
+                    if let Some(draft) = self.conversations.values_mut().find(|d| {
+                        d.request
+                            .as_ref()
+                            .is_some_and(|(id, _)| v["request_id"] == *id)
+                    }) {
+                        let (_, packet) = draft.request.take().unwrap();
+                        if matches_sent(
+                            &packet,
+                            &draft.message,
+                            draft.quote,
+                            &draft.attachment,
+                            draft.share,
+                        ) {
+                            draft.message.clear();
+                            draft.attachment = V::Null;
+                            draft.share = false;
+                            draft.quote = None;
+                            if draft.route > 1 {
+                                draft.route = 1;
+                            }
+                        }
+                        if self.outgoing.is_none() {
+                            self.pending = false;
+                        }
+                    }
                     return;
                 }
                 if v["action"] != "pause" {
@@ -870,11 +934,13 @@ impl Studio {
                     }
                     "message" => {
                         let keep = self.outgoing.take().is_some_and(|(_, request)| {
-                            request["update"] != self.message
-                                || request["quote"] != json!(self.desk.quote)
-                                || request["attachment"]["name"] != self.resources.draft["name"]
-                                || request["attachment"]["include"].as_bool().unwrap_or(false)
-                                    != self.resources.share
+                            !matches_sent(
+                                &request,
+                                &self.message,
+                                self.desk.quote,
+                                &self.resources.draft,
+                                self.resources.share,
+                            )
                         });
                         if !keep {
                             self.message.clear();
@@ -884,6 +950,7 @@ impl Studio {
                                 self.desk.route = 1;
                             }
                         }
+                        self.history_page = V::Null;
                         self.scroll_to_end = true;
                     }
                     "pause" | "resume" => {}
@@ -1099,6 +1166,33 @@ impl Studio {
         } else {
             "Local"
         };
+        if self.native && !self.preview && !self.connected && self.board.project.is_empty() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.38).max(4.));
+                    if self.loading && self.error.is_empty() {
+                        ui.spinner();
+                        ui.heading("Opening project…");
+                    } else {
+                        ui.heading("Couldn’t open project");
+                        ui.label(&self.error);
+                        if self.session.is_none()
+                            && let Some((path, create)) = &self.room_source
+                            && ui.button("Try again").clicked()
+                        {
+                            self.source = Some(Source::Room {
+                                path: path.clone(),
+                                create: *create,
+                            });
+                            self.loading = true;
+                            self.error.clear();
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            });
+            return;
+        }
         self.navigation(ctx, p, status, paused);
         if !self.receipt.is_empty()
             && !matches!(
@@ -1308,4 +1402,47 @@ fn changing_chat_keeps_its_attachment_and_late_ack_separate() {
     assert_eq!(studio.message, "Newer text");
     studio.accept(json!({"type":"saved","action":"message","request_id":"right"}));
     assert!(studio.message.is_empty());
+}
+
+#[test]
+fn late_message_ack_follows_the_draft() {
+    let chat = |id: &str| json!({"type":"settings","data":{"last_session":id}});
+    let ack = json!({"type":"saved","action":"message","request_id":"request-a"});
+    for edited in [false, true] {
+        let mut s = Studio::new(Source::Room {
+            path: Default::default(),
+            create: false,
+        });
+        s.accept(chat("a"));
+        s.message = "first draft".into();
+        s.desk.quote = Some(12);
+        s.resources.draft = json!({"name":"a.png","hash":"first"});
+        s.outgoing = Some((
+            "request-a".into(),
+            json!({"channel":"a","action":"message","update":s.message,"quote":12,"attachment":s.resources.draft}),
+        ));
+        s.pending = true;
+        if edited {
+            s.resources.draft["hash"] = json!("new");
+        }
+        s.accept(chat("b"));
+        s.message = "separate draft".into();
+        s.accept(ack.clone());
+        assert_eq!(s.message, "separate draft");
+        assert!(!s.pending);
+        s.accept(chat("a"));
+        assert!(s.outgoing.is_none());
+        if edited {
+            assert_eq!(s.resources.draft["hash"], "new");
+            assert_eq!(s.message, "first draft");
+            assert_eq!(s.desk.quote, Some(12));
+        } else {
+            assert!(s.message.is_empty() && s.desk.quote.is_none() && s.resources.draft.is_null());
+        }
+        s.message = "after".into();
+        s.pending = true;
+        s.accept(ack.clone());
+        assert!(s.pending);
+        assert_eq!(s.message, "after");
+    }
 }

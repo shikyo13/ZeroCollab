@@ -359,7 +359,7 @@ impl Studio {
     pub(super) fn backup_panel(&mut self, ui: &mut Ui, p: Paint) {
         rooms::card(ui, p, |ui| {
             ui.label(title("Back up all projects", 20.));
-            ui.label("Includes tasks, chat, attachments, notes, settings and review history. Git repositories and external lab folders stay in place.");
+            ui.label("Includes room history and local project files. Linked folders and separate Git worktrees stay in place.");
             ui.small("Stop the team first. New copies appear beside the room folder.");
             ui.monospace(field(&self.settings, "room_folder"));
             let ready = self.available() && self.runtime["paused"] == true;

@@ -25,19 +25,19 @@ pub fn project_tools() -> V {
         let name = item["name"].as_str().unwrap_or_default();
         let description = match name {
             "room_read" => {
-                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, inbox, reviews, followups, reference, decision, records, history, turns, tools and prompts."
+                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, review_artifact, inbox, reviews, followups, reference, decision, records, history, turns, tools and prompts."
             }
             "room_update" => {
                 "Save progress, memory, reference, decision, spec, blocker or handoff in this project. During a private panel round your update is sealed with your position."
             }
             "room_task" => {
-                "Get, create, claim, update, delegate, accept or release a task. Set next_action_state to ready to schedule an owner. Delegating the running task creates a child assignment and preserves this turn."
+                "Get, create, claim, update, delegate, accept or release a task. Set next_action_state to ready to schedule an owner. Delegating the running task creates a child assignment and preserves this turn. Delegating another card offers a transfer until its recipient accepts. During an independent round, changes are held for reveal."
             }
             "room_review" => {
-                "Request a review by reviewer with text, task_id and revision. Respond to review_id with findings or cancel a request."
+                "Request independent review with reviewer, text, task_id, revision and optionally files in your project. Inspect captured copies using room_read section review_artifact and query <id>:<path>. Respond with review_id, exact revision, text and verdict, or cancel. Requests during private rounds wait for reveal."
             }
             "room_followup" => {
-                "Create a follow-up using assigned_to and text. Use resolve or cancel with followup_id. Set notify for a new turn."
+                "Create a follow-up using assigned_to and text. Use resolve or cancel with followup_id, or resolve a group atomically with followup_ids. Set notify for a new turn. Private rounds deliver requests after reveal."
             }
             "room_decision" => {
                 "Open a panel with a question, criteria and inputs, get panel status, or submit evidence to your current panel. Give your conclusion in your final reply to finish your turn."
@@ -45,9 +45,9 @@ pub fn project_tools() -> V {
             "room_goal" => {
                 "Read project goal status or record completion or blocking evidence. Return the corresponding handoff to close your turn."
             }
-            "room_image" => "Read the attached image at /uploads/<post id>.",
+            "room_image" => "Read /uploads/<post id> or your /drafts/<id>.",
             "room_markup" => {
-                "Post an annotated image using an absolute file path or /uploads/<post id> and marks."
+                "Annotate an image using a file path, /uploads/<post id> or /drafts/<id> and marks. Use post=false for a draft visible to you."
             }
             "room_skill" => {
                 "List or load a project skill by name. Provider skills are also available."
@@ -105,6 +105,23 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
     let args = data
         .as_object_mut()
         .context("Expected an object of tool arguments")?;
+    // SQLite project receipts return numeric IDs. The older wire contract
+    // used string IDs. Accept either form on a reply.
+    let normalize = |v: &mut V| {
+        if let Some(id) = v.as_u64() {
+            *v = json!(id.to_string());
+        }
+    };
+    if matches!(name, "room_review" | "room_followup") {
+        for field in ["review_id", "followup_id"] {
+            if let Some(id) = args.get_mut(field) {
+                normalize(id);
+            }
+        }
+        if let Some(ids) = args.get_mut("followup_ids").and_then(V::as_array_mut) {
+            ids.iter_mut().for_each(normalize);
+        }
+    }
     for (key, rule) in props {
         if let Some(value) = args.get(key) {
             ensure!(matches_schema(rule, value), "Invalid {name} argument {key}")

@@ -53,6 +53,19 @@ pub(super) fn create(db: &Connection, subject: &str, body: &str, who: &str) -> R
         &json!({"action":"create","title":title,"owner":who,"details":body,"next_action":"Return a concrete result with supporting evidence"}),
     )
 }
+pub(super) fn assignment_fields(db: &Connection, c: &V, id: &str, source: &V) -> Result<()> {
+    let mut cmd = json!({"action":"update","task_id":id});
+    for key in ["paths", "depends_on", "labels", "priority", "next_action"] {
+        if !source[key].is_null() {
+            cmd[key] = source[key].clone();
+        }
+    }
+    if cmd.as_object().unwrap().len() > 2 {
+        task(db, c, &cmd)?;
+    }
+    Ok(())
+}
+
 pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
     let channel = text(cmd, "channel");
     let msg = text(cmd, "update");
@@ -422,7 +435,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             }
         }
         "exception" => {
-            let scope = if id.is_empty() { "project" } else { id };
+            let scope_key = exception_key(id);
+            let scope = scope_key.as_str();
             if b["revoke"] == true {
                 if let Some(map) = c["exceptions"].as_object_mut() {
                     map.remove(scope);
@@ -440,7 +454,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     b["approved"] == true && !msg.trim().is_empty(),
                     "Approve the exact exception for this scope"
                 );
-                let mut entry = json!({"scope":scope,"text":msg,"approved_at":now(db)?});
+                let mut entry =
+                    json!({"scope":scope,"task_id":id,"text":msg,"approved_at":now(db)?});
                 for key in ["agent_turns", "turn_seconds", "input_chars"] {
                     if let Some(n) = b[key].as_i64() {
                         ensure!(n >= 0, "Use zero for unlimited");

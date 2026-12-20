@@ -717,6 +717,49 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                     }
                 });
             });
+        if self.native && (!self.history_page.is_null() || self.settings["earlier"] == true) {
+            ui.horizontal(|ui| {
+                let paging = !self.history_page.is_null();
+                let earlier = if paging {
+                    self.history_page["earlier"] == true
+                } else {
+                    self.settings["earlier"] == true
+                };
+                if earlier && ui.add_enabled(available, Button::new("Earlier")).clicked() {
+                    let first = if paging {
+                        items(&self.history_page, "messages").first()
+                    } else {
+                        self.live
+                            .messages
+                            .iter()
+                            .find(|m| m["channel"] == self.channel)
+                    };
+                    let before = first.and_then(|m| m["id"].as_i64()).unwrap_or(i64::MAX);
+                    self.resource(
+                        "page_messages",
+                        json!({"channel":self.channel,"before":before}),
+                    );
+                }
+                if paging
+                    && self.history_page["newer"] == true
+                    && ui.add_enabled(available, Button::new("Newer")).clicked()
+                    && let Some(last) = items(&self.history_page, "messages").last()
+                {
+                    self.resource(
+                        "page_messages",
+                        json!({"channel":self.channel,"after":last["id"]}),
+                    );
+                }
+                if paging
+                    && ui
+                        .add_enabled(!self.pending, Button::new("Latest"))
+                        .clicked()
+                {
+                    self.history_page = V::Null;
+                    self.scroll_to_end = true;
+                }
+            });
+        }
         let range = if self.scroll_to_end {
             self.scroll_to_end = false;
             Some(egui::Align::BOTTOM)
@@ -724,8 +767,8 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
             None
         };
         ScrollArea::vertical()
-            .id_salt(("chat", &self.channel))
-            .stick_to_bottom(true)
+            .id_salt(("chat", &self.channel, items(&self.history_page,"messages").first().and_then(|m|m["id"].as_i64())))
+            .stick_to_bottom(self.history_page.is_null())
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(1040.));
@@ -775,7 +818,11 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         }
                     });
                 };
-                if self.hosted {
+                if !self.history_page.is_null(){
+                    for m in items(&self.history_page,"messages"){
+                        message(field(m,"sender"),field(m,"text"),m["id"].as_i64(),m["more"]==1);
+                    }
+                }else if self.hosted {
                     for m in self.live.messages.iter().filter(|m|m["channel"]==self.channel){
                         message(field(m,"sender"),field(m,"text"),if self.native{m["id"].as_i64()}else{None},m["more"]==1);
                     }
@@ -796,7 +843,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                             design::glow(ui.painter(),center,60.,p.crew(i),68);
                             design::portrait(ui.painter(),self.cast.frame(0),center,69.,i);
                         }
-                        ui.label(design::title(if !self.chat_filter.is_empty(){"No matches in recent messages"}else if self.hosted{"Start a conversation"}else{"Save an idea for the team"},20.));
+                        ui.label(design::title(if !self.chat_filter.is_empty(){"No matches on this page"}else if self.hosted{"Start a conversation"}else{"Save an idea for the team"},20.));
 
                     });
                 }

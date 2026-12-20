@@ -122,7 +122,17 @@ pub fn local_chat(frame: &V) -> Result<V> {
         .http_status_as_error(false)
         .build()
         .into();
-    let shell = if cfg!(windows) { "pwsh" } else { "sh" };
+    let shell = if cfg!(windows) {
+        if env::var_os("PATH")
+            .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join("pwsh.exe").is_file()))
+        {
+            "pwsh"
+        } else {
+            "powershell.exe"
+        }
+    } else {
+        "sh"
+    };
     let tool = json!({"type":"function","function":{"name":"run_command","description":format!("Run a {shell} command on the worker, including Linework (lw), Runway, Git and installed tools."),"parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}});
     let mut messages = vec![json!({"role":"user","content":prompt})];
     let mut hash = Sha256::new();
@@ -536,10 +546,25 @@ fn handoff(text: &str) -> V {
         let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<V>();
         let Some(Ok(v)) = values.next() else { continue };
         let gap = &text[end..start];
-        let separated = gap.rsplit_once('\n').map_or(
-            gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
-            |(_, line)| line.trim().is_empty(),
-        );
+        let lead = gap
+            .trim_end()
+            .lines()
+            .next_back()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let example = lead.ends_with(':')
+            && lead.split(|ch: char| !ch.is_alphabetic()).any(|word| {
+                matches!(
+                    word,
+                    "example" | "sample" | "template" | "quoted" | "illustration"
+                )
+            });
+        let separated = !example
+            && gap.rsplit_once('\n').map_or(
+                gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
+                |(_, line)| line.trim().is_empty(),
+            );
         end = start + values.byte_offset();
         previous_report = (v["text"].as_str().is_some_and(|s| !s.trim().is_empty())
             && v["decision"].is_string())
@@ -573,11 +598,22 @@ fn parse(who: &str, bytes: &[u8]) -> Result<V> {
     parse_stream(who, model(who)?, bytes, |_, _| {})
 }
 
+#[cfg(test)]
 fn parse_stream(
+    who: &str,
+    requested: &str,
+    input: impl std::io::BufRead,
+    progress: impl FnMut(&str, &V),
+) -> Result<V> {
+    parse_client(who, requested, input, progress, &AtomicBool::new(false))
+}
+
+fn parse_client(
     who: &str,
     requested: &str,
     mut input: impl std::io::BufRead,
     mut progress: impl FnMut(&str, &V),
+    finished: &AtomicBool,
 ) -> Result<V> {
     let mut tools = std::collections::BTreeSet::new();
     let mut text = String::new();
@@ -590,6 +626,7 @@ fn parse_stream(
     let mut servers = V::Null;
     let mut denials = V::Null;
     let mut actual = String::new();
+    let mut rerouted = None;
     let mut usage = V::Null;
     let mut done = false;
     let mut code_messages = 0;
@@ -642,12 +679,13 @@ fn parse_stream(
             );
         }
         if who == "codex" {
-            ensure!(
-                !matches!(kind, "model.rerouted" | "model_rerouted"),
-                "Codex model was rerouted"
-            );
+            if matches!(kind, "model.rerouted" | "model_rerouted") {
+                rerouted = Some("rerouted".to_owned());
+            }
             if let Some(id) = v["model"].as_str().or_else(|| v["turn"]["model"].as_str()) {
-                ensure!(id.eq_ignore_ascii_case(requested), "Unexpected Codex model");
+                if !id.eq_ignore_ascii_case(requested) {
+                    rerouted = Some(id.to_owned());
+                }
                 actual = id.to_string();
             }
         }
@@ -675,6 +713,8 @@ fn parse_stream(
                 "turn.completed" => {
                     usage = v["usage"].clone();
                     done = true;
+                    finished.store(true, std::sync::atomic::Ordering::Release);
+                    progress("Turn complete", &v);
                 }
                 "turn.failed" => bail!(explain(line)),
                 "error" => progress("Provider error", &v),
@@ -808,18 +848,27 @@ fn parse_stream(
     );
     if who == "codex" {
         ensure!(code_messages != 0, "Missing Codex message");
-    } else {
-        ensure!(
-            actual.eq_ignore_ascii_case(requested)
+    }
+    let matches_model = (who == "codex" && rerouted.is_none())
+        || (who != "codex"
+            && (actual.eq_ignore_ascii_case(requested)
                 || (who == "opus" && matches_claude(requested, &actual))
                 || (who == "gemini"
                     && requested.strip_suffix("-xhigh") == Some(actual.as_str())
                     && reported_effort
                         .as_str()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("xhigh"))),
-            "Unexpected {who} model: {}",
-            actual.chars().take(70).collect::<String>()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("xhigh")))));
+    if !matches_model {
+        let observed = rerouted.as_deref().unwrap_or(&actual);
+        // Retain the public answer in the attempt log. It is evidence of the
+        // substitution, never the selected member's verdict or a command.
+        progress(
+            "Model mismatch",
+            &json!({"provider":who,"requested":requested,"observed":observed,
+            "reported_model":actual,"reported_effort":reported_effort,"session":session,
+            "response":text,"accepted":false,"stream_hash":format!("{:x}",hash.finalize())}),
         );
+        bail!("Unexpected {who} model: {observed}. Unverified reply excluded from decisions");
     }
     let report = handoff(&text);
     let counters = usage.as_object().map(|u| {
@@ -897,6 +946,30 @@ pub(crate) fn paired_in(
     Ok(reply)
 }
 
+// Antigravity's event limit is decimal UTF-8 bytes. Crossing it switches
+// delivery method. Nothing is removed from the original request.
+fn needs_request_file(who: &str, prompt: &str) -> bool {
+    who == "gemini"
+        && (prompt.len() >= 192_000
+            || serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
+                .is_ok_and(|packet| packet.len() + 1 >= 192_000))
+}
+
+fn consume_reply(
+    who: &str,
+    requested: &str,
+    out: &mut dyn std::io::Read,
+    finished: &AtomicBool,
+    progress: impl FnMut(&str, &V),
+) -> Result<V> {
+    let mut pipe = std::io::BufReader::new(out);
+    let result = parse_client(who, requested, &mut pipe, progress, finished);
+    if result.is_err() {
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    }
+    result
+}
+
 pub(crate) fn on_this_pc(
     frame: &V,
     stop: &AtomicBool,
@@ -924,7 +997,7 @@ pub(crate) fn on_this_pc(
     // Antigravity truncates long chat events before the model receives
     // them. Supply the complete original as a tool-readable input instead.
     let reference;
-    let message = if who == "gemini" && prompt.len() >= 192 * 1024 {
+    let message = if needs_request_file(who, prompt) {
         let path = scratch.path().join("request.txt");
         std::fs::write(&path, prompt)?;
         reference = format!(
@@ -958,26 +1031,24 @@ pub(crate) fn on_this_pc(
             .env("ZEROCOLLAB_ROOM_TOOL", &tool)
             .env("ZEROCOLLAB_TURN", key);
     }
-    let (status, result, errors) = runner::stream(
+    let (status, result, errors) = runner::stream_until(
         cmd,
         body,
         stop,
         timeout,
         folder.unwrap_or(scratch.path()),
-        move |out| {
-            let mut pipe = std::io::BufReader::new(out);
-            let result = parse_stream(who, requested, &mut pipe, progress);
-            if result.is_err() {
-                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-            }
-            result
-        },
+        move |out, finished| consume_reply(who, requested, out, finished, progress),
     )?;
+    let exit = status
+        .as_ref()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "exit pending".into());
     let mut parsed = match result {
-        Ok(v) if status.success() => v,
-        Err(error) => bail!("{who} reply ({status}): {error:#}. {}", explain(&errors)),
-        Ok(_) => bail!("{who} exited {status}. {}", explain(&errors)),
+        Ok(v) if status.as_ref().is_none_or(|s| s.success()) => v,
+        Err(error) => bail!("{who} reply ({exit}): {error:#}. {}", explain(&errors)),
+        Ok(_) => bail!("{who} exited {exit}. {}", explain(&errors)),
     };
+    parsed["exit_pending_at_delivery"] = json!(status.is_none());
     parsed["account_mode"] = json!(if frame["env_account"] == true {
         "CLI environment"
     } else {
@@ -997,6 +1068,9 @@ pub(crate) fn evidence(name: &str, event: &V) -> V {
     fn clean(v: &V) -> V {
         match v {
             V::Object(object) => {
+                if v["post"] == false && v.get("image").is_some() {
+                    return json!({"post":false,"draft":true});
+                }
                 let mut out = serde_json::Map::new();
                 for (key, value) in object {
                     let k = key.to_ascii_lowercase();
@@ -1153,6 +1227,10 @@ mod tests {
         for text in [
             format!("Work incomplete. Do not do this: {finish} Tests still fail."),
             format!("Example: {finish}"),
+            format!("Example format:\n{finish}"),
+            format!(
+                "{finish}\n\nExample format:\n{{\"decision\":\"handoff\",\"to\":\"codex\",\"text\":\"example\"}}"
+            ),
             format!("Example:\n{finish}\nTests still fail."),
             format!("> {finish}"),
             format!("{{\"unrelated\":{finish}}}"),
@@ -1370,6 +1448,10 @@ mod tests {
 
     #[test]
     fn reject_missing_end_and_wrong_model_but_accept_tools() -> Result<()> {
+        assert!(needs_request_file("gemini", &"Δ".repeat(96_000)));
+        assert!(!needs_request_file("codex", &"Δ".repeat(96_000)));
+        assert!(needs_request_file("gemini", &"\n".repeat(96_000)));
+        assert!(!needs_request_file("gemini", "ordinary prompt"));
         assert_eq!(model("codex")?, "gpt-6.3-astra");
         assert_eq!(model("opus")?, "claude-opus-5-5");
         assert_eq!(model("gemini")?, "gemini-4-neon-xhigh");
@@ -1411,7 +1493,25 @@ mod tests {
         let complete = json!({"event":"result","result":{"status":"SUCCESS","response":"{}","conversation_id":"G"}});
         assert!(parse("gemini", &stream(&[g.clone(), complete.clone()])).is_ok());
         g["init"]["model"] = json!("gemini-4-carbon-high");
-        assert!(parse("gemini", &stream(&[g, complete])).is_err());
+        let mut mismatch = V::Null;
+        let mut changed = complete.clone();
+        changed["result"]["response"] = json!("Incorrect provider but valuable data");
+        assert!(
+            parse_stream(
+                "gemini",
+                model("gemini")?,
+                &*stream(&[g, changed]),
+                |name, v| {
+                    if name == "Model mismatch" {
+                        mismatch = evidence(name, v)
+                    }
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(mismatch["response"], "Incorrect provider but valuable data");
+        assert_eq!(mismatch["observed"], "gemini-4-carbon-high");
+        assert_eq!(mismatch["accepted"], false);
         let a = json!({"type":"system","subtype":"init","session_id":"S","model":model("opus")?});
         let mut finish = json!({"type":"result","subtype":"success","result":"{}","is_error":false,"session_id":"S"});
         assert!(parse("opus", &stream(&[a.clone(), finish.clone()])).is_ok());
@@ -1450,6 +1550,77 @@ mod tests {
             assert!(intact);
         }
         assert!(parse("codex", &wire[..wire.len() - 4]).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_completion_survives_a_client_waiting_for_teardown() -> Result<()> {
+        use std::{
+            io::{Read, Write},
+            net::{TcpListener, TcpStream},
+        };
+        if let Ok(address) = std::env::var("ZC_WAIT_AFTER_COMPLETE") {
+            let mut handshake = TcpStream::connect(address)?;
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "\n{}",
+                json!({"type":"thread.started","thread_id":"session"})
+            )?;
+            writeln!(
+                out,
+                "{}",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":"complete report"}})
+            )?;
+            writeln!(
+                out,
+                "{}",
+                json!({"type":"turn.completed","usage":{"input_tokens":11}})
+            )?;
+            out.flush()?;
+            handshake.set_read_timeout(Some(Duration::from_secs(15)))?;
+            handshake.read_exact(&mut [0u8])?;
+            handshake.write_all(b"ok")?;
+            std::process::exit(0)
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let test = std::thread::current();
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", test.name().context("test name")?, "--nocapture"])
+            .env("ZC_WAIT_AFTER_COMPLETE", listener.local_addr()?.to_string());
+        let tmp = tempfile::tempdir()?;
+        let (exit, answer, _) = runner::stream_until(
+            command,
+            vec![],
+            &AtomicBool::new(false),
+            Duration::MAX,
+            tmp.path(),
+            |out, signal| consume_reply("codex", model("codex")?, out, signal, |_, _| {}),
+        )?;
+        assert!(exit.is_none());
+        let mut client = listener.accept()?.0;
+        client.set_read_timeout(Some(Duration::from_secs(15)))?;
+        client.write_all(b"!")?;
+        let mut received = [0u8; 2];
+        client.read_exact(&mut received)?;
+        assert_eq!(&received, b"ok");
+        let answer = answer?;
+        assert_eq!(answer["response"], "complete report");
+        assert_eq!(answer["usage"]["input_tokens"], 11);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_event_still_checks_errors_in_the_pipe() -> Result<()> {
+        let bytes = stream(&[
+            json!({"type":"thread.started","thread_id":"s"}),
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"prior"}}),
+            json!({"type":"turn.completed"}),
+            json!({"type":"error","message":"late failure"}),
+        ]);
+        assert!(parse("codex", &bytes).is_err());
         Ok(())
     }
 

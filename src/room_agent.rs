@@ -15,9 +15,74 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         .optional()?
         .context("The room turn is no longer active")?;
     let info: V = serde_json::from_str(&raw)?;
-    let c = config(&tx)?;
+    let result = invoke(&tx, key, name, args, (&task, &actor, &info))?;
+    tx.commit()?;
+    Ok(result)
+}
+
+// A private reviewer can request work without sending their position to
+// another reviewer. Publish only actions belonging to the accepted reply.
+// Keep failures as evidence. They must not unwind the panel's final vote.
+pub(super) fn reveal(db: &Connection, panel: &str, stage: i64, ending: bool) -> Result<()> {
+    let mut q = db.prepare("SELECT o.id,o.task,o.token,t.actor,o.tool,o.args,o.context,t.arrived=1 AND o.token=(SELECT token FROM receipts WHERE task=t.task ORDER BY id DESC LIMIT 1)
+        FROM panel_outbox o JOIN panel_turns t ON o.task=t.task WHERE t.panel=?1 AND t.stage=?2 AND o.outcome IS NULL ORDER BY o.id")?;
+    let items = q
+        .query_map(params![panel, stage], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, bool>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, task, key, actor, tool, body, context, current) in items {
+        let result = if ending || !current {
+            json!({"executed":false,"reason":if ending {"Discussion ended"}else{"Superseded turn"}})
+        } else {
+            db.execute_batch("SAVEPOINT publish_action")?;
+            let args: V = serde_json::from_str(&body)?;
+            let info: V = serde_json::from_str(&context)?;
+            match invoke(db, &key, &tool, &args, (&task, &actor, &info)) {
+                Ok(answer) => {
+                    db.execute_batch("RELEASE publish_action")?;
+                    json!({"delivered":true,"receipt":answer})
+                }
+                Err(e) => {
+                    db.execute_batch("ROLLBACK TO publish_action; RELEASE publish_action")?;
+                    json!({"executed":false,"error":e.to_string()})
+                }
+            }
+        };
+        db.execute(
+            "UPDATE panel_outbox SET outcome=?1 WHERE id=?2",
+            params![result.to_string(), id],
+        )?;
+        activity(
+            db,
+            &task,
+            &actor,
+            "panel_delivery",
+            &format!("{tool} #{id} · {result}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn invoke(
+    tx: &Connection,
+    key: &str,
+    name: &str,
+    args: &V,
+    (task, actor, info): (&str, &str, &V),
+) -> Result<V> {
+    let c = config(tx)?;
     let start = revision(&tx)?;
-    let channel = text(&info, "channel");
+    let channel = text(info, "channel");
     let action = text(args, "action");
     let target = text(args, "task_id");
     let target: &str = if target.is_empty() { &task } else { target };
@@ -27,14 +92,30 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         |r| r.get::<_, bool>(0),
     )?;
     let mut event = providers::evidence(name, args);
+    let external = match name {
+        "room_task" => action != "get",
+        "room_review" | "room_followup" => true,
+        "room_update" => ["supersedes", "resolves"]
+            .iter()
+            .any(|k| !text(args, k).is_empty() || args[*k].is_number()),
+        _ => false,
+    };
     let result = match name {
+        _ if sealed && external => {
+            let context = json!({"channel":channel,"folder":info["folder"],"review_root":info["review_root"]});
+            tx.execute(
+                "INSERT INTO panel_outbox(task, token, tool, args, context) VALUES(?1,?2,?3,?4,?5)",
+                params![task, key, name, args.to_string(), context.to_string()],
+            )?;
+            json!({"sealed":true,"pending":tx.last_insert_rowid(),"executed":false,"delivery":"After reveal"})
+        }
         "tools_listed" => json!({"active":true}),
-        "room_read" => read(&tx, &c, &actor, args)?,
+        "room_read" => read(tx, &c, &actor, args)?,
         "room_update" => {
             let kind = text(args, "kind");
             let body = text(args, "text");
             ensure!(!body.trim().is_empty(), "Enter an update");
-            let id = ops::ticket(&tx, kind, body, &actor, "", "", &task)?;
+            let id = ops::ticket(tx, kind, body, &actor, "", "", &task)?;
             if !matches!(kind, "blocker" | "question") {
                 tx.execute("UPDATE records SET state='saved' WHERE id=?1", [id])?;
             }
@@ -44,24 +125,21 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     .or_else(|| text(args, field).parse().ok())
                     .filter(|n| *n > 0)
                 {
-                    tx.execute(
-                        "UPDATE records SET state=?1,result=?2 WHERE id=?3 AND kind=?4",
-                        params![field, id.to_string(), older, kind],
-                    )?;
+                    ensure!(tx.execute(
+                        "UPDATE records SET state=?1,result=?2 WHERE id=?3 AND kind=?4 AND actor!='user' AND id!=?5 AND NOT EXISTS(SELECT 1 FROM pinned WHERE id=?3) AND NOT EXISTS(SELECT 1 FROM panel_turns p WHERE p.task=records.task AND p.visible=0)",
+                        params![field, id.to_string(), older, kind,id],
+                    )?==1,"No matching shared record to replace. Preserve owner decisions and pins, and record the disagreement separately.");
                 }
             }
             if !sealed && matches!(kind, "progress" | "handoff" | "blocker") {
-                post(&tx, channel, &actor, body, &task, kind)?;
+                post(tx, channel, &actor, body, &task, kind)?;
             }
-            activity(&tx, &task, &actor, kind, body)?;
+            activity(tx, &task, &actor, kind, body)?;
             json!({"id":id,"task_id":task,"by":actor,"sealed":sealed})
         }
-        "room_task" if action == "get" => read(
-            &tx,
-            &c,
-            &actor,
-            &json!({"section":"tasks","task_id":target}),
-        )?,
+        "room_task" if action == "get" => {
+            read(tx, &c, &actor, &json!({"section":"tasks","task_id":target}))?
+        }
         "room_task" => {
             ensure!(
                 matches!(
@@ -97,6 +175,14 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     }
                 }
                 "claim" => {
+                    ensure!(
+                        tx.query_row(
+                            "SELECT owner='' OR owner=?1 FROM work WHERE id=?2",
+                            params![actor, target],
+                            |r| r.get::<_, bool>(0)
+                        )?,
+                        "This task already has an owner. Use a handoff to transfer it."
+                    );
                     cmd["action"] = json!("update");
                     cmd["owner"] = json!(actor);
                 }
@@ -119,7 +205,7 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                             )?;
                         }
                     }
-                    Workspace::apply_in(&tx, revision(&tx)?, &cmd)?;
+                    Workspace::apply_in(tx, revision(&tx)?, &cmd)?;
                     cmd = V::Null;
                 }
                 "delegate" if target == task => {
@@ -137,14 +223,15 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                             [&task],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )?;
-                        ops::create(&tx, &title, &details, to)?
+                        ops::create(tx, &title, &details, to)?
                     } else {
-                        ops::create(&tx, subject, body, to)?
+                        ops::create(tx, subject, body, to)?
                     };
                     tx.execute(
                         "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
                         params![task, child],
                     )?;
+                    ops::assignment_fields(tx, &c, &child, args)?;
                     let mut extra = json!({"parent":task,"channel":channel,"scope_warning":providers::scope_warning(body)});
                     extra["folder"] = info["folder"].clone();
                     let phase = if extra["folder"].is_string() {
@@ -152,16 +239,8 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     } else {
                         "answer"
                     };
-                    scheduler::enqueue(
-                        &tx,
-                        &c,
-                        &child,
-                        to,
-                        (phase, "Agent assignment"),
-                        0,
-                        &extra,
-                    )?;
-                    activity(&tx, &task, &actor, "delegate", &format!("@{to} · {child}"))?;
+                    scheduler::enqueue(tx, &c, &child, to, (phase, "Agent assignment"), 0, &extra)?;
+                    activity(tx, &task, &actor, "delegate", &format!("@{to} · {child}"))?;
                     cmd = json!({"created":child});
                 }
                 "accept" => {
@@ -170,13 +249,58 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                 _ => {}
             }
             let id = if cmd.is_null() {
-                task.clone()
+                task.to_owned()
             } else if let Some(id) = cmd["created"].as_str() {
                 id.to_owned()
-            } else if action == "accept" {
-                Workspace::apply_in(&tx, revision(&tx)?, &cmd)?
+            } else if matches!(action, "delegate" | "accept") {
+                files::guard(tx, &cmd)?;
+                let recipient = text(&cmd, "owner").trim_start_matches('@').to_owned();
+                ensure!(
+                    c["agents"].get(&recipient).is_some(),
+                    "Choose a teammate for the transfer"
+                );
+                cmd["owner"] = json!(recipient);
+                if action == "delegate" {
+                    ensure!(
+                        tx.query_row(
+                            "SELECT owner=?1 FROM work WHERE id=?2",
+                            params![actor, target],
+                            |r| r.get::<_, bool>(0)
+                        )?,
+                        "The current assignee can offer a transfer"
+                    );
+                }
+                // Existing scheduled work retains its route until acceptance.
+                ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND (state='running' OR phase IN ('review','correct','deliver') OR json_extract(info,'$.panel') IS NOT NULL OR json_extract(info,'$.record') IS NOT NULL))",[target],|r|r.get::<_,bool>(0))?,"Finish the running assignment or pending review first");
+                let transferred = Workspace::apply_in(tx, revision(tx)?, &cmd)?;
+                if action == "accept" {
+                    let pending: Option<String> = tx
+                        .query_row("SELECT info FROM jobs WHERE task=?1", [target], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    if let Some(raw) = pending {
+                        let mut info: V = serde_json::from_str(&raw)?;
+                        scheduler::pin_route(&mut info, &c, actor);
+                        info["lead"] = json!(actor);
+                        info["model"] = V::Null;
+                        info["recovery"] = json!(
+                            "Accepted task transfer. Check the existing work and history before continuing."
+                        );
+                        tx.execute(
+                            "UPDATE jobs SET actor=?1,info=?2 WHERE task=?3",
+                            params![actor, info.to_string(), target],
+                        )?;
+                    }
+                }
+                if action == "accept" && c["goal"]["id"] == target {
+                    let mut settings = c.clone();
+                    settings["goal"]["owner"] = json!(actor);
+                    save(tx, &settings)?;
+                }
+                transferred
             } else {
-                ops::task(&tx, &c, &cmd)?
+                ops::task(tx, &c, &cmd)?
             };
             if action == "create" {
                 tx.execute(
@@ -192,10 +316,30 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                 "close_reason",
             ] {
                 if !args[key].is_null() && args[key] != "" && args[key] != json!([]) {
-                    activity(&tx, &id, &actor, key, &args[key].to_string())?;
+                    activity(tx, &id, &actor, key, &args[key].to_string())?;
                 }
             }
-            json!({"task_id":id,"by":actor})
+            let pending: Option<String> = tx
+                .query_row("SELECT recipient FROM handoff WHERE task=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            json!({"task_id":id,"by":actor,"pending":pending})
+        }
+        "room_followup"
+            if action == "resolve"
+                && args["followup_ids"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty()) =>
+        {
+            let mut replies = vec![];
+            for id in args["followup_ids"].as_array().unwrap() {
+                let mut item = args.clone();
+                item.as_object_mut().unwrap().remove("followup_ids");
+                item["followup_id"] = id.clone();
+                replies.push(invoke(tx, key, name, &item, (task, actor, info))?);
+            }
+            json!({"state":"resolved","results":replies})
         }
         "room_followup" | "room_review" => {
             let review = name == "room_review";
@@ -208,17 +352,36 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
             if matches!(action, "request" | "create" | "open") {
                 let who = text(args, if review { "reviewer" } else { "assigned_to" })
                     .trim_start_matches('@');
-                let id = ops::ticket(&tx, kind, body, &actor, who, text(args, "revision"), target)?;
+                let reference = text(args, "revision");
+                if review {
+                    ensure!(
+                        !who.is_empty()
+                            && !who.eq_ignore_ascii_case(actor)
+                            && !reference.trim().is_empty(),
+                        "Choose a different reviewer and specify the revision"
+                    );
+                    ensure!(
+                        who == "user" || c["agents"].get(who).is_some(),
+                        "Unknown reviewer"
+                    );
+                    // A fresh revision replaces the pending request, without losing its history.
+                    tx.execute("UPDATE records SET state='superseded' WHERE kind='review' AND task=?1 AND actor=?2 AND recipient=?3 AND state IN ('approved','open','answered')",params![target,actor,who])?;
+                }
+                let id = ops::ticket(tx, kind, body, actor, who, reference, target)?;
+                if review {
+                    capture(tx, id, info, args)?;
+                }
                 if args["notify"] != false && enabled(&c, who) {
-                    let brief =
-                        format!("Original task {target}. {}\n{body}", text(args, "revision"));
-                    let child = ops::create(&tx, &format!("{kind} · {body}"), &brief, who)?;
+                    let brief = format!(
+                        "Original task {target}. {kind} #{id}. Revision {reference}\n{body}"
+                    );
+                    let child = ops::create(tx, &format!("{kind} · {body}"), &brief, who)?;
                     tx.execute(
                         "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
                         params![target, child],
                     )?;
                     scheduler::enqueue(
-                        &tx,
+                        tx,
                         &c,
                         &child,
                         who,
@@ -227,7 +390,7 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                         &json!({"record":id,"channel":channel,"scope_warning":providers::scope_warning(body)}),
                     )?;
                 }
-                activity(&tx, target, &actor, kind, body)?;
+                activity(tx, target, &actor, kind, body)?;
                 json!({"id":id,"assigned_to":who})
             } else {
                 ensure!(
@@ -239,6 +402,29 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     .as_i64()
                     .or_else(|| ident.as_str()?.parse().ok())
                     .context("Request ID required")?;
+                let linked: String = tx.query_row(
+                    "SELECT coalesce(task,'') FROM records WHERE id=?1 AND kind=?2",
+                    params![id, kind],
+                    |r| r.get(0),
+                )?;
+                if review && action != "cancel" {
+                    let (author, rev): (String, String) =
+                        tx.query_row("SELECT actor,ref FROM records WHERE id=?1", [id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    ensure!(
+                        author != actor && !rev.is_empty() && rev == text(args, "revision"),
+                        "Respond with the exact revision you inspected"
+                    );
+                    ensure!(!body.trim().is_empty(), "Include your review evidence");
+                    if text(args, "verdict") == "approved" {
+                        ensure!(
+                            args["critical"].as_array().is_none_or(Vec::is_empty),
+                            "Resolve outstanding critical findings before approval"
+                        );
+                        verify_artifacts(tx, id)?;
+                    }
+                }
                 let state = if action == "cancel" {
                     "cancelled"
                 } else if review && !text(args, "verdict").is_empty() {
@@ -251,12 +437,12 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running'",
                     [id],
                 )?;
-                activity(&tx, target, &actor, kind, body)?;
+                activity(tx, &linked, actor, kind, body)?;
                 json!({"id":id,"state":state})
             }
         }
         "room_skill" => {
-            let skills = &c["agents"][&actor]["skills"];
+            let skills = &c["agents"][actor]["skills"];
             if action == "load" {
                 skills
                     .as_array()
@@ -276,7 +462,7 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     goal["owner"] == actor && goal["id"] == args["goal_id"],
                     "Goal changed"
                 );
-                activity(&tx, &task, &actor, "goal_report", text(args, "evidence"))?;
+                activity(tx, &task, &actor, "goal_report", text(args, "evidence"))?;
                 json!({"evidence_saved":true,"next":"Return the result in your handoff with decision finish or block."})
             } else {
                 c["goal"].clone()
@@ -303,19 +489,34 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                     .context("Missing team")?
                     .retain(|k, _| participants.contains(&k.as_str()));
             }
-            let id = decisions::project_review(&tx, &settings, &task, channel, &actor, &brief)?;
+            let id = decisions::project_review(tx, &settings, &task, channel, &actor, &brief)?;
             tx.execute("UPDATE jobs SET info=json_set(info,'$.panel_wait',?1,'$.panel_pending',json('true')) WHERE token=?2",params![id,key])?;
-            activity(&tx, &task, &actor, "panel", text(args, "question"))?;
+            activity(tx, &task, &actor, "panel", text(args, "question"))?;
             json!({"panel":id})
         }
         "room_decision" if action == "submit" => {
             let stage = info["round"].as_u64().context("Not a panel turn")?;
             let id = text(&info, "panel");
             ensure!(text(args, "decision_id") == id, "Stale decision");
+            let current = decisions::state(tx, channel)?;
+            let requested = text(args, "stage");
+            ensure!(
+                current["id"] == id
+                    && current["stage"] == stage
+                    && current["visible"] == false
+                    && (requested.is_empty()
+                        || requested == stage.to_string()
+                        || requested.eq_ignore_ascii_case(text(&current, "name")))
+                    && ["revision", "epoch"]
+                        .iter()
+                        .all(|k| args[*k].as_i64().unwrap_or(0) == 0),
+                "Stale decision round. Read the current decision and contribute to the assigned round."
+            );
+            ensure!(args["payload"].is_object(), "Provide the contribution");
             let response = args["payload"].to_string();
-            let record = ops::ticket(&tx, "decision", &response, &actor, "", id, &task)?;
+            let record = ops::ticket(tx, "decision", &response, &actor, "", id, &task)?;
             activity(
-                &tx,
+                tx,
                 &task,
                 &actor,
                 "panel_submission",
@@ -323,39 +524,64 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
             )?;
             json!({"saved":record,"stage":stage,"next":"Include this contribution in your final answer to end your turn."})
         }
-        "room_decision" if action == "get" => decisions::state(&tx, channel)?,
-        "room_image" => visible_material(&tx, attachment_id(text(args, "url"))?, &actor)?,
+        "room_decision" if action == "get" => {
+            let mut current = decisions::state(tx, channel)?;
+            ensure!(
+                text(args, "decision_id").is_empty() || current["id"] == args["decision_id"],
+                "This chat has no matching open decision"
+            );
+            if current.is_object() {
+                current["revealed"] = json!(decisions::visible_record(tx, text(&current, "id"))?);
+                current["revision"] = json!(0);
+                current["epoch"] = json!(0);
+            }
+            current
+        }
+        "room_image" => image_source(tx, text(args, "url"), actor)?,
         "room_markup" => {
             let source = text(args, "image");
-            let material = if let Ok(id) = attachment_id(source) {
-                visible_material(&tx, id, &actor)?
+            let mut material = if source.starts_with("/drafts/") || source.contains("/uploads/") {
+                image_source(tx, source, actor)?
             } else {
                 materials::preview(source)?
             };
-            post(&tx, channel, &actor, text(args, "summary"), &task, "markup")?;
-            let id = tx.last_insert_rowid();
-            materials::attach(&tx, id, &json!({"attachment":material}), &mut String::new())?;
+            let mut notes = material["notes"].as_array().cloned().unwrap_or_default();
             for mark in args["marks"].as_array().into_iter().flatten() {
-                tx.execute(
-                    "INSERT INTO remarks(post,point,note) VALUES(?1,?2,?3)",
-                    params![id, mark.to_string(), text(mark, "text")],
-                )?;
+                let note = mark["note"]
+                    .as_str()
+                    .or_else(|| mark["text"].as_str())
+                    .unwrap_or_default();
+                notes.push(json!({"point":mark.to_string(),"note":note}));
             }
-            activity(&tx, &task, &actor, "markup", text(args, "summary"))?;
-            json!({"post":id,"url":format!("/uploads/{id}")})
+            if args["post"] == false {
+                let id = nonce()?;
+                material["notes"] = json!(notes);
+                material["summary"] = args["summary"].clone();
+                tx.execute(
+                    "INSERT INTO markup_drafts(id,actor,material) VALUES(?1,?2,?3)",
+                    params![id, actor, material.to_string()],
+                )?;
+                json!({"posted":false,"url":format!("/drafts/{id}")})
+            } else {
+                post(tx, channel, actor, text(args, "summary"), task, "markup")?;
+                let id = tx.last_insert_rowid();
+                materials::attach(tx, id, &json!({"attachment":material}), &mut String::new())?;
+                for note in notes {
+                    tx.execute(
+                        "INSERT INTO remarks(post,point,note) VALUES(?1,?2,?3)",
+                        params![id, text(&note, "point"), text(&note, "note")],
+                    )?;
+                }
+                activity(tx, task, actor, "markup", text(args, "summary"))?;
+                json!({"posted":true,"post":id,"url":format!("/uploads/{id}")})
+            }
         }
         "room_repository" | "room_team_builder" | "room_release" | "room_browser" => {
             if matches!(action, "list" | "get" | "status") {
-                json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(&tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
+                json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
             } else {
-                let id = ops::ticket(&tx, name, &event.to_string(), &actor, "user", "", &task)?;
-                activity(
-                    &tx,
-                    &task,
-                    &actor,
-                    name,
-                    &format!("Request {id} · {action}"),
-                )?;
+                let id = ops::ticket(tx, name, &event.to_string(), &actor, "user", "", &task)?;
+                activity(tx, &task, &actor, name, &format!("Request {id} · {action}"))?;
                 json!({"request":id,"state":"open","executed":false})
             }
         }
@@ -374,8 +600,61 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         "INSERT INTO tool_events(token,label,event) VALUES(?1,?2,?3)",
         params![key, name, event.to_string()],
     )?;
-    tx.commit()?;
     Ok(result)
+}
+
+fn capture(db: &Connection, id: i64, info: &V, args: &V) -> Result<()> {
+    for path in strings(args, "files")? {
+        let root = Path::new(text(info, "review_root"));
+        ensure!(
+            root.is_absolute(),
+            "No local checkout to capture. Supply the artifact in the linked project or use an explicit revision."
+        );
+        let root = root.canonicalize()?;
+        let reference = root.join(&path);
+        let location = reference
+            .canonicalize()
+            .with_context(|| format!("Cannot capture {path}"))?;
+        ensure!(
+            location.starts_with(&root) && location.is_file(),
+            "Expected a project file: {path}"
+        );
+        let bytes = fs::read(&location)?;
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        db.execute("INSERT OR IGNORE INTO review_files(record,path,location,hash,bytes) VALUES(?1,?2,?3,?4,?5)",params![id,path,reference.to_str().context("Invalid project path")?,hash,bytes])?;
+    }
+    Ok(())
+}
+
+fn verify_artifacts(db: &Connection, id: i64) -> Result<()> {
+    let mut q = db.prepare("SELECT path,location,hash,bytes FROM review_files WHERE record=?1")?;
+    let mut it = q.query([id])?;
+    while let Some(r) = it.next()? {
+        let expected = r.get_ref(2)?.as_str()?;
+        let bytes = fs::read(r.get_ref(1)?.as_str()?)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&bytes)) == expected
+                && bytes == r.get_ref(3)?.as_blob()?,
+            "{} changed since the request. Review the new revision.",
+            r.get_ref(0)?.as_str()?
+        );
+    }
+    Ok(())
+}
+
+fn image_source(db: &Connection, source: &str, actor: &str) -> Result<V> {
+    if let Some(id) = source.strip_prefix("/drafts/") {
+        let raw: String = db
+            .query_row(
+                "SELECT material FROM markup_drafts WHERE id=?1 AND actor=?2",
+                params![id, actor],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("No matching draft for this author")?;
+        return Ok(serde_json::from_str(&raw)?);
+    }
+    visible_material(db, attachment_id(source)?, actor)
 }
 
 fn visible_material(db: &Connection, post: i64, actor: &str) -> Result<V> {
@@ -395,7 +674,7 @@ fn attachment_id(source: &str) -> Result<i64> {
 pub fn journal_sql(kind: &str) -> Result<&'static str> {
     Ok(match kind {
         "tasks" => {
-            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch)"
+            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch)"
         }
         "history" => {
             "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
@@ -440,13 +719,31 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             }
             "tasks" => view::rows(
                 db,
-                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('by',actor,'kind',kind,'body',body,'at',created)) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
+                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
             )?,
             "messages" | "posts" => view::rows(
                 db,
                 "SELECT json_object('id',p.id,'task_id',p.task,'by',p.actor,'channel',p.channel,'text',p.body,'at',p.created,'attachment',CASE WHEN m.hash IS NOT NULL THEN '/uploads/'||p.id END) FROM posts p LEFT JOIN material m ON m.post=p.id WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id",
             )?,
-            "patches" | "review_artifact" => view::rows(
+            "review_artifact" => {
+                let exact = text(args, "query")
+                    .split_once(':')
+                    .and_then(|(id, path)| Some((id.parse::<i64>().ok()?, path)));
+                let mut q=db.prepare("SELECT f.record,f.path,f.hash,f.bytes,r.task,f.location FROM review_files f JOIN records r ON r.id=f.record WHERE (?1 IS NULL OR (f.record=?1 AND f.path=?2)) AND NOT EXISTS(SELECT 1 FROM panel_turns p WHERE p.task=r.task AND p.visible=0) ORDER BY f.record,f.path")?;
+                q.query_map(params![exact.map(|(id,_)|id),exact.map(|(_,path)|path)],|r|{
+                    let id:i64=r.get(0)?;
+                    let path:String=r.get(1)?;
+                    let bytes=r.get_ref(3)?.as_blob()?;
+                    use base64::Engine;
+                    let content=match std::str::from_utf8(bytes){
+                        Ok(body)=>json!({"text":body}),
+                        Err(_)=>json!({"encoded":base64::engine::general_purpose::STANDARD.encode(bytes)})
+                    };
+                    let current=fs::read(r.get_ref(5)?.as_str()?).ok().map(|b|b==bytes);
+                    Ok(json!({"id":id,"matches_current_file":current,"key":format!("{id}:{path}"),"task_id":r.get::<_,String>(4)?,"path":path,"hash":r.get::<_,String>(2)?,"content":content}))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            "patches" => view::rows(
                 db,
                 "SELECT json_object('task_id',task,'path',path,'base',base,'candidate',candidate,'published',published) FROM file_edits",
             )?,

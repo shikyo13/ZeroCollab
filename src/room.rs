@@ -37,6 +37,7 @@ mod tests;
 mod view;
 
 const ROOM_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS imported_messages(source TEXT PRIMARY KEY, post INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS imported(id INTEGER PRIMARY KEY,section TEXT NOT NULL,doc TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_queue(singleton INTEGER PRIMARY KEY CHECK(singleton=1),folder TEXT NOT NULL,standby INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
@@ -45,6 +46,12 @@ INSERT OR IGNORE INTO channels(id,title) VALUES('general','General');
 CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,channel TEXT NOT NULL REFERENCES channels,actor TEXT NOT NULL,body TEXT NOT NULL,task TEXT,kind TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS posts_by_channel ON posts(channel,id DESC);
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,kind TEXT,task TEXT,actor TEXT,recipient TEXT,body TEXT,ref TEXT,state TEXT,result TEXT,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS markup_drafts(id TEXT PRIMARY KEY, actor TEXT NOT NULL, material TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS review_files(record INTEGER NOT NULL REFERENCES records(id), path TEXT NOT NULL, location TEXT NOT NULL, hash TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(record,path));
+CREATE TRIGGER IF NOT EXISTS updated_brief AFTER UPDATE OF title,details ON work
+WHEN NEW.title!=OLD.title OR NEW.details!=OLD.details BEGIN
+ UPDATE records SET state='superseded' WHERE task=NEW.id AND kind='review' AND state IN ('open','approved','answered');
+END;
 CREATE INDEX IF NOT EXISTS pending_records ON records(state,recipient);
 CREATE TABLE IF NOT EXISTS pinned(id INTEGER PRIMARY KEY REFERENCES records(id));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES work,phase TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,token TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,info TEXT NOT NULL);
@@ -77,9 +84,32 @@ fn paused(db: &Connection) -> Result<bool> {
 fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT revision FROM control", [], |r| r.get(0))?)
 }
+pub(crate) fn exception_key(task: &str) -> String {
+    if task.is_empty() {
+        "project".to_owned()
+    } else {
+        format!("task:{task}")
+    }
+}
 fn config(db: &Connection) -> Result<V> {
     let value: String = db.query_row("SELECT value FROM options WHERE id=1", [], |r| r.get(0))?;
     let mut c: V = serde_json::from_str(&value)?;
+    // Before namespacing, a legacy task with id "project" could collide
+    // with the project-wide exception. Recover the scope from the owner log.
+    if c["exception_keys"] != 2 {
+        let previous = c["exceptions"].take();
+        c["exceptions"] = json!({});
+        for (old, mut entry) in previous.as_object().cloned().unwrap_or_default() {
+            let task = if old == "project" {
+                db.query_row("SELECT coalesce(task,'') FROM history WHERE actor='user' AND kind='exception_approved' AND (task='' OR task='project' OR task IS NULL) ORDER BY id DESC LIMIT 1",[],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()
+            } else {
+                old
+            };
+            entry["task_id"] = json!(task);
+            c["exceptions"][exception_key(&task)] = entry;
+        }
+        c["exception_keys"] = json!(2);
+    }
     // Retire the previous shipped defaults while retaining custom settings.
     if c["limits"]["version"] != 2 {
         for (key, old) in [
@@ -110,7 +140,7 @@ fn profile(who: &str) -> V {
 fn defaults() -> V {
     let mut v = json!({"lead":"codex","backup":"opus","channel":"general","agents":{},"goal":null,
         "limits":{"version":2,"ready_task_wakes":1,"agent_turns":0,"input_chars":0,"turn_seconds":0,"parallel_agents":0,"project_seconds":0},
-        "exceptions":{},"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}});
+        "exceptions":{},"exception_keys":2,"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}});
     for k in providers::NAMES {
         v["agents"][k] = profile(k);
     }
@@ -416,6 +446,17 @@ impl Room {
                 } else {
                     if !folder.is_empty() {
                         tx.execute("INSERT OR IGNORE INTO linked_folders SELECT id,path FROM projects WHERE active=1 AND path<>'' AND path<>?1",[folder])?;
+                        let data = self
+                            .data
+                            .db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        if let Some(old) = files::link_folder(&data, folder)? {
+                            tx.execute(
+                                "DELETE FROM linked_folders WHERE project=?1 AND path=?2",
+                                params![self.id, old],
+                            )?;
+                        }
+                        data.commit()?;
                         tx.execute(
                             "DELETE FROM linked_folders WHERE project=?1 AND path=?2",
                             params![self.id, folder],
@@ -1027,7 +1068,8 @@ impl LocalTeam {
             [], |r|r.get::<_,bool>(0))?;
         self.next_poll = std::time::Instant::now()
             + Duration::from_secs(future.unwrap_or(30).clamp(1, 30) as u64);
-        Ok(!self.standby && future.is_none() && !checkins)
+        let waiting_for_folder:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE phase='project' AND state='queued' AND json_extract(info,'$.folder') IS NOT ?1)",[self.folder.as_deref()],|r|r.get(0))?;
+        Ok(!self.standby && future.is_none() && !checkins && !waiting_for_folder)
     }
 }
 
@@ -1166,6 +1208,7 @@ pub(crate) fn run(
                     "devices" => Ok(providers::devices()),
                     "journal" => view::journal(&room.data.db, b),
                     "message" => view::message(&room.data.db, b),
+                    "page_messages" => view::page_messages(&room.data.db, b),
                     "preview" => materials::preview(text(b, "path")),
                     "open" => {
                         let post = b["post"].as_i64().context("Choose a message")?;
@@ -1303,9 +1346,13 @@ pub(crate) fn run(
                 }
                 return Ok(String::new());
             }
+            let reconnect = a == "control"
+                && op == "repository"
+                && input["body"]["forget"] != true
+                && local.as_ref().is_some_and(|t| t.active.is_empty());
             if a == "control"
-                && matches!(op, "project_switch" | "repository")
-                && local.as_ref().is_some_and(|team| team.active.is_empty())
+                && op == "project_switch"
+                && local.as_ref().is_some_and(|t| t.active.is_empty())
             {
                 room.data.db.execute("DELETE FROM local_queue", [])?;
                 local = None;
@@ -1318,6 +1365,7 @@ pub(crate) fn run(
             }
             if a == "control"
                 && op == "repository"
+                && !reconnect
                 && local.as_ref().is_some_and(|t| t.folder.is_some())
             {
                 ensure!(
@@ -1331,6 +1379,12 @@ pub(crate) fn run(
                 None
             };
             let id = room.command(&input)?;
+            if reconnect {
+                let standby = local.as_ref().is_some_and(|t| t.standby);
+                let team = LocalTeam::connect(&room, &json!({"standby":standby}))?;
+                team.remember(&room)?;
+                local = Some(team);
+            }
             if let Some(team) = launch {
                 team.remember(&room)?;
                 local = Some(team);

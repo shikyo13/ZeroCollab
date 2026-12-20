@@ -771,7 +771,8 @@ impl Studio {
         }
     }
     pub(super) fn exception(&mut self, ui: &mut Ui, p: Paint, id: &str) {
-        let scope = if id.is_empty() { "project" } else { id };
+        let scope_key = crate::workspace::room::exception_key(id);
+        let scope = scope_key.as_str();
         let current = self.runtime["exceptions"]
             .get(scope)
             .cloned()

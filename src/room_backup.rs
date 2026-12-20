@@ -37,6 +37,68 @@ fn projects(cat: &Connection) -> Result<Vec<String>> {
     ensure!(out.len() > 1, "Missing projects");
     Ok(out)
 }
+// Traverse the actual room-owned workspace on either side. Paths in an
+// imported manifest are checksums to compare, never filesystem instructions.
+fn workspace(src: &Path, out: &Path) -> Result<(BTreeMap<String, String>, u64)> {
+    let mut entries = BTreeMap::new();
+    let mut size = 0;
+    let mut pending = vec![PathBuf::from("work")];
+    while let Some(relative) = pending.pop() {
+        let from = src.join(&relative);
+        let meta = match fs::symlink_metadata(&from) {
+            Ok(m) => m,
+            Err(e) if relative == Path::new("work") && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    == 0,
+                "Workspace link requires separate backup: {}",
+                from.display()
+            );
+        }
+        ensure!(
+            !meta.is_symlink(),
+            "Workspace link requires separate backup: {}",
+            from.display()
+        );
+        let name = relative
+            .to_str()
+            .context("Expected a Unicode workspace path")?
+            .replace('\\', "/");
+        let dest = out.join(&relative);
+        if meta.is_dir() {
+            fs::create_dir(&dest)?;
+            entries.insert(format!("{name}/"), "directory".into());
+            for child in fs::read_dir(&from)? {
+                pending.push(relative.join(child?.file_name()));
+            }
+        } else {
+            ensure!(
+                meta.is_file(),
+                "Unsupported file in workspace: {}",
+                from.display()
+            );
+            let mut file = fs::File::create_new(&dest)?;
+            size += std::io::copy(&mut fs::File::open(&from)?, &mut file)?;
+            file.sync_all()?;
+            let sum = digest(&dest)?;
+            ensure!(
+                sum == digest(&from)?,
+                "Workspace changed during backup: {name}"
+            );
+            entries.insert(name, sum);
+        }
+    }
+    Ok((entries, size))
+}
+
 pub(super) fn copy(room: &Room, op: &str, path: &str) -> Result<V> {
     let restoring = op == "restore";
     let src = if restoring {
@@ -67,10 +129,6 @@ pub(super) fn copy(room: &Room, op: &str, path: &str) -> Result<V> {
     } else {
         projects(&room.catalog.db)?
     };
-    ensure!(
-        !restoring || sums.len() == list.len(),
-        "Unexpected backup inventory"
-    );
     let base = room.root.parent().context("No parent folder")?;
     let stage = tempfile::Builder::new()
         .prefix(".zc-copy-")
@@ -108,7 +166,18 @@ pub(super) fn copy(room: &Room, op: &str, path: &str) -> Result<V> {
         size += f.metadata()?.len();
         f.sync_all()?;
     }
-    if !restoring {
+    let (contents, bytes) = workspace(src, stage.path())?;
+    size += bytes;
+    if restoring {
+        ensure!(
+            sums.len() == list.len() + contents.len()
+                && contents
+                    .iter()
+                    .all(|(path, sum)| sums.get(path) == Some(sum)),
+            "Workspace inventory or checksum mismatch"
+        );
+    } else {
+        sums.extend(contents);
         let mut f = fs::File::create_new(stage.path().join("Manifest.json"))?;
         f.write_all(&serde_json::to_vec_pretty(&sums)?)?;
         f.sync_all()?;
@@ -134,6 +203,9 @@ fn verify_saved_room_and_fail_closed_on_corruption() -> Result<()> {
         &mut r,
         json!({"action":"message","channel":"general","update":"keep this"}),
     )?;
+    let sample = "work/home/measurements/trial.csv";
+    fs::create_dir_all(r.root.join("work/home/measurements"))?;
+    fs::write(r.root.join(sample), "x,y\n2,7")?;
     let backup = copy(&r, "backup", "")?;
     assert_eq!(backup["projects"], 2);
     let src = text(&backup, "path");
@@ -157,6 +229,12 @@ fn verify_saved_room_and_fail_closed_on_corruption() -> Result<()> {
             .query_row("SELECT count(*) FROM posts", [], |row| row.get::<_, i64>(0))?,
         2
     );
+    assert_eq!(fs::read_to_string(open.root.join(sample))?, "x,y\n2,7");
+    fs::write(Path::new(src).join(sample), "changed")?;
+    assert!(copy(&r, "restore", src).is_err());
+    fs::remove_file(Path::new(src).join(sample))?;
+    assert!(copy(&r, "restore", src).is_err());
+    fs::write(Path::new(src).join(sample), "x,y\n2,7")?;
     fs::write(Path::new(src).join("project-home.zcwork"), "bad")?;
     assert!(copy(&r, "restore", src).is_err());
     Ok(())

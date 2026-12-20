@@ -12,7 +12,7 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
         .and_then(|v| v.to_str())
         .unwrap_or_default();
     if extension.eq_ignore_ascii_case("jsonl") && path.is_file() {
-        let count = conversation(dst, path)?;
+        let count = conversation(dst, path, shared_log(path))?;
         ensure!(count > 0, "No conversation messages found");
         activity(dst, "", "archive", "imported", &format!("{count} messages"))?;
         return Ok(());
@@ -71,6 +71,7 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
         for (file, section) in [
             ("agents.json", "agents"),
             ("project.json", "project"),
+            ("goal.json", "goals"),
             ("team-builder.json", "team-builder"),
         ] {
             let file = path.join(file);
@@ -80,7 +81,11 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
                 if section == "agents" {
                     roster(dst, c, &value)?;
                 }
-                source_record(dst, section, &value)?;
+                if section == "goals" {
+                    entries += material(dst, section, value, &mut links)?;
+                } else {
+                    source_record(dst, section, &value)?;
+                }
             }
         }
         let decisions = path.join("decisions.json");
@@ -105,8 +110,23 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
         for file in ["zerocollab_log.jsonl", "room_log.jsonl", "messages.jsonl"] {
             let log = path.join(file);
             if log.is_file() {
-                messages = conversation(dst, &log)?;
+                messages = conversation(dst, &log, false)?;
                 break;
+            }
+        }
+        // The old desktop shared one message store across project folders.
+        // Only sessions recorded in this project's manifest belong here.
+        if messages == 0
+            && let Some(projects) = path.parent().filter(|p| p.ends_with("projects"))
+            && let Some(data) = projects.parent()
+        {
+            if let Some(log) = ["zerocollab_log.jsonl", "room_log.jsonl"]
+                .into_iter()
+                .map(|name| data.join(name))
+                .find(|f| f.is_file())
+                && project_sessions(dst)?.is_some()
+            {
+                messages = conversation(dst, &log, true)?;
             }
         }
     }
@@ -352,12 +372,48 @@ fn material(dst: &Connection, section: &str, doc: V, links: &mut Vec<V>) -> Resu
 
 // Accept the historical message store and native CLI exports. A tool call,
 // hidden reasoning or provider account metadata is not a chat message.
-fn conversation(dst: &Connection, path: &Path) -> Result<usize> {
+fn shared_log(path: &Path) -> bool {
+    (path.ends_with("zerocollab_log.jsonl") || path.ends_with("room_log.jsonl"))
+        && path
+            .parent()
+            .is_some_and(|root| root.join("projects").is_dir())
+}
+
+fn project_sessions(dst: &Connection) -> Result<Option<BTreeSet<String>>> {
+    let raw: Option<String> = dst
+        .query_row(
+            "SELECT doc FROM imported WHERE section='project' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let manifest: V = serde_json::from_str(&raw)?;
+    let mut sessions = BTreeSet::new();
+    for s in manifest["sessions"].as_array().into_iter().flatten() {
+        let tag = s.as_str().unwrap_or_else(|| text(s, "id"));
+        if !tag.is_empty() {
+            sessions.insert(tag.to_owned());
+        }
+    }
+    Ok(Some(sessions))
+}
+
+fn conversation(dst: &Connection, path: &Path, shared: bool) -> Result<usize> {
+    let allowed = if shared { project_sessions(dst)? } else { None };
+    let mut occurrence = std::collections::HashMap::new();
+    let source = providers::digest(&path.canonicalize()?.to_string_lossy());
     let input = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut count = 0;
     let mut channels = std::collections::BTreeMap::new();
     for item in serde_json::Deserializer::from_reader(input).into_iter::<V>() {
         let doc = item?;
+        if allowed
+            .as_ref()
+            .is_some_and(|sessions| !sessions.contains(text(&doc, "channel")))
+        {
+            continue;
+        }
         let (actor, body) = if doc["sender"].is_string() && doc["text"].is_string() {
             let mut body = text(&doc, "text").to_owned();
             if doc["attachments"].as_array().is_some_and(|a| !a.is_empty()) {
@@ -397,6 +453,20 @@ fn conversation(dst: &Connection, path: &Path) -> Result<usize> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Import")
         });
+        // Hash only the visible message, its provenance and occurrence.
+        // Repeated identical messages within a transcript are intentional.
+        let signature = providers::digest(
+            &json!([source, tag, doc["id"], doc["timestamp"], actor, body]).to_string(),
+        );
+        let index = occurrence.entry(signature.clone()).or_insert(0usize);
+        *index += 1;
+        let key = format!("{signature}:{index}");
+        let previous:Option<String>=dst.query_row("SELECT p.channel FROM imported_messages m JOIN posts p ON p.id=m.post WHERE m.source=?1",[&key],|row|row.get(0)).optional()?;
+        if let Some(channel) = previous {
+            channels.insert(tag.to_owned(), channel);
+            count += 1;
+            continue;
+        }
         if !channels.contains_key(tag) {
             let id = nonce()?;
             let title = format!("{tag} · imported");
@@ -413,6 +483,10 @@ fn conversation(dst: &Connection, path: &Path) -> Result<usize> {
             channels.insert(tag.to_owned(), id);
         }
         dst.execute("INSERT INTO posts(channel,actor,body,task,kind,created) VALUES(?1,?2,?3,'','imported',coalesce(?4,unixepoch(?5,'subsec'),unixepoch('subsec')))",params![channels[tag],actor,body,doc["timestamp"].as_f64(),doc["timestamp"].as_str()])?;
+        dst.execute(
+            "INSERT INTO imported_messages(source,post) VALUES(?1,?2)",
+            params![key, dst.last_insert_rowid()],
+        )?;
         count += 1;
     }
     Ok(count)

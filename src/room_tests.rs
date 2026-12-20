@@ -359,11 +359,14 @@ fn long_replies_and_repeated_outages_do_not_stop_a_project() -> Result<()> {
     for n in 5..8 {
         let turn = take(&mut room, n)?;
         let mut note = reply(&turn, "note", "");
-        note["report"]["text"] = json!("λ".repeat(65000));
+        note["report"]["text"] = json!("λ".repeat(150000));
         finish(&mut room.data.db, text(&turn, "key"), &note)?;
     }
     let last = take(&mut room, 8)?;
     assert!(text(&last, "prompt").len() > 256000);
+    assert_eq!(text(&last, "prompt").matches('λ').count(), 150000);
+    let retained: i64 = room.data.db.query_row("SELECT count(*) FROM receipts WHERE length(json_extract(data,'$.reply.report.text'))=150000",[], |r|r.get(0))?;
+    assert_eq!(retained, 3);
     deliver(&mut room, &last, "finish", "")?;
     Ok(())
 }
@@ -776,6 +779,8 @@ fn ambiguous_delivery_and_pause_are_held() {
     control(&mut r, "retry", json!({"task_id":id})).unwrap();
     let newer = call(&mut r, 1, "codex");
     assert_ne!(newer["key"], f["key"]);
+    assert!(text(&newer, "prompt").contains("Result of delegate for opus"));
+    assert!(text(&newer, "prompt").contains("interrupted_reply"));
     send(&mut r, json!({"action":"pause"})).unwrap();
     assert!(deliver(&mut r, &newer, "delegate", "opus").is_err());
     assert_eq!(
@@ -999,6 +1004,31 @@ fn clearing_ready_withdraws_a_pending_handoff_before_restart() {
     assert_eq!(pending(&mut room), "gemini");
 }
 #[test]
+fn unassigned_work_can_be_edited_after_dragging() -> Result<()> {
+    let (_dir, mut room) = home();
+    let id = send(
+        &mut room,
+        json!({"action":"create","title":"Check the control"}),
+    )?;
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":id,"status":"working"}),
+    )?;
+    send(
+        &mut room,
+        json!({"action":"update","task_id":id,"title":"Recheck both controls"}),
+    )?;
+    let title: String = room.data.db.query_row(
+        "SELECT title FROM work WHERE id=?1 AND status='working'",
+        [id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(title, "Recheck both controls");
+    Ok(())
+}
+
+#[test]
 fn closing_a_conversation_keeps_its_own_window_and_protects_inflight_work() {
     let (_dir, mut room) = home();
     control(&mut room, "channel", json!({"name":"Calibration"})).unwrap();
@@ -1044,6 +1074,21 @@ fn closing_a_conversation_keeps_its_own_window_and_protects_inflight_work() {
         .is_err()
     );
     room.data.db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO posts(channel,actor,body,kind) SELECT 'general','user',i,'chat' FROM n",[]).unwrap();
+    let page = |query: V| view::page_messages(&room.data.db, &query).unwrap();
+    assert_eq!(
+        page(json!({"channel":name,"before":i64::MAX}))["messages"],
+        json!([])
+    );
+    let latest = page(json!({"channel":"general","before":i64::MAX}));
+    assert_eq!(latest["earlier"], true);
+    let first = &latest["messages"][0]["id"];
+    let previous = page(json!({"channel":"general","before":first}));
+    assert_eq!(previous["earlier"], false);
+    assert_eq!(previous["messages"][0]["text"], "1");
+    assert_eq!(previous["messages"][107]["text"], "108");
+    let next = page(json!({"channel":"general","after":previous["messages"][107]["id"]}));
+    assert_eq!(next["messages"], latest["messages"]);
+    assert_eq!(next["newer"], false);
     control(&mut room, "restore_chat", json!({"name":name})).unwrap();
     assert!(visible(&mut room));
     let id = ready(&mut room, "opus");
@@ -2166,14 +2211,45 @@ fn separate_project_checkouts_keep_dirty_work_and_peer_access() -> Result<()> {
 fn compare_archived_projects() -> Result<()> {
     let source = PathBuf::from(std::env::var_os("ZC_IMPORT_SAMPLES").context("ZC_IMPORT_SAMPLES")?);
     let mut failures = 0;
+    let mut messages = std::collections::BTreeMap::new();
+    if let Some(log) = source
+        .parent()
+        .map(|root| root.join("zerocollab_log.jsonl"))
+        .filter(|f| f.is_file())
+    {
+        for line in fs::read_to_string(log)?
+            .lines()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let entry: V = serde_json::from_str(line)?;
+            if let Some(channel) = entry["channel"].as_str()
+                && entry["sender"].is_string()
+                && entry["text"].is_string()
+                && (!text(&entry, "text").trim().is_empty()
+                    || entry["attachments"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty()))
+            {
+                *messages.entry(channel.to_owned()).or_insert(0usize) += 1;
+            }
+        }
+    }
     for sample in fs::read_dir(source)? {
         let sample = sample?.path();
         if !sample.is_dir() {
             continue;
         }
         let (dir, mut room) = home();
-        let copied = dir.path().join("Import");
-        fs::create_dir(&copied)?;
+        let copied = dir.path().join("projects/Import");
+        fs::create_dir_all(&copied)?;
+        if let Some(shared) = sample
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("zerocollab_log.jsonl"))
+            .filter(|p| p.is_file())
+        {
+            fs::copy(shared, dir.path().join("zerocollab_log.jsonl"))?;
+        }
         for file in [
             "room.db",
             "coordination.json",
@@ -2182,6 +2258,7 @@ fn compare_archived_projects() -> Result<()> {
             "agents.json",
             "team-builder.json",
             "project.json",
+            "goal.json",
         ] {
             let source = sample.join(file);
             if source.is_file() {
@@ -2232,9 +2309,28 @@ fn compare_archived_projects() -> Result<()> {
             0
         };
         let n = |k: &str| counts.get(k).copied().unwrap_or_default();
-        let empty =
-            n("tasks") + archived + n("spec") + n("notes") + n("reviews") + n("followups") + team
-                == 0;
+        let manifest = copied.join("project.json");
+        let project: V = if manifest.is_file() {
+            serde_json::from_slice(&fs::read(manifest)?)?
+        } else {
+            V::Null
+        };
+        let expected_messages = project["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| messages.get(text(s, "id")))
+            .sum::<usize>();
+        let empty = n("tasks")
+            + archived
+            + n("spec")
+            + n("notes")
+            + n("reviews")
+            + n("followups")
+            + team
+            + expected_messages
+            + usize::from(copied.join("goal.json").is_file())
+            == 0;
         let result = control(&mut room, "import_legacy", json!({"path":copied}));
         let db = &room.data.db;
         let num = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0).map(|n| n as usize));
@@ -2250,6 +2346,7 @@ fn compare_archived_projects() -> Result<()> {
             num("SELECT count(*) FROM records WHERE kind='followup'")?,
             num("SELECT count(*) FROM records WHERE ref='Imported · notes'")?,
             num("SELECT count(*) FROM records WHERE ref='Imported · decisions'")?,
+            num("SELECT count(*) FROM imported_messages")?,
         ];
         let expected = [
             n("tasks") + archived,
@@ -2258,12 +2355,14 @@ fn compare_archived_projects() -> Result<()> {
             n("followups"),
             n("notes"),
             team,
+            expected_messages,
         ];
         println!(
-            "{:?} expected {expected:?}, observed {actual:?}, links {}, original revisions {}, live jobs {}",
+            "{:?} expected {expected:?}, observed {actual:?}, links {}, original revisions {}, messages {}, live jobs {}",
             sample.file_name().unwrap(),
             num("SELECT count(*) FROM edge")?,
             num("SELECT count(*) FROM history")?,
+            num("SELECT count(*) FROM imported_messages")?,
             num("SELECT count(*) FROM jobs")?
         );
         failures += usize::from(
@@ -3223,6 +3322,554 @@ fn sustained_room_load() -> Result<()> {
     eprintln!(
         "{cards} cards, {turns} turns, {total} DB bytes, open {open_us}us, claim median/p95 {}/{}us, save {}/{}us, desktop dispatch+serialize samples {frame_us:?}us",
         claim_us[64], claim_us[121], commit_us[64], commit_us[121]
+    );
+    Ok(())
+}
+
+#[test]
+fn sealed_followups_wait_for_actual_reveal() -> Result<()> {
+    let (_dir, mut room) = home();
+    send(
+        &mut room,
+        json!({"action":"message","channel":"general","update":"Check both claims","panel":true,"route":"all","confirmed_team":["codex","gemini","opus"]}),
+    )?;
+    send(&mut room, json!({"action":"resume"}))?;
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let first = claim(&mut room.data.db, 0)?.unwrap();
+    let second = claim(&mut room.data.db, 1)?.unwrap();
+    let third = claim(&mut room.data.db, 2)?.unwrap();
+    let a = text(&first, "key");
+    let b = text(&second, "key");
+    let info = decisions::state(&room.data.db, "general")?;
+    assert!(
+        agent::call(
+            &path,
+            a,
+            "room_decision",
+            &json!({"action":"get","decision_id":"another"})
+        )
+        .is_err()
+    );
+    assert!(agent::call(&path,a,"room_decision",&json!({"action":"submit","decision_id":info["id"],"stage":"votes","epoch":87,"revision":3,"payload":{"text":"stale"}})).is_err());
+    let r = agent::call(
+        &path,
+        a,
+        "room_followup",
+        &json!({"action":"create","assigned_to":"opus","text":"PRIVATE-CHILD"}),
+    )?;
+    assert_eq!(r["sealed"], true);
+    for section in [
+        "tasks",
+        "journal/tasks",
+        "history",
+        "messages",
+        "records",
+        "tools",
+    ] {
+        let peer = agent::call(
+            &path,
+            b,
+            "room_read",
+            &json!({"section":section,"query":"PRIVATE-CHILD"}),
+        )?;
+        assert_eq!(peer["total"], 0, "{section}");
+    }
+    for f in [&first, &second, &third] {
+        deliver(&mut room, f, "answer", "")?;
+    }
+    assert!(claim(&mut room.data.db, 3)?.is_none());
+    control(&mut room, "panel_reveal", info)?;
+    let f = claim(&mut room.data.db, 4)?.context("Follow-up missing after reveal")?;
+    assert!(text(&f, "prompt").contains("PRIVATE-CHILD"));
+    assert_eq!(f["provider"], "opus");
+    Ok(())
+}
+
+#[test]
+fn private_markup_stays_out_of_shared_room() -> Result<()> {
+    let (dir, mut room) = home();
+    let png = dir.path().join("test.png");
+    image::RgbaImage::new(4, 4).save(&png)?;
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    ready(&mut room, "codex");
+    ready(&mut room, "opus");
+    send(&mut room, json!({"action":"resume"}))?;
+    let f = claim(&mut room.data.db, 0)?.unwrap();
+    let g = claim(&mut room.data.db, 1)?.unwrap();
+    let key = text(&f, "key");
+    let receipt = agent::call(
+        &path,
+        key,
+        "room_markup",
+        &json!({"image":png,"summary":"PRIVATE-MARK","post":false,"marks":[{"kind":"pin","note":"local","x1":0.5,"y1":0.5}]}),
+    )?;
+    assert_eq!(receipt["posted"], false);
+    let image = json!({"url":receipt["url"]});
+    let own = agent::call(&path, key, "room_image", &image)?;
+    assert_eq!(own["notes"][0]["note"], "local");
+    assert!(agent::call(&path, text(&g, "key"), "room_image", &image).is_err());
+    // Search results are themselves journalled as tool activity. Inspect
+    // unfiltered reads to avoid injecting the marker into the peer's query.
+    for section in ["messages", "tasks", "tools", "history"] {
+        let peer = agent::call(
+            &path,
+            text(&g, "key"),
+            "room_read",
+            &json!({"section":section}),
+        )?;
+        assert!(!peer.to_string().contains("PRIVATE-MARK"), "{section}");
+    }
+    assert!(materials::library(&room.data.db)?.is_empty());
+    let public = agent::call(
+        &path,
+        key,
+        "room_markup",
+        &json!({"image":receipt["url"],"summary":"Public","post":true}),
+    )?;
+    assert_eq!(public["posted"], true);
+    let item = agent::call(
+        &path,
+        text(&g, "key"),
+        "room_image",
+        &json!({"url":public["url"]}),
+    )?;
+    assert_eq!(item["notes"][0]["note"], "local");
+    Ok(())
+}
+
+#[test]
+fn approval_follows_brief_and_peer_revision() -> Result<()> {
+    let (_dir, mut room) = home();
+    let card = send(
+        &mut room,
+        json!({"action":"create","owner":"codex","title":"Original"}),
+    )?;
+    for cmd in [
+        json!({"action":"update","task_id":card,"status":"working"}),
+        json!({"action":"submit","task_id":card,"reviewer":"opus","update":"proof"}),
+        json!({"action":"approve","task_id":card,"reviewer":"opus","digest":providers::digest("proof"),"update":"confirmed"}),
+    ] {
+        send(&mut room, cmd)?;
+    }
+    send(
+        &mut room,
+        json!({"action":"update","task_id":card,"details":"New requirement"}),
+    )?;
+    assert!(
+        send(
+            &mut room,
+            json!({"action":"update","task_id":card,"status":"done"})
+        )
+        .is_err()
+    );
+    let db = &room.data.db;
+    assert!(db.query_row(
+        "SELECT status='open' AND submitted IS NULL AND approved IS NULL FROM work WHERE id=?1",
+        [&card],
+        |r| r.get::<_, bool>(0)
+    )?);
+    let path = PathBuf::from(db.path().unwrap());
+    let pinned = ops::ticket(db, "decision", "Original", "user", "", "", "")?;
+    db.execute("INSERT INTO pinned VALUES(?1)", [pinned])?;
+    ready(&mut room, "codex");
+    ready(&mut room, "opus");
+    send(&mut room, json!({"action":"resume"}))?;
+    let f = claim(&mut room.data.db, 0)?.unwrap();
+    let g = claim(&mut room.data.db, 1)?.unwrap();
+    let (a, b) = if f["provider"] == "codex" {
+        (&f, &g)
+    } else {
+        (&g, &f)
+    };
+    let a = text(a, "key");
+    let b = text(b, "key");
+    let mut req = json!({"action":"request","task_id":card,"reviewer":"codex","text":"Check","revision":"R1","notify":false});
+    assert!(agent::call(&path, a, "room_review", &req).is_err());
+    req["reviewer"] = json!("opus");
+    let rev = agent::call(&path, a, "room_review", &req)?;
+    let mut verdict = json!({"action":"respond","review_id":rev["id"],"verdict":"approved","revision":"R2","text":"Inspected evidence"});
+    assert!(agent::call(&path, b, "room_review", &verdict).is_err());
+    verdict["revision"] = json!("R1");
+    assert_eq!(
+        agent::call(&path, b, "room_review", &verdict)?["state"],
+        "approved"
+    );
+    assert!(
+        agent::call(
+            &path,
+            a,
+            "room_update",
+            &json!({"kind":"decision","text":"Replacement","supersedes":pinned})
+        )
+        .is_err()
+    );
+    assert!(room.data.db.query_row(
+        "SELECT state='saved' FROM records WHERE id=?1",
+        [pinned],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[test]
+fn independent_review_receipt_is_bound_to_its_artifacts() -> Result<()> {
+    let (dir, mut room) = home();
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let file = dir.path().join("calibration.txt");
+    std::fs::write(&file, "calibration 734")?;
+    let folder = dir.path().to_str().unwrap();
+    let card = start_project(&mut room, folder, "Inspect actual data", 0)?;
+    let a = scheduler::claim_for(&mut room.data.db, 0, Some(folder))?.unwrap();
+    let key = text(&a, "key");
+    let mut ask = json!({"action":"request","task_id":card,"reviewer":"opus","text":"Recompute","revision":"first","files":["absent.txt"]});
+    assert!(agent::call(&path, key, "room_review", &ask).is_err());
+    std::fs::write(dir.path().join("calibration.txt.notes"), "Other record")?;
+    ask["files"] = json!(["calibration.txt", "calibration.txt.notes"]);
+    let receipt = agent::call(&path, key, "room_review", &ask)?;
+    let id = receipt["id"].as_i64().unwrap();
+    let review = scheduler::claim_for(&mut room.data.db, 1, Some(folder))?.unwrap();
+    let peer = text(&review, "key");
+    let result = agent::call(
+        &path,
+        peer,
+        "room_read",
+        &json!({"section":"review_artifact","query":format!("{id}:calibration.txt")}),
+    )?;
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["items"][0]["matches_current_file"], true);
+    assert_eq!(result["items"][0]["content"]["text"], "calibration 734");
+    let verdict = json!({"action":"respond","review_id":id,"revision":"first","verdict":"approved","text":"Verified calibration"});
+    let verdict = crate::protocol::arguments("room_review", verdict)?;
+    std::fs::write(&file, "calibration 1734")?;
+    assert!(agent::call(&path, peer, "room_review", &verdict).is_err());
+    std::fs::write(&file, "calibration 734")?;
+    assert_eq!(
+        agent::call(&path, peer, "room_review", &verdict)?["state"],
+        "approved"
+    );
+    Ok(())
+}
+
+#[test]
+fn peer_transfer_needs_the_recipient_and_retains_attribution() -> Result<()> {
+    let (_dir, mut room) = home();
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let card = send(
+        &mut room,
+        json!({"action":"create","title":"Transfer","owner":"codex"}),
+    )?;
+    ready(&mut room, "codex");
+    ready(&mut room, "opus");
+    send(&mut room, json!({"action":"resume"}))?;
+    let f = claim(&mut room.data.db, 0)?.unwrap();
+    let g = claim(&mut room.data.db, 1)?.unwrap();
+    let (a, b) = if f["provider"] == "codex" {
+        (&f, &g)
+    } else {
+        (&g, &f)
+    };
+    let act = |frame: &V, action: &str, owner: &str| {
+        agent::call(
+            &path,
+            text(frame, "key"),
+            "room_task",
+            &json!({"task_id":card,"action":action,"owner":owner}),
+        )
+    };
+    assert!(act(b, "claim", "").is_err());
+    assert_eq!(act(a, "delegate", "opus")?["pending"], "opus");
+    let before = act(b, "get", "")?;
+    assert_eq!(before["items"][0]["owner"], "codex");
+    assert_eq!(before["items"][0]["pending"], "opus");
+    assert!(act(a, "accept", "").is_err());
+    act(b, "accept", "")?;
+    let after = act(a, "get", "")?;
+    assert_eq!(after["items"][0]["owner"], "opus");
+    assert!(after["items"][0]["pending"].is_null());
+    assert_eq!(
+        after["items"][0]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["by"],
+        "opus"
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_task_named_project_cannot_change_unrelated_work() -> Result<()> {
+    let (_dir, mut r) = home();
+    r.data.db.execute("INSERT INTO work(id,title,owner,status,details,next,priority,changed,updated) VALUES('project','Historical assignment','codex','open','','',3,0,0)",[])?;
+    control(
+        &mut r,
+        "exception",
+        json!({"approved":true,"task_id":"project","text":"ONLY_FOR_ONE_TASK","turn_seconds":71}),
+    )?;
+    send(
+        &mut r,
+        json!({"action":"message","channel":"general","update":"@opus unrelated ordinary chat"}),
+    )?;
+    send(&mut r, json!({"action":"resume"}))?;
+    let f = call(&mut r, 0, "opus");
+    assert!(!text(&f, "prompt").contains("ONLY_FOR_ONE_TASK"));
+    assert_eq!(f["timeout"], 0, "task exception reached unrelated chat");
+    let c = config(&r.data.db)?;
+    assert_eq!(c["exceptions"]["task:project"]["turn_seconds"], 71);
+    assert!(c["exceptions"]["project"].is_null());
+    Ok(())
+}
+
+#[test]
+fn nested_assignment_keeps_dependencies_scope_and_priority() -> Result<()> {
+    let (dir, mut r) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = start_project(&mut r, folder, "Verify old data ORIGINAL_MARK", 0)?;
+    let dep = send(
+        &mut r,
+        json!({"action":"create","title":"Await raw input","owner":"gemini"}),
+    )?;
+    control(
+        &mut r,
+        "exception",
+        json!({"approved":true,"task_id":id,"text":"ONLY_FOR_TREE","turn_seconds":333}),
+    )?;
+    let f = scheduler::claim_for(&mut r.data.db, 0, Some(folder))?.unwrap();
+    control(
+        &mut r,
+        "steer_task",
+        json!({"task_id":id,"text":"CORRECTION_MARK"}),
+    )?;
+    let run = crate::transport::Run::Project {
+        path: PathBuf::from(r.data.db.path().unwrap()),
+        token: text(&f, "key").into(),
+    };
+    let request = crate::protocol::arguments(
+        "room_task",
+        json!({"action":"delegate","task_id":id,"owner":"opus","title":"Check records","details":"Verify raw findings","depends_on":[dep],"paths":["results.csv"],"priority":1}),
+    )?;
+    let response = run.send("room_task", &request, 0)?;
+    let child = text(&response, "task_id");
+    let counts:(i64,i64,i64)=r.data.db.query_row("SELECT (SELECT count(*) FROM edge WHERE task=?1),(SELECT count(*) FROM scope WHERE task=?1),priority FROM work WHERE id=?1",[child],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?)))?;
+    let g = scheduler::claim_for(&mut r.data.db, 1, Some(folder))?;
+    assert!(g.is_none());
+    control(&mut r, "move_card", json!({"task_id":dep,"status":"done"}))?;
+    let child = scheduler::claim_for(&mut r.data.db, 2, Some(folder))?.unwrap();
+    let prompt = text(&child, "prompt");
+    assert!(
+        prompt.contains("ORIGINAL_MARK")
+            && prompt.contains("CORRECTION_MARK")
+            && prompt.contains("ONLY_FOR_TREE")
+    );
+    assert_eq!(child["timeout"], 333);
+    assert_eq!(counts, (1, 1, 1));
+    Ok(())
+}
+
+#[test]
+fn revocation_retires_experiment_session() -> Result<()> {
+    let (dir, mut r) = home();
+    let folder = dir.path().to_str().unwrap();
+    control(&mut r, "repository", json!({"path":folder}))?;
+    control(
+        &mut r,
+        "exception",
+        json!({"approved":true,"text":"EXPERIMENT_ONLY","turn_seconds":123}),
+    )?;
+    send(
+        &mut r,
+        json!({"action":"message","channel":"general","update":"@opus first"}),
+    )?;
+    send(&mut r, json!({"action":"resume"}))?;
+    let f = scheduler::claim_for(&mut r.data.db, 0, Some(folder))?.unwrap();
+    assert_eq!(f["timeout"], 123);
+    r.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+        params![
+            text(&f, "key"),
+            json!({"provider":"opus","session":"previous-experiment-session"}).to_string()
+        ],
+    )?;
+    deliver(&mut r, &f, "answer", "")?;
+    control(&mut r, "exception", json!({"revoke":true}))?;
+    send(
+        &mut r,
+        json!({"action":"message","channel":"general","update":"@opus next"}),
+    )?;
+    let g = scheduler::claim_for(&mut r.data.db, 1, Some(folder))?.unwrap();
+    assert!(g["resume"].is_null());
+    assert!(!text(&g, "prompt").contains("EXPERIMENT_ONLY"));
+    assert_eq!(g["timeout"], 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_project_selects_its_own_sessions_once() -> Result<()> {
+    for name in ["zerocollab_log.jsonl", "room_log.jsonl"] {
+        let (dir, mut r) = home();
+        let old = dir.path().join("data/projects/abc12345");
+        std::fs::create_dir_all(&old)?;
+        std::fs::write(
+            old.join("project.json"),
+            r#"{"name":"Left","path":"","sessions":[{"id":"left","title":"Team"}]}"#,
+        )?;
+        std::fs::write(
+            old.join("coordination.json"),
+            r#"{"tasks":[{"id":"project","title":"Narrow scope","status":"open","owner":"codex","paths":[],"depends_on":[]}]}"#,
+        )?;
+        std::fs::write(
+            old.join("goal.json"),
+            r#"{"text":"GOAL_MARKER","channel":"left"}"#,
+        )?;
+        let shared = dir.path().join("data").join(name);
+        if name == "zerocollab_log.jsonl" {
+            std::fs::write(
+                dir.path().join("data/room_log.jsonl"),
+                r#"{"channel":"left","sender":"user","text":"OTHER_STALE"}"#,
+            )?;
+        }
+        std::fs::write(
+            &shared,
+            r#"{"id":1,"channel":"left","sender":"user","text":"LEFT_FIRST"}
+{"id":2,"channel":"right","sender":"user","text":"OTHER_PROJECT_SECRET"}
+{"id":3,"channel":"left","sender":"user","text":"LEFT_REPLY","reply_to":1}
+{"_accepted_request":"left:cleared"}"#,
+        )?;
+        control(&mut r, "import_legacy", json!({"path":old}))?;
+        let counts = |r: &Room| -> Result<(i64, i64, i64, i64)> {
+            Ok(r.data.db.query_row("SELECT (SELECT count(*) FROM posts WHERE body LIKE 'LEFT%'),(SELECT count(*) FROM posts WHERE body LIKE 'OTHER%'),(SELECT count(*) FROM imported WHERE instr(doc,'GOAL_MARKER')), (SELECT count(*) FROM jobs)",[],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?,q.get(3)?)))?)
+        };
+        assert_eq!(counts(&r)?, (2, 0, 1, 0));
+        for _ in 1..=2 {
+            control(&mut r, "import_legacy", json!({"path":shared}))?;
+            assert_eq!(counts(&r)?, (2, 0, 1, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn relinking_a_workspace_does_not_resume_the_previous_folder() -> Result<()> {
+    let (dir, mut room) = home();
+    let original = dir.path().join("original");
+    std::fs::create_dir(&original)?;
+    let id = start_project(
+        &mut room,
+        original.to_str().unwrap(),
+        "Audit both sources",
+        0,
+    )?;
+    let first = scheduler::claim_for(&mut room.data.db, 1, original.to_str())?.unwrap();
+    room.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+        params![
+            text(&first, "key"),
+            json!({"provider":"codex","session":"previous-workspace"}).to_string()
+        ],
+    )?;
+    deliver(&mut room, &first, "continue", "")?;
+    let next = dir.path().join("second");
+    let other = dir.path().join("unrelated");
+    std::fs::create_dir(&other)?;
+    std::fs::rename(&original, &next)?;
+    control(&mut room, "repository", json!({"path":other}))?;
+    let mut team = LocalTeam::connect(&room, &json!({}))?;
+    assert!(!team.tick(&mut room)?);
+    assert!(team.active.is_empty());
+    control(&mut room, "repository", json!({"path":next}))?;
+    assert_eq!(config(&room.data.db)?["goal"]["folder"], json!(next));
+    let second = scheduler::claim_for(&mut room.data.db, 2, next.to_str())?
+        .context("Goal did not move with folder")?;
+    assert!(second["resume"].is_null());
+    assert!(text(&second, "prompt").contains("Result of continue"));
+    assert_eq!(id, config(&room.data.db)?["goal"]["id"]);
+    Ok(())
+}
+
+#[test]
+fn sessionless_project_uses_checkpoints_and_preserves_full_results() -> Result<()> {
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    let task = start_project(&mut room, root, "Check accumulated observations", 0)?;
+    let mut bytes = 0;
+    for turn in 0..55 {
+        let frame = scheduler::claim_for(&mut room.data.db, turn, Some(root))?.unwrap();
+        let prompt = text(&frame, "prompt");
+        assert!(frame["resume"].is_null());
+        if turn > 0 {
+            assert!(prompt.contains(&format!("case-{}-", turn - 1)));
+            assert!(prompt.contains("--journal turns"));
+        }
+        bytes += prompt.len();
+        let mut note = reply(&frame, "continue", "");
+        note["report"]["text"] = json!(format!("case-{turn}-{}", "x".repeat(16384)));
+        finish(&mut room.data.db, text(&frame, "key"), &note)?;
+    }
+    let count:i64=room.data.db.query_row("SELECT count(*) FROM receipts WHERE task=?1 AND length(json_extract(data,'$.reply.report.text'))>16384",[task],|r|r.get(0))?;
+    assert_eq!(count, 55);
+    eprintln!("55 sessionless turns, {bytes} prompt bytes, {count} complete findings");
+    assert!(bytes < 55 * 32768);
+    Ok(())
+}
+
+#[test]
+fn relinked_git_root_keeps_the_dirty_agent_checkout() -> Result<()> {
+    let (dir, mut room) = home();
+    let first = dir.path().join("first");
+    let second = dir.path().join("new-location");
+    let source = first.to_str().unwrap();
+    linked_tree(source)?;
+    control(&mut room, "repository", json!({"path":first}))?;
+    control(&mut room, "worktrees", json!({"path":first}))?;
+    let before = files::checkout(&files::checkout_plan(&room.data.db, source, "opus")?)?;
+    std::fs::write(before.join("only-copy.txt"), "draft experiment")?;
+    std::fs::rename(&first, &second)?;
+    control(&mut room, "repository", json!({"path":second}))?;
+    assert_eq!(config(&room.data.db)?["worktree_root"], json!(second));
+    let after = files::checkout(&files::checkout_plan(
+        &room.data.db,
+        second.to_str().unwrap(),
+        "opus",
+    )?)?;
+    assert_eq!(before, after);
+    assert_eq!(
+        std::fs::read_to_string(after.join("only-copy.txt"))?,
+        "draft experiment"
+    );
+    Ok(())
+}
+
+#[test]
+fn peer_followups_resolve_as_one_transaction() -> Result<()> {
+    let (_dir, mut room) = home();
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    ready(&mut room, "codex");
+    ready(&mut room, "opus");
+    send(&mut room, json!({"action":"resume"}))?;
+    let f = claim(&mut room.data.db, 0)?.unwrap();
+    let g = claim(&mut room.data.db, 1)?.unwrap();
+    let ask = |body: &str| -> Result<i64> {
+        let saved = agent::call(
+            &path,
+            text(&f, "key"),
+            "room_followup",
+            &json!({"action":"create","assigned_to":g["provider"],"text":body,"notify":false}),
+        )?;
+        saved["id"].as_i64().context("Missing ID")
+    };
+    let a = ask("Check A")?;
+    let b = ask("Check B")?;
+    let resolve = |ids: V| -> Result<V> {
+        let args = crate::protocol::arguments(
+            "room_followup",
+            json!({"action":"resolve","followup_ids":ids,"result":"One verified receipt"}),
+        )?;
+        agent::call(&path, text(&g, "key"), "room_followup", &args)
+    };
+    assert!(resolve(json!([a, b + 100])).is_err());
+    assert_eq!(
+        resolve(json!([a, b]))?["results"].as_array().unwrap().len(),
+        2
     );
     Ok(())
 }

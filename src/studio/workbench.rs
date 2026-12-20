@@ -39,6 +39,16 @@ pub(super) struct Desk {
     pub detail: V,
 }
 impl Desk {
+    fn select_skill_user(&mut self, team: &serde_json::Map<String, V>) {
+        if !team.contains_key(&self.skill_user) {
+            self.skill_user = if team.contains_key("codex") {
+                "codex".into()
+            } else {
+                team.keys().next().cloned().unwrap_or_default()
+            };
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         !self.archive.is_empty()
             || !self.handle.is_empty()
@@ -459,15 +469,18 @@ impl Studio {
     fn skill_manager(&mut self, ui: &mut Ui, p: Paint) {
         use crate::skills::{BUILTINS, PHASES, snapshot};
         ui.collapsing("Skill plugins", |ui|{
-            ui.small("Choose a teammate and the turns that need guidance. Approved text stays in this project and goes only to that teammate’s provider. No scripts or hooks run.");
             let Some(team)=self.runtime["agents"].as_object() else{return};
-            if !team.contains_key(&self.desk.skill_user){ self.desk.skill_user="codex".into(); }
+            self.desk.select_skill_user(team);
             ui.horizontal_wrapped(|ui|for name in team.keys(){
-                ui.selectable_value(&mut self.desk.skill_user,name.clone(),format!("Skills for @{name}"));
+                ui.selectable_value(&mut self.desk.skill_user,name.clone(),format!("@{name}"));
             });
             let who=self.desk.skill_user.clone();
             let mut action=None;
-            let pinned=items(&team[&who],"skills");
+            let Some(profile) = team.get(&who) else {
+                ui.label("Add a teammate to assign skills.");
+                return;
+            };
+            let pinned=items(profile,"skills");
             for pin in pinned {
                 let name=field(pin,"name");
                 let scope=field(pin,"phase");
@@ -948,18 +961,35 @@ impl Studio {
             ui.label("Request a review or a follow-up from a task’s routing panel.");
         }
         let mut pin = None;
-        if index < 3 {}
         let mut resolve = None;
         for r in items(&self.admin.value, "records") {
             let k = field(r, "kind");
-            if k != kind && !(index == 3 && matches!(k, "followup" | "review" | "blocker")) {
+            if k != kind
+                && !(index == 3
+                    && matches!(
+                        k,
+                        "followup"
+                            | "review"
+                            | "blocker"
+                            | "room_browser"
+                            | "room_release"
+                            | "room_team_builder"
+                            | "room_repository"
+                    ))
+            {
                 continue;
             }
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
                         p.focus,
-                        format!("{}  /  {}", k.to_uppercase(), field(r, "state")),
+                        format!(
+                            "{}  /  {}",
+                            k.trim_start_matches("room_")
+                                .replace('_', " ")
+                                .to_uppercase(),
+                            field(r, "state")
+                        ),
                     );
                     if !field(r, "to").is_empty() {
                         ui.label(format!("@{}", field(r, "to")));
@@ -979,8 +1009,10 @@ impl Studio {
                     {
                         pin = Some((r["id"].clone(), !pinned));
                     }
-                } else if r["state"] == "resolved" || r["state"] == "answered" {
-                    ui.label(field(r, "result"));
+                } else if r["state"] != "open" {
+                    if !field(r, "result").is_empty() {
+                        ui.label(field(r, "result"));
+                    }
                 } else if let Some(id) = r["id"].as_i64() {
                     if self.desk.resolution == Some(id) {
                         ui.text_edit_multiline(&mut self.desk.drafts[3]);
@@ -1299,5 +1331,19 @@ impl Studio {
         }
 
         pick
+    }
+}
+
+#[test]
+fn skills_follow_the_current_roster() {
+    let mut desk = Desk::default();
+    for (agents, expected) in [
+        (json!({"a": {}, "codex": {}}), "codex"),
+        (json!({"alice": {}}), "alice"),
+        (json!({"alice": {}, "codex": {}}), "alice"),
+        (json!({}), ""),
+    ] {
+        desk.select_skill_user(agents.as_object().unwrap());
+        assert_eq!(desk.skill_user, expected);
     }
 }

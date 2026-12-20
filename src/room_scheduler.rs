@@ -2,7 +2,7 @@ use super::*;
 
 // Pin the execution identity when an assignment is offered. Operator changes to
 // availability, exceptions and project practices still take effect immediately.
-fn pin_route(info: &mut V, c: &V, actor: &str) {
+pub(super) fn pin_route(info: &mut V, c: &V, actor: &str) {
     if !info["routes"][actor].is_object() {
         let a = &c["agents"][actor];
         info["routes"][actor] = json!({"engine":a["engine"],"model":a["model"],
@@ -53,8 +53,8 @@ fn lineage(db: &Connection, task: &str) -> Result<Vec<V>> {
 }
 
 fn approved<'a>(c: &'a V, tasks: &[V]) -> Vec<&'a V> {
-    std::iter::once("project")
-        .chain(tasks.iter().map(|t| text(t, "id")))
+    std::iter::once(exception_key(""))
+        .chain(tasks.iter().map(|t| exception_key(text(t, "id"))))
         .filter_map(|scope| c["exceptions"].get(scope))
         .collect()
 }
@@ -359,10 +359,23 @@ fn project_prompt(
                 .unwrap_or("Panel ended without a full decision. Do not claim agreement.")
         );
     }
-    let since = context["resumed_at_receipt"].as_i64().unwrap_or_default();
+    // A checkpoint is self-contained even when there is no reusable CLI
+    // session. Include every newer reply and keep the complete record
+    // available through the same room tools. A new actor gets the full brief.
+    let since = if let Some(start) = context["resumed_at_receipt"].as_i64() {
+        start
+    } else if context["evidence"].is_string() {
+        db.query_row(
+            "SELECT coalesce(max(id),0) FROM receipts WHERE task=?1 AND actor=?2",
+            params![id, actor],
+            |r| r.get::<_, i64>(0),
+        )?
+    } else {
+        0
+    };
     if since > 0 {
         context["earlier_turns"] = json!(format!(
-            "You are continuing an existing session. The journal below begins with your last result. All earlier turns for task {id} remain available via room_read or --journal turns."
+            "The journal starts at your last checkpoint and includes subsequent replies. Retrieve any earlier material for task {id} via room_read or --journal turns {id}. Review original evidence directly."
         ));
     }
     let mut previous = db.prepare_cached("SELECT actor,json_extract(data,'$.reply.report.text'),turn FROM receipts WHERE task=?1 AND id>=?2 ORDER BY id")?;
@@ -414,13 +427,7 @@ fn parallel(
                 &format!("Check proposed condition: {hint}. Only owner-approved exceptions apply."),
             )?;
         }
-        if child["paths"].is_array() {
-            Workspace::apply_in(
-                db,
-                revision(db)?,
-                &json!({"action":"update","task_id":id,"paths":child["paths"]}),
-            )?;
-        }
+        ops::assignment_fields(db, c, &id, child)?;
         db.execute(
             "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
             params![parent, id],
@@ -443,6 +450,7 @@ fn parallel(
 const READY:&str="SELECT j.task,j.id,j.actor,j.phase,j.info,w.title,w.details,w.next
  FROM jobs j JOIN work w ON w.id=j.task
  WHERE j.state='queued' AND j.due<=unixepoch() AND w.status NOT IN ('review','done')
+ AND (j.phase='deliver' OR NOT EXISTS(SELECT 1 FROM handoff h WHERE h.task=j.task))
  AND NOT EXISTS(SELECT 1 FROM edge e JOIN work d ON d.id=e.dependency WHERE e.task=w.id AND d.status!='done')
  AND NOT EXISTS(SELECT 1 FROM jobs a WHERE a.state='running' AND a.actor=j.actor)
  AND NOT EXISTS(SELECT 1 FROM project_panels link JOIN panels p ON p.id=link.panel WHERE link.parent=j.task AND p.closed=0)
@@ -719,7 +727,7 @@ fn select_turn(
             );
         }
         let model = providers::profile_model(who)?;
-        let identity = providers::digest(
+        let mut identity = providers::digest(
             &json!([
                 engine,
                 model,
@@ -728,6 +736,14 @@ fn select_turn(
                 who["port"]
             ])
             .to_string(),
+        );
+        // Never resume a provider session carrying different experiment
+        // conditions. A new turn retains the journal and original goal.
+        if !exceptions.is_empty() {
+            identity = providers::digest(&json!([identity, exceptions]).to_string());
+        }
+        context["scope_rule"] = json!(
+            "Only the exceptions in approved_exceptions apply to this turn. Any prior exception absent from the list has expired or been revoked. Keep the original evidence and your full capabilities."
         );
         let resume = prior_context(
             &tx,
@@ -806,6 +822,7 @@ fn select_turn(
         info["input"] = json!(providers::digest(&prompt));
         info["bytes"] = json!(prompt.len());
         info["engine"] = json!(engine);
+        info["review_root"] = context["folder"].clone();
         info["started"] = json!(now(&tx)?);
         ensure!(
             tx.execute(
@@ -851,6 +868,21 @@ fn prior_context(
     provider: &str,
     context: &mut V,
 ) -> Result<Option<String>> {
+    // A reply can arrive after the owner paused the run. Keep it as
+    // attributed evidence on explicit retry, without applying its action.
+    if context["saved_reply"].is_null() {
+        let late:Option<(String,String)>=db.query_row(
+            "SELECT p.data,a.prompt FROM pending_replies p JOIN attempts a USING(token) JOIN turn_routes route ON route.token=a.token
+             WHERE a.token=(SELECT token FROM attempts WHERE task=?1 AND run=?2 AND actor=?3 ORDER BY rowid DESC LIMIT 1)
+               AND a.error IS NOT NULL AND route.identity=?4",
+            params![task,run,actor,identity],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((raw, prompt)) = late {
+            let data: V = serde_json::from_str(&raw)?;
+            if data["reply"]["input_hash"] == providers::digest(&prompt) {
+                context["interrupted_reply"] = json!({"by":actor,"report":data["reply"]["report"],"status":"Late reply after interruption. No action accepted. Inspect prior effects before continuing and do not repeat completed work."});
+            }
+        }
+    }
     let chat: Option<(String, String, String)> = db
         .query_row(
             "SELECT r.token,w.details,json_extract(r.data,'$.reply.report.text')
@@ -870,18 +902,27 @@ fn prior_context(
     if provider == "local" {
         return Ok(None);
     }
-    let prior: Option<(String,Option<i64>)>=db.query_row(
-        "SELECT json_extract(e.event,'$.session'),r.id FROM attempts a JOIN tool_events e ON e.token=a.token
+    let prior: Option<(String,Option<i64>,String)>=db.query_row(
+        "SELECT json_extract(e.event,'$.session'),r.id,a.prompt FROM attempts a JOIN tool_events e ON e.token=a.token
          LEFT JOIN receipts r ON r.token=a.token
          WHERE a.token=coalesce((SELECT token FROM attempts WHERE task=?1 AND run=?2 AND actor=?3 ORDER BY rowid DESC LIMIT 1),?4)
          AND EXISTS(SELECT 1 FROM turn_routes WHERE token=a.token AND identity=?5) AND e.label='Session' AND json_extract(e.event,'$.provider')=?6
          ORDER BY e.id DESC LIMIT 1",
         params![task,run,actor,chat.as_ref().map(|t| &t.0),identity,provider],
-        |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    if let Some((session, receipt)) = prior
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    if let Some((session, receipt, original)) = prior
         && !session.is_empty()
         && !session.starts_with('-')
     {
+        // A resumed CLI may retain the earlier working directory. Keep
+        // chat history available but start fresh at the newly linked root.
+        if let Some((_, raw)) = original.rsplit_once("\nMaterials: ")
+            && let Ok(previous) = serde_json::from_str::<V>(raw)
+            && previous["folder"].is_string()
+            && previous["folder"] != context["folder"]
+        {
+            return Ok(None);
+        }
         if chat.is_none()
             && let Some(id) = receipt
         {

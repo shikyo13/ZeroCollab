@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS panel_turns(
  task TEXT NOT NULL UNIQUE REFERENCES work(id), arrived INTEGER NOT NULL DEFAULT 0,
  visible INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(panel,stage,actor)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS panel_outbox(
+ id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES panel_turns(task), token TEXT NOT NULL REFERENCES attempts(token),
+ tool TEXT NOT NULL, args TEXT NOT NULL, context TEXT NOT NULL, outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS pending_panel_actions ON panel_outbox(task) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS sealed_turns ON panel_turns(task) WHERE visible=0;
 "#;
 const NAMES: [&str; 4] = ["Positions", "Critiques", "Proposal", "Votes"];
@@ -340,6 +345,10 @@ pub(super) fn advance(db: &Connection, c: &V, info: &V) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn visible_record(db: &Connection, id: &str) -> Result<String> {
+    record(db, id, "")
+}
+
 fn record(db: &Connection, id: &str, title: &str) -> Result<String> {
     let mut summary = title.to_owned();
     let mut evidence=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.provider'),coalesce(nullif(json_extract(r.data,'$.reply.reported_model'),''),'unreported') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 ORDER BY t.stage,t.actor")?;
@@ -435,6 +444,7 @@ pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
                     "UPDATE panel_turns SET visible=1 WHERE panel=?1 AND stage=?2",
                     params![id, stage],
                 )?;
+                agent::reveal(db, id, stage, ending)?;
             }
             if ending {
                 db.execute("UPDATE panels SET closed=1 WHERE id=?1", [id])?;

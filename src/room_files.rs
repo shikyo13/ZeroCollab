@@ -952,18 +952,111 @@ impl Room {
     }
 }
 
+// Bind moves to the directory itself. A different repository can have the
+// same name, commit, origin or contents. None of those establish a move.
+#[cfg(windows)]
+fn folder_id(root: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let dir = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .ok()?;
+    let mut f = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: dir holds the handle open and f is a writable structure of the correct size.
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut f) } == 0
+        || (f.nFileIndexHigh == 0 && f.nFileIndexLow == 0)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        f.dwVolumeSerialNumber,
+        f.nFileIndexHigh,
+        f.nFileIndexLow,
+        f.ftCreationTime.dwHighDateTime,
+        f.ftCreationTime.dwLowDateTime
+    ))
+}
+#[cfg(unix)]
+fn folder_id(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(root).ok()?;
+    Some(format!("{}-{}", m.dev(), m.ino()))
+}
+#[cfg(not(any(windows, unix)))]
+fn folder_id(_: &Path) -> Option<String> {
+    None
+}
+
+pub(super) fn link_folder(db: &Connection, folder: &str) -> Result<Option<String>> {
+    let Some(identity) = folder_id(Path::new(folder)) else {
+        return Ok(None);
+    };
+    let mut c = config(db)?;
+    let old = c["folders_by_id"][&identity]["path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if old == folder {
+        return Ok(None);
+    }
+    let moved = !old.is_empty() && matches!(Path::new(&old).try_exists(), Ok(false));
+    if !old.is_empty() && !moved {
+        return Ok(None);
+    }
+    let origin = c["folders_by_id"][&identity]["origin"]
+        .as_str()
+        .unwrap_or(folder)
+        .to_owned();
+    c["folders_by_id"][&identity] = json!({"path":folder,"origin":origin});
+    if moved {
+        if c["worktree_root"] == old {
+            c["worktree_root"] = json!(folder);
+        }
+        if c["goal"]["folder"] == old {
+            c["goal"]["folder"] = json!(folder);
+        }
+        db.execute("UPDATE jobs SET info=json_set(info,'$.folder',?1) WHERE json_extract(info,'$.folder')=?2 AND state!='running'",params![folder,old])?;
+        db.execute(
+            "UPDATE local_queue SET folder=?1 WHERE folder=?2",
+            params![folder, old],
+        )?;
+        db.execute(
+            "UPDATE file_edits SET root=?1 WHERE root=?2",
+            params![folder, old],
+        )?;
+        activity(
+            db,
+            "",
+            "user",
+            "repository",
+            &format!("Reconnected {old} at {folder}"),
+        )?;
+    }
+    save(db, &c)?;
+    Ok(moved.then_some(old))
+}
+
 // Keep one Git checkout per agent, project and source repository. A resume
 // reuses the working directory including any uncommitted experiments.
 pub(super) fn checkout_plan(db: &Connection, root: &str, actor: &str) -> Result<V> {
     let database = Path::new(db.path().context("Project has no storage path")?);
-    let key = providers::digest(&format!("{}\0{root}\0{actor}", database.display()));
+    let origin:Option<String>=db.query_row("SELECT json_extract(f.value,'$.origin') FROM options o,json_each(o.value,'$.folders_by_id') f WHERE json_extract(f.value,'$.path')=?1", [root], |r|r.get(0)).optional()?;
+    let source_key = origin.as_deref().unwrap_or(root);
+    let key = providers::digest(&format!("{}\0{source_key}\0{actor}", database.display()));
     let suffix = &key[..24];
     let path = database
         .parent()
         .context("No project directory")?
         .join("worktrees")
         .join(suffix);
-    Ok(json!({"path":path,"branch":format!("zerocollab/{suffix}"),"owner":actor,"source":root}))
+    Ok(
+        json!({"path":path,"branch":format!("zerocollab/{suffix}"),"owner":actor,"source":root,"moved":source_key!=root}),
+    )
 }
 
 pub(super) fn checkout(plan: &V) -> Result<PathBuf> {
@@ -982,6 +1075,23 @@ pub(super) fn checkout(plan: &V) -> Result<PathBuf> {
         } else {
             source.run(&["worktree", "add", "-b", branch, "--", path, "HEAD"], None)?;
         }
+    }
+    if plan["moved"] == true && Git::open(path).is_err() {
+        // Verify Git's administrative record before repairing the back-link
+        // to this exact existing worktree. Never re-create a dirty checkout.
+        let registered = source.run(&["worktree", "list", "--porcelain", "-z"], None)?;
+        let matches = registered
+            .split(|c| *c == 0)
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .any(|p| {
+                Path::new(p)
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|path| Some(path) == dest.canonicalize().ok())
+            });
+        ensure!(matches, "No matching Git worktree at {path}");
+        source.run(&["worktree", "repair", "--", path], None)?;
     }
     let common = |git: &Git<'_>| -> Result<PathBuf> {
         Ok(Path::new(&git.line(
