@@ -99,15 +99,16 @@ export function bubbleSize(name: string, text: string, max = BUBBLE_MAX, maxLine
 // line instead of replacing it, and the bubble keeps its spot throughout. The words come in at reading pace whatever
 // the delivery burst (a Claude reply arrives in one burst, Codex in half-second chunks), the bubble grows with them up
 // to BUBBLE_LINES and then keeps the newest lines in view, so nothing scrolls away faster than it can be read. Someone
-// who talks faster than that skips ahead to their newest sentences.
-const REVEAL_WPS = 4.2;            // words a second (about 250 wpm): a calm reading pace
+// who wants the latest sentences immediately can switch on Catch up.
+const REVEAL_WPS = 3;              // 180 words per minute
 const REVEAL_TICK_MS = 240;        // how often a bubble that is still revealing takes its next words
-const REVEAL_BACKLOG = 600;        // more unread characters than this, and the bubble skips to the newest sentences
+const REVEAL_BACKLOG = 600;        // jump threshold only for the optional Catch up mode
 const REVEAL_FIRST = 3;            // words shown at once when a bubble first comes on show
 const WORD_SETTLE_S = 0.6;         // the last word of a reply still arriving waits this long, in case it is half a word
 const LINGER_S = 5;                // a talk stays this long after its last words came on show
 const TALK_WAIT_S = 20;            // a talk never yet on show waits this long for room, then lapses
-const TALK_KEEP = 4000;
+const TALK_KEEP = 50000;          // same upper bound as the feed, per speaker
+const TALK_HISTORY = 4000;        // already revealed characters kept behind the reader
 const GROW_HOLD_S = 1.5;           // a bubble on show tries for more lines at most this often            // characters a talk keeps (older ones have long scrolled away)
 /** One person's stretch of talk: everything they said in it (messages joined by line breaks), where the current
  * message starts in it, how much is on show (`shown`, from `start`), and since when. */
@@ -135,6 +136,7 @@ export interface StageProps {
   feed: LiveFeed;
   reduced: boolean;
   paused: boolean;
+  catchUpEnabled?: boolean;
   /** Reserved top-left corner where questions for you rise to (the You area). */
   youArea: Rect;
   selectedPerson: string | null;
@@ -156,7 +158,7 @@ const RAIL = { w: 330, row: 24, head: 26, pad: 10 };
 
 const initials = (name: string) => { const w = name.split(/\s+/).filter(Boolean); return (w.length === 1 && w[0].length <= 3 ? w[0] : w.slice(0, 2).map(x => x[0]).join('')).toUpperCase() || '?'; };
 
-export function LiveStage({ feed, reduced, paused, youArea, selectedPerson, selectedTask, onSelectPerson, onFollowWork }: StageProps) {
+export function LiveStage({ feed, reduced, paused, catchUpEnabled = false, youArea, selectedPerson, selectedTask, onSelectPerson, onFollowWork }: StageProps) {
   const root = useRef<HTMLDivElement>(null), canvas = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 900, h: 560 });
   const bodies = useRef(new Map<string, Body>());
@@ -529,14 +531,17 @@ export function LiveStage({ feed, reduced, paused, youArea, selectedPerson, sele
       talks.current.set(a.id, t);
     } else if (msg !== t.msg) {
       // The message grew, or a new one joins the talk on a line of its own (the same words posted again add nothing).
-      if (msg.startsWith(t.msg) && t.text.endsWith(t.msg)) t.text = t.text.slice(0, t.text.length - t.msg.length) + msg;
+      if (msg.startsWith(t.msg)) t.text += msg.slice(t.msg.length);
       else if (!t.text.endsWith(msg)) t.text += '\n' + msg;
       t.msg = msg;
-      // A talk someone is reading (open) is never trimmed under them; it is trimmed once they close it.
-      if (t.text.length > TALK_KEEP && !isOpen(a.id)) {
-        const cut = t.text.indexOf(' ', t.text.length - TALK_KEEP) + 1 || t.text.length - TALK_KEEP;
-        t.text = t.text.slice(cut); t.start = Math.max(0, t.start - cut); t.shown = Math.max(t.start, t.shown - cut);
-      }
+    }
+    // A rolling suffix can no longer contain all of t.msg. Append only new words,
+    // keep unread text and bound even a pinned reader to the feed window.
+    const excess = Math.max(t.text.length - TALK_KEEP, isOpen(a.id) ? 0 : t.shown - TALK_HISTORY);
+    if (excess > 0) {
+      const space = t.text.indexOf(' ', excess);
+      const cut = space >= 0 && space < excess + 48 && space + 1 < t.shown ? space + 1 : excess;
+      t.text = t.text.slice(cut); t.start = Math.max(0, t.start - cut); t.shown = Math.max(t.start, t.shown - cut);
     }
     if (t.ended) continue;
     // A reply still arriving may end in half a word: that word waits until the words settle or the turn ends.
@@ -544,15 +549,19 @@ export function LiveStage({ feed, reduced, paused, youArea, selectedPerson, sele
     t.limit = t.text.slice(0, t.text.length - half).trimEnd().length;
     if (onScreen.current.get(a.id)?.talk === t.id) {
       if (reduced) t.shown = Math.max(t.shown, t.limit);
-      else if (t.limit - t.shown > REVEAL_BACKLOG && !isOpen(a.id)) {
+      else if (catchUpEnabled && t.limit - t.shown > REVEAL_BACKLOG && !isOpen(a.id)) {
         // Talking faster than anyone reads: skip to the newest sentences rather than fall ever further behind.
         t.start = catchUp(t.text.slice(0, t.limit)); t.shown = wordsAfter(t.text, t.start, REVEAL_FIRST, t.limit); t.step = now;
       } else {
+        // A paused, obscured or stalled stage earns no reading time.
         const n = Math.floor((now - t.step) * REVEAL_WPS);
-        if (n > 0) { t.shown = wordsAfter(t.text, t.shown, n, t.limit); t.step += n / REVEAL_WPS; }
+        if (n > 0) {
+          t.shown = wordsAfter(t.text, t.shown, Math.min(n, 2), t.limit);
+          t.step = n > 2 ? now : t.step + n / REVEAL_WPS;
+        }
       }
       if (t.shown >= t.limit) { t.step = now; if (!t.doneAt && t.limit === t.text.length) t.doneAt = now; } else t.doneAt = 0;
-    }
+    } else t.step = now;
   }
   /** The words a talk has left to show, and whether its time on stage is up. */
   const revealing = (t: Talk & { limit: number }) => t.shown < t.limit;

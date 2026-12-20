@@ -1,9 +1,11 @@
 from zerocollab.paths import ROOT
+from zerocollab.storage import linework
 """Official, locally authenticated CLI protocols. No credential handling."""
 import asyncio
 import contextlib
 import json
 import os
+import platform
 import secrets
 import shutil
 import signal
@@ -48,8 +50,37 @@ AGENT_ENV = {
 
 def agent_env():
     """An agent CLI's environment: only AGENT_ENV names (any case) and LC_* locale settings."""
-    return {k: v for k, v in os.environ.items()
-            if (k.upper() in AGENT_ENV or k.upper().startswith('LC_')) and k.upper() not in API_ENV}
+    env = {k: v for k, v in os.environ.items()
+           if (k.upper() in AGENT_ENV or k.upper().startswith('LC_')) and k.upper() not in API_ENV}
+    if tool := linework.program():
+        key = next((name for name in env if name.upper() == 'PATH'), 'PATH')
+        directory = str(tool.parent)
+        current = env.get(key, '').split(os.pathsep)
+        env[key] = os.pathsep.join([directory, *(p for p in current if p and p != directory)])
+    return env
+
+
+def windows_npm_binary(provider, prefix, machine):
+    """Use the native vendor binary, never evaluate a shell shim or read executable JS from the worktree."""
+    if provider not in ('codex', 'claude') or not prefix.is_absolute():
+        return None
+    modules = prefix / 'node_modules'
+    if provider == 'claude':
+        candidates = [modules / '@anthropic-ai/claude-code/bin/claude.exe']
+    else:
+        target = {'amd64': ('x64', 'x86_64'), 'x86_64': ('x64', 'x86_64'),
+                  'arm64': ('arm64', 'aarch64'), 'aarch64': ('arm64', 'aarch64')}.get(machine.lower())
+        if not target:
+            return None
+        arch, triple = target
+        vendor = Path(f'@openai/codex-win32-{arch}/vendor/{triple}-pc-windows-msvc')
+        candidates = [base / vendor / sub / 'codex.exe'
+                      for base in (modules / '@openai/codex/node_modules', modules)
+                      for sub in ('bin', 'codex')]
+    for binary in candidates:
+        if binary.is_file() and binary.resolve().is_relative_to(modules.resolve()):
+            return str(binary)
+    return None
 
 
 def command(provider):
@@ -79,6 +110,12 @@ def command(provider):
                                    else ".local/bin/claude.exe")
         if candidate.exists():
             return [str(candidate)]
+        # A desktop test profile can have an isolated APPDATA while npm is in
+        # the interactive user's original roaming directory.
+        for base in (Path(os.environ.get('APPDATA', '')), Path.home() / 'AppData/Roaming'):
+            program = windows_npm_binary(provider, base / 'npm', platform.machine())
+            if program:
+                return [program]
     raise RuntimeError(f"{provider} official CLI is not installed or discoverable")
 
 
@@ -400,8 +437,10 @@ async def verify_audit_codex(rpc, run, thread, *, audit_disabled=()):
 
 async def codex(run, prompt, *, audit_disabled=()):
     audit = bool(getattr(run, 'manager_audit', None))
+    ephemeral = audit or getattr(run, 'temporary_codex', False)
     if audit:
         run.automatic_tool_approvals = False
+    if ephemeral:
         run.previous_session = {}
     done = asyncio.get_running_loop().create_future()
     async def notify(method, params):
@@ -502,10 +541,9 @@ async def codex(run, prompt, *, audit_disabled=()):
         thread_params = {"cwd": str(run.worktree),
                          "approvalPolicy": "never" if run.automatic_tool_approvals else "on-request",
                          "sandbox": "read-only" if audit else ("danger-full-access" if run.automatic_tool_approvals else "workspace-write"),
-                         "ephemeral": False, "developerInstructions": run.instructions}
+                         "ephemeral": ephemeral, "developerInstructions": run.instructions}
         if audit:
             thread_params['approvalsReviewer'] = 'user'
-            thread_params['ephemeral'] = True
         model = run.settings['model'] or (run.manager.cfg['agents'][run.name].get('local_model') if local_args else '')
         if model:
             # A local connection's own model when the agent has none selected: Codex's default is an OpenAI model.
@@ -518,6 +556,16 @@ async def codex(run, prompt, *, audit_disabled=()):
             thread_params.pop('ephemeral')
             # Resume keeps model context; omit only the history in the RPC reply.
             thread_params.update(threadId=run.previous_session['id'], excludeTurns=True)
+        elif not ephemeral:
+            # The app server deduplicates concurrent starts within this Codex home.
+            # Empty roots group the chats without changing any agent's workspace.
+            try:
+                project = await rpc.request('project/create', {
+                    'idempotencyKey': 'zerocollab:room-project:v1', 'name': 'ZeroCollab', 'roots': [],
+                    'metadata': {'owner': 'zerocollab_local'}})
+                thread_params['projectId'] = project['project']['id']
+            except RuntimeError as exc:
+                await run.manager.activity_note(run, 'Codex project', f'Could not group this chat ({exc}).')
         try:
             thread = await rpc.request(method, thread_params)
         except RuntimeError as exc:
@@ -539,6 +587,13 @@ async def codex(run, prompt, *, audit_disabled=()):
             await run.report_permissions({'approval_policy': thread.get('approvalPolicy'), 'sandbox': thread.get('sandbox')})
         await run.report_settings(model=thread.get('model'), effort=thread.get('reasoningEffort'))
         run.provider_session = thread["thread"]["id"]
+        if method == 'thread/start' and not ephemeral:
+            project_name = Path(run.manager.project).name if run.manager.project else 'ZeroCollab'
+            title = f'{project_name} · {run.manager.channel_title(run.channel)} · @{run.name}'
+            try:
+                await rpc.request('thread/name/set', {'threadId': run.provider_session, 'name': title})
+            except RuntimeError as exc:
+                await run.manager.activity_note(run, 'Codex title', f'Could not name this chat ({exc}).')
         turn_params = {"threadId": run.provider_session, "input": [{"type": "text", "text": prompt}]}
         if run.settings['effort'] and not local_args:
             turn_params['effort'] = run.settings['effort']

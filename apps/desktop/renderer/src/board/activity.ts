@@ -13,22 +13,46 @@ export interface TaskActivity {
   reasons: string[];
 }
 
+function byTask<T extends { task_id: string }>(items: readonly T[]) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const group = groups.get(item.task_id);
+    if (group) group.push(item);
+    else groups.set(item.task_id, [item]);
+  }
+  return groups;
+}
+
+/** One join per project snapshot. Streaming commentary does not invalidate it. */
+export function indexBoard(project: ProjectState) {
+  const reviews = project.reviews ?? [];
+  const followups = project.followups ?? [];
+  return {
+    tasks: new Map(project.tasks.map(t => [t.id, t])),
+    reviews: new Map(reviews.map(r => [r.id, r])),
+    followups: new Map(followups.map(f => [f.id, f])),
+    taskReviews: byTask(reviews),
+    taskFollowups: byTask(followups),
+  };
+}
+export type BoardIndex = ReturnType<typeof indexBoard>;
+
 /** Completed references do not keep a task waiting. Missing records stay explicit. */
-export function taskActivity(task: Task, project: ProjectState, agents: Agents): TaskActivity {
+export function taskActivity(task: Task, project: ProjectState, agents: Agents, index = indexBoard(project)): TaskActivity {
   const waits = new Set<string>();
   const reviewReasons = new Set<string>();
   const addTask = (id: string) => {
-    const target = project.tasks.find(t => t.id === id);
+    const target = index.tasks.get(id);
     if (!target) waits.add(`Waiting details unavailable · task ${id}`);
     else if (target.status !== 'done') waits.add(`Waiting for task · ${target.title}`);
   };
   const addReview = (id: string) => {
-    const target = project.reviews?.find(r => r.id === id);
+    const target = index.reviews.get(id);
     if (!target) waits.add(`Waiting details unavailable · review ${id}`);
     else if (target.status === 'pending') reviewReasons.add(`Awaiting review · ${displayName(target.reviewer, agents)}`);
   };
   const addFollowup = (id: string) => {
-    const target = project.followups?.find(f => f.id === id);
+    const target = index.followups.get(id);
     if (!target) waits.add(`Waiting details unavailable · follow-up ${id}`);
     else if (target.status === 'open') waits.add(`Waiting for ${displayName(target.assigned_to, agents)} · ${target.text.split('\n')[0]}`);
   };
@@ -42,8 +66,9 @@ export function taskActivity(task: Task, project: ProjectState, agents: Agents):
     // never infer installation from a version mentioned in next_action.
     else waits.add(`Waiting for release · ${ref.release}`);
   }
-  const reviews = (project.reviews ?? []).filter(r => r.task_id === task.id && r.status === 'pending');
-  for (const review of reviews) addReview(review.id);
+  for (const review of index.taskReviews.get(task.id) ?? []) {
+    if (review.status === 'pending') addReview(review.id);
+  }
   const reasons = [...waits, ...reviewReasons];
   if (task.status === 'done') return { group: 'done', state: 'Done', reasons: [] };
   if (task.execution_state === 'executing' || task.execution_state === 'queued')

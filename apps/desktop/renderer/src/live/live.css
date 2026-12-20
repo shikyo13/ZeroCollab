@@ -4,7 +4,11 @@
 .lv-head { position: relative; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 20px 6px; }
 .lv-head h1 { margin: 0; }
 .lv-head p { margin: 2px 0 0; color: var(--text-dim); font-size: var(--fs-sm); }
-.lv-controls { display: flex; gap: 8px; }
+.lv-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+@media (max-width: 780px) {
+  .lv-head { flex-wrap: wrap; gap: 8px; }
+  .lv-controls { justify-content: flex-start; }
+}
 .lv-controls button, .lv-session button, .lv-chip { font: inherit; font-size: var(--fs-sm); color: var(--text); background: var(--bg-elevated); border: 1px solid var(--border-control); border-radius: 8px; padding: 5px 11px; cursor: pointer; }
 .lv-controls button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
 .lv-controls button:disabled { opacity: .55; cursor: default; }

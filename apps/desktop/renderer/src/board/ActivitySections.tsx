@@ -1,10 +1,9 @@
-import { Component, createRef, useState, type ReactNode } from 'react';
+import { Component, createRef, useMemo, useState, type ReactNode } from 'react';
 import { DONE_PREVIEW } from './Lane';
 import type { Task } from '../lib/types';
-import type { CardFollow } from '../follow/Follow';
+import { CardFollowLayer, type CardFollow } from '../follow/Follow';
 import { ACTIVITY_GROUPS, type TaskActivity } from './activity';
-import type { TaskFacts } from './TaskCard';
-import type { Agents } from './shared';
+import { displayName, type Agents } from './shared';
 
 const CARD_CONTROLS = 'button, a[href], input, select, textarea, [tabindex]';
 type FocusSnapshot = { element: HTMLElement; task: string; control: number } | null;
@@ -37,23 +36,38 @@ class ActivityFocus extends Component<{ children: ReactNode; filterKey: string }
   }
 }
 
-export function ActivitySections({ tasks, activity, selected, onOpen, showAllDone, onToggleDone, filterKey }: {
+export function ActivitySections({ tasks, activity, selected, onOpen, showAllDone, onToggleDone, filterKey, follows, agents }: {
   filterKey: string;
   tasks: Task[];
   showAllDone: boolean;
   onToggleDone: () => void;
   activity: Map<string, TaskActivity>;
-  facts: Map<string, TaskFacts>;
   agents: Agents;
-  now: number;
   selected: string | null;
   onOpen: (id: string) => void;
   follows?: Map<string, CardFollow>;
 }) {
   const [collapsed, setCollapsed] = useState<{ filterKey: string; groups: Set<string> }>(() => ({ filterKey, groups: new Set() }));
+  const groups = useMemo(() => {
+    const result = new Map<string, Task[]>(ACTIVITY_GROUPS.map(([key]) => [key, []]));
+    for (const task of tasks) result.get(activity.get(task.id)?.group ?? '')?.push(task);
+    return result;
+  }, [tasks, activity]);
   return <ActivityFocus filterKey={filterKey}>
+    {!!tasks.length && <nav className="bd-activity-counts" aria-label="Jump to task group">
+      {ACTIVITY_GROUPS.map(([key, title]) => {
+        const count = groups.get(key)!.length;
+        return <button key={key} type="button" disabled={!count} onClick={event => {
+          const head = event.currentTarget.closest('.bd-activity-sections')
+            ?.querySelector<HTMLButtonElement>(`#bd-activity-${key} button`);
+          if (head?.getAttribute('aria-expanded') === 'false') head.click();
+          head?.focus({ preventScroll: true });
+          head?.scrollIntoView({ block: 'start' });
+        }}>{title} <b>{count}</b></button>;
+      })}
+    </nav>}
     {ACTIVITY_GROUPS.map(([key, title]) => {
-      const list = tasks.filter(task => activity.get(task.id)?.group === key);
+      const list = groups.get(key)!;
       if (filterKey && !list.length) return null;
       const shown = key === 'done' && !showAllDone ? list.slice(0, DONE_PREVIEW) : list;
       const closed = collapsed.filterKey === filterKey && collapsed.groups.has(key);
@@ -70,19 +84,33 @@ export function ActivitySections({ tasks, activity, selected, onOpen, showAllDon
         </h2>
         <div id={`bd-activity-list-${key}`} hidden={closed}>
           {shown.map(task => {
-            const state = activity.get(task.id)?.state ?? '';
+            const info = activity.get(task.id)!;
+            const state = info.state;
+            const follow = follows?.get(task.id);
+            const owner = task.owner ? displayName(task.owner, agents) : 'Unclaimed';
+            const accent = agents[follow?.live?.agent ?? task.owner]?.color || 'var(--accent)';
+            const detail = [state, ...info.reasons].join('\n');
             const shortState = state.startsWith('Waiting for task') ? 'Waiting on task'
               : state.startsWith('Waiting details unavailable') ? 'Wait unspecified'
               : state === 'Next step not running' ? (key === 'planned' ? 'Planned' : 'Not running')
+              : state.startsWith('Awaiting review · ') ? 'Review by ' + state.slice('Awaiting review · '.length)
               : state.split(' · ')[0];
-            return <div key={task.id} data-task-id={task.id}>
+            return <div key={task.id} data-task-id={task.id} data-task-status={task.status}
+              className={follow?.live ? 'bd-entry is-speaking' : 'bd-entry'}
+              style={{ '--agent-color': accent } as React.CSSProperties}>
               <button type="button" className={`bd-activity-row${selected === task.id ? ' is-selected' : ''}`}
                 aria-pressed={selected === task.id} onClick={() => onOpen(task.id)}>
                 <span className={`bd-row-priority bd-row-priority-${task.priority ?? 2}`} title={`Priority ${task.priority ?? 2}`}>P{task.priority ?? 2}</span>
                 <span className="bd-row-title" title={task.title}>{task.title}</span>
-                <span className="bd-row-owner" title={task.owner || 'Unclaimed'}>{task.owner || 'Unclaimed'}</span>
-                <span className="bd-row-state" title={state}>{shortState}</span>
+                <span className="bd-row-owner" title={task.owner ? '@' + task.owner : owner}>
+                  {task.owner && <i style={{ background: agents[task.owner]?.color || 'var(--bd-muted)' }} />}{owner}
+                </span>
+                <span className="bd-row-state" title={detail} aria-label={detail}>{shortState}</span>
               </button>
+              {follow && <div className="bd-row-live">
+                <CardFollowLayer follow={follow} agents={agents} part="bubble" />
+                <CardFollowLayer follow={follow} agents={agents} part="body" />
+              </div>}
             </div>;
           })}
           {key === 'done' && list.length > DONE_PREVIEW && <button type="button" className="bd-btn bd-btn-quiet" onClick={onToggleDone}>

@@ -17,6 +17,56 @@ from zerocollab.providers import provider_store
 from zerocollab.runtime import room_runtime
 
 
+class RoomTransportTests(unittest.TestCase):
+    def test_session_reuse_is_scoped_and_cookies_do_not_follow_requests(self):
+        import os
+        import httpx
+        from zerocollab.api import room_mcp
+        clients, seen = [], []
+        def respond(request):
+            seen.append(request)
+            return httpx.Response(200, json={'status': 'ok'}, headers={'set-cookie': 'test=never'})
+        def make_client(url):
+            client = httpx.Client(transport=httpx.MockTransport(respond))
+            clients.append(client)
+            return client
+        config = {'AGENT_ROOM_URL': 'http://127.0.0.1:1', 'AGENT_ROOM_RUN_ID': 'first',
+                  'AGENT_ROOM_SESSION_TOKEN': 'one'}
+        with patch.object(room_mcp, '_client', side_effect=make_client), patch.dict(os.environ, config):
+            with room_mcp.room_session():
+                self.assertEqual(room_mcp.call('room_read', {}), {'status': 'ok'})
+                room_mcp.call('room_task', {}, timeout=60)
+                room_mcp._request('GET', '/uploads/sample.png', 15)
+                self.assertEqual(len(clients), 1)
+                os.environ.update(AGENT_ROOM_RUN_ID='second', AGENT_ROOM_SESSION_TOKEN='two')
+                room_mcp.call('room_read', {})
+                self.assertEqual(len(clients), 2)
+                self.assertTrue(clients[1].is_closed)
+                self.assertFalse(clients[0].is_closed)
+            self.assertTrue(clients[0].is_closed)
+        self.assertEqual(len(seen), 4)
+        self.assertFalse(any('cookie' in r.headers for r in seen))
+        self.assertEqual(seen[1].extensions['timeout']['read'], 60)
+        self.assertNotIn('X-Session-Token', seen[2].headers)
+        self.assertEqual(seen[3].headers['X-Session-Token'], 'two')
+        self.assertTrue(seen[3].url.path.endswith('/second'))
+
+    def test_unconfirmed_write_is_never_replayed(self):
+        import os
+        import httpx
+        from zerocollab.api import room_mcp
+        def lost(req):
+            raise httpx.ReadTimeout('response lost')
+        handler = MagicMock(side_effect=lost)
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(room_mcp, '_client', return_value=client), patch.dict(os.environ, {
+                'AGENT_ROOM_URL': 'http://127.0.0.1:1', 'AGENT_ROOM_RUN_ID': 'run',
+                'AGENT_ROOM_SESSION_TOKEN': 'fixture'}), room_mcp.room_session():
+            with self.assertRaises(httpx.ReadTimeout):
+                room_mcp.call('room_task', {'action': 'create'})
+        handler.assert_called_once()
+
+
 class ToolContractParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

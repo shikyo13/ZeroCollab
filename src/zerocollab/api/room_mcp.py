@@ -4,7 +4,11 @@ if __package__ in ('', None):
     _bootstrap_sys.path.insert(0, str(_BootstrapPath(__file__).resolve().parents[2]))
 
 """Run-scoped local coordination tools for official native CLIs."""
+import asyncio
+from contextlib import contextmanager
 import os
+import ssl
+from urllib.parse import urlsplit
 import base64
 import json
 from pathlib import Path
@@ -20,16 +24,61 @@ BROWSER_TIMEOUTS = {'record_start': 60}
 MAX_SHOWN_SHEETS = 6  # images attached to one inspect answer; the rest stay as urls in the JSON
 IMAGE_FORMATS = {'png': 'png', 'jpg': 'jpeg', 'jpeg': 'jpeg', 'gif': 'gif', 'webp': 'webp'}
 
+# The native CLI starts one stdio process per run. Never share credentials
+# or connections across runs, even if an embedding process changes the env.
+_session = None
+
+
+def _identity():
+    return tuple(os.environ.get(k) for k in ('AGENT_ROOM_URL', 'AGENT_ROOM_RUN_ID', 'AGENT_ROOM_SESSION_TOKEN'))
+
+
+def _client(url):
+    address = urlsplit(url or '')
+    options = {}
+    if address.scheme == 'http' and address.hostname in ('127.0.0.1', '::1', 'localhost'):
+        # Plain loopback HTTP uses no TLS. Avoid loading a CA bundle for
+        # every local call. HTTPS always uses the default verified settings.
+        options['verify'] = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return httpx.Client(trust_env=False, **options)
+
+
+@contextmanager
+def room_session():
+    global _session
+    identity = _identity()
+    with _client(identity[0]) as client:
+        previous, _session = _session, (identity, client)
+        try:
+            yield
+        finally:
+            _session = previous
+
+
+def _request(method, path, timeout, **kwargs):
+    identity = _identity()
+    url = os.environ['AGENT_ROOM_URL'] + path
+    def send(client):
+        req = client.build_request(method, url, timeout=timeout, **kwargs)
+        # Room credentials are per request. No sticky cookies or implicit replay.
+        req.headers.pop('cookie', None)
+        return client.send(req)
+    session = _session
+    if session is not None and session[0] == identity:
+        return send(session[1])
+    with _client(identity[0]) as client:
+        return send(client)
+
+
 class RoomMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         # Tell the room this turn's provider really loaded the tools; a turn that never lists them
         # is reported as a capability problem instead of failing silently. Best effort only.
         try:
-            with httpx.Client(timeout=3, trust_env=False) as client:
-                client.post(os.environ['AGENT_ROOM_URL'] + '/api/runtime/coordination/' + os.environ['AGENT_ROOM_RUN_ID'],
-                            headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']},
-                            json={'tool': 'tools_listed', 'arguments': {'count': len(tools)}})
+            await asyncio.to_thread(_request, 'POST', '/api/runtime/coordination/' + os.environ['AGENT_ROOM_RUN_ID'], 3,
+                                    headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']},
+                                    json={'tool': 'tools_listed', 'arguments': {'count': len(tools)}})
         except (httpx.HTTPError, KeyError):
             pass
         return tools
@@ -39,9 +88,9 @@ mcp = RoomMCP('project_room', instructions='These tools operate the same durable
 
 
 def call(tool, arguments, timeout=15):
-    with httpx.Client(timeout=timeout, trust_env=False) as client:
-        response = client.post(os.environ['AGENT_ROOM_URL'] + '/api/runtime/coordination/' + os.environ['AGENT_ROOM_RUN_ID'],
-            headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']}, json={'tool': tool, 'arguments': arguments})
+    response = _request('POST', '/api/runtime/coordination/' + os.environ['AGENT_ROOM_RUN_ID'], timeout,
+                        headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']},
+                        json={'tool': tool, 'arguments': arguments})
     if response.status_code != 200:
         try:
             body = response.json()
@@ -93,8 +142,7 @@ def room_image(url: str) -> Image:
     extension = name.rsplit('.', 1)[-1].lower()
     if extension not in IMAGE_FORMATS:
         raise ValueError(f'Unsupported image type .{extension}')
-    with httpx.Client(timeout=15, trust_env=False) as client:
-        response = client.get(os.environ['AGENT_ROOM_URL'] + '/uploads/' + name)
+    response = _request('GET', '/uploads/' + name, 15)
     if response.status_code != 200:
         raise ValueError('Image not found')
     if len(response.content) > IMAGE_LIMIT:
@@ -117,9 +165,8 @@ def upload_screenshot(path):
     kind = IMAGE_FORMATS[extension]
     if not data.startswith(MAGIC[kind]) or (kind == 'webp' and data[8:12] != b'WEBP'):
         raise ValueError(f'{path.name} is not a valid {kind.upper()} image')
-    with httpx.Client(timeout=30, trust_env=False) as client:
-        response = client.post(os.environ['AGENT_ROOM_URL'] + '/api/upload', headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']},
-                               files={'file': (path.name, data, 'image/' + kind)})
+    response = _request('POST', '/api/upload', 30, headers={'X-Session-Token': os.environ['AGENT_ROOM_SESSION_TOKEN']},
+                        files={'file': (path.name, data, 'image/' + kind)})
     if response.status_code != 200:
         raise ValueError(response.json().get('error', 'Upload failed'))
     return response.json()['url']
@@ -345,4 +392,5 @@ def room_browser(action: str = 'status', url: str = '', ref: int | None = None,
 
 
 if __name__ == '__main__':
-    mcp.run(transport='stdio')
+    with room_session():
+        mcp.run(transport='stdio')

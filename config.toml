@@ -6,6 +6,8 @@ data_dir = "./data"
 [runtime]
 # Applies only to provider processes launched by this room.
 automatic_tool_approvals = true
+# Set true in a disposable test room to keep its Codex turns out of saved history.
+test_room = false
 
 [agents.codex]
 command = "codex"

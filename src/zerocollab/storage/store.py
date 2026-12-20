@@ -1,6 +1,9 @@
 """JSONL message persistence for the chat room with observer callbacks."""
 
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
+from itertools import islice
+from operator import itemgetter
 import json
 import os
 import time
@@ -9,6 +12,9 @@ import uuid
 from pathlib import Path
 
 from zerocollab.storage.durable import atomic_write
+
+
+_message_id = itemgetter("id")
 
 
 class MessageStore:
@@ -21,6 +27,7 @@ class MessageStore:
         self._callbacks: list = []  # called on each new message
         self._delete_callbacks: list = []  # called on message deletion
         self.upload_dir = self._path.parent.parent / "uploads"  # Default fallback
+        self._ordered_ids = True
         self._load()
         counter = self._path.with_suffix(self._path.suffix + ".next-id")
         if counter.exists():
@@ -40,6 +47,10 @@ class MessageStore:
                     # Preserve persisted ID; fall back to line number for legacy data
                     if "id" not in msg:
                         msg["id"] = i
+                    # Historic imports may have duplicate or out-of-order IDs. Preserve
+                    # their file order and use the original scan in that case.
+                    if msg["id"] <= max_id:
+                        self._ordered_ids = False
                     if msg["id"] > max_id:
                         max_id = msg["id"]
                     self._messages.append(msg)
@@ -82,6 +93,8 @@ class MessageStore:
                     f.write(json.dumps(msg, ensure_ascii=False) + "\n")
                     f.flush()
                     os.fsync(f.fileno())
+            if self._messages and self._messages[-1]["id"] >= msg["id"]:
+                self._ordered_ids = False
             self._messages.append(msg)
 
         # Fire callbacks outside the lock (skip during bulk import)
@@ -147,27 +160,72 @@ class MessageStore:
 
         atomic_write(self._path, write_messages)
         self._messages = candidate
+        # Rewrites can include imports or edits to identifiers. Check only after
+        # the write succeeds, under the same lock that publishes the new list.
+        self._ordered_ids = all(candidate[i - 1]["id"] < candidate[i]["id"]
+                                for i in range(1, len(candidate)))
 
     def get_by_id(self, msg_id: int) -> dict | None:
         with self._lock:
-            for m in self._messages:
-                if m["id"] == msg_id:
-                    return m
-            return None
+            messages = self._messages
+            if not self._ordered_ids or not isinstance(msg_id, int):
+                return next((m for m in messages if m["id"] == msg_id), None)
+            i = bisect_left(messages, msg_id, key=_message_id)
+            return messages[i] if i < len(messages) and messages[i]["id"] == msg_id else None
 
     def get_recent(self, count: int = 50, channel: str | None = None) -> list[dict]:
         with self._lock:
-            msgs = self._messages
-            if channel:
-                msgs = [m for m in msgs if m.get("channel", "general") == channel]
-            return list(msgs[-count:])
+            if not channel:
+                return self._messages[-count:]
+            if count <= 0:  # Keep the original slice semantics for older callers.
+                return [m for m in self._messages if m.get("channel", "general") == channel][-count:]
+            recent = (m for m in reversed(self._messages) if m.get("channel", "general") == channel)
+            result = list(islice(recent, count))
+            result.reverse()
+            return result
 
     def get_since(self, since_id: int = 0, channel: str | None = None) -> list[dict]:
         with self._lock:
-            msgs = [m for m in self._messages if m["id"] > since_id]
-            if channel:
-                msgs = [m for m in msgs if m.get("channel", "general") == channel]
-            return msgs
+            messages = self._messages
+            if self._ordered_ids:
+                start = bisect_right(messages, since_id, key=_message_id)
+                if not channel:
+                    return messages[start:]
+                return [messages[i] for i in range(start, len(messages))
+                        if messages[i].get("channel", "general") == channel]
+            return [m for m in messages if m["id"] > since_id
+                    and (not channel or m.get("channel", "general") == channel)]
+
+    def chat_page(self, count, channel=None, after=None, allowed=None):
+        """First look/resync returns the tail. An incremental cursor returns its oldest unseen page."""
+        if count < 1:
+            raise ValueError("Message count must be positive")
+        with self._lock:
+            rows = self._messages
+            if after is None:
+                indices = range(len(rows) - 1, -1, -1)
+            elif self._ordered_ids:
+                indices = range(bisect_right(rows, after, key=_message_id), len(rows))
+            else:
+                indices = sorted((i for i, row in enumerate(rows) if row["id"] > after),
+                                 key=lambda i: rows[i]["id"])
+            page, visible = [], {}
+            for i in indices:
+                row = rows[i]
+                name = row.get("channel", "general")
+                if channel and channel != name:
+                    continue
+                if allowed:
+                    if name not in visible:
+                        visible[name] = allowed(name)
+                    if not visible[name]:
+                        continue
+                page.append(row)
+                if len(page) == count:
+                    break
+            if after is None:
+                page.reverse()
+            return page
 
     def search(self, query: str, channel_allowed=None, limit: int = 20) -> list[dict]:
         """Newest first: messages whose text or an attachment's name contains query, ignoring case. All messages

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { Followup, ProjectState, Review, Task } from '../lib/types';
+import type { BoardIndex } from './activity';
 import { CardFollowLayer, followName, type CardFollow } from '../follow/Follow';
 import { CardVideos, CardThumbnails } from './Attachments';
 import { AgentChip, LabelChips, RelativeTime, displayName, type Agents } from './shared';
@@ -29,19 +30,19 @@ export interface WaitInfo {
 // First line of the awaited request shown on the card.
 const SUMMARY_CHARS = 140;
 
-export function waitInfo(task: Task, project: ProjectState): WaitInfo | undefined {
+export function waitInfo(task: Task, project: ProjectState, index?: BoardIndex): WaitInfo | undefined {
   if (!task.wait) return undefined;
   const id = task.wait.record_id;
   let text: string | undefined;
   let outcome: WaitInfo['outcome'] = 'missing';
   if (task.wait.kind === 'followup') {
-    const f = project.followups?.find(x => x.id === id);
+    const f = index ? index.followups.get(id) : project.followups?.find(x => x.id === id);
     if (f) {
       text = f.text;
       outcome = f.status === 'open' ? 'pending' : f.status === 'resolved' ? 'answered' : 'cancelled';
     }
   } else {
-    const r = project.reviews?.find(x => x.id === id);
+    const r = index ? index.reviews.get(id) : project.reviews?.find(x => x.id === id);
     if (r) {
       text = r.request;
       outcome = r.status === 'pending' ? 'pending' : r.status === 'approved' || r.status === 'changes_requested' ? 'answered' : 'cancelled';

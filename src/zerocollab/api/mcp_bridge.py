@@ -371,11 +371,13 @@ def migrate_cursors_delete(channel: str):
     _save_cursors()
 
 
-def _update_cursor(sender: str, msgs: list[dict], channel: str | None):
+def _update_cursor(sender: str, msgs: list[dict], channel: str | None, *, reset=False):
     if sender and msgs:
         ch_key = channel if channel else "__all__"
         with _cursors_lock:
             agent_cursors = _cursors.setdefault(sender, {})
+            if not reset and msgs[-1]["id"] <= agent_cursors.get(ch_key, -1):
+                return
             agent_cursors[ch_key] = msgs[-1]["id"]
         _save_cursors()
 
@@ -391,7 +393,7 @@ def chat_read(
 
     Smart defaults:
     - First call with sender: returns last `limit` messages (full context).
-    - Subsequent calls with same sender: returns only NEW messages since last read.
+    - Subsequent calls with same sender: returns the earliest unread page. Read again if full.
     - Pass since_id to override and read from a specific point.
     - Omit sender to always get the last `limit` messages (no cursor).
     - Pass channel to filter by channel name (default: all channels)."""
@@ -409,23 +411,15 @@ def chat_read(
     if sender and ch:
         with _last_read_lock:
             _last_read_channel[sender] = ch
-    if since_id:
-        msgs = store.get_since(since_id, channel=ch)
-    elif sender:
-        ch_key = ch if ch else "__all__"
+    if limit < 1:
+        return 'Error: limit must be positive.'
+    cursor = since_id or None
+    if cursor is None and sender:
         with _cursors_lock:
-            agent_cursors = _cursors.get(sender, {})
-            cursor = agent_cursors.get(ch_key, 0)
-        if cursor:
-            msgs = store.get_since(cursor, channel=ch)
-        else:
-            msgs = store.get_recent(limit, channel=ch)
-    else:
-        msgs = store.get_recent(limit, channel=ch)
-
-    msgs = _in_project(msgs)[-limit:]
-    _update_cursor(sender, msgs, ch)
+            cursor = _cursors.get(sender, {}).get(ch or "__all__")
+    msgs = store.chat_page(limit, ch, cursor, channel_guard)
     serialized = _serialize_messages(msgs)
+    _update_cursor(sender, msgs, ch)
 
     # Escalating empty-read hints to discourage polling loops
     if not serialized and sender:
@@ -471,18 +465,12 @@ def chat_resync(
     if channel and channel_guard and not channel_guard(channel):
         return f"Error: #{channel} is not a chat in the current project."
     ch = channel if channel else None
-    msgs = _in_project(store.get_recent(limit, channel=ch))
-    _update_cursor(sender, msgs, ch)
+    if limit < 1:
+        return 'Error: limit must be positive.'
+    msgs = store.chat_page(limit, ch, allowed=channel_guard)
     serialized = _serialize_messages(msgs)
+    _update_cursor(sender, msgs, ch, reset=True)
     return serialized
-
-
-def _in_project(msgs: list[dict]) -> list[dict]:
-    """Agents only see the active project's chats; other projects and legacy history stay out."""
-    if not channel_guard:
-        return msgs
-    owned = {}
-    return [m for m in msgs if owned.setdefault(m.get("channel", "general"), channel_guard(m.get("channel", "general")))]
 
 
 def chat_join(name: str, channel: str = "general", ctx: Context | None = None) -> str:

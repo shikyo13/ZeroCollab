@@ -54,6 +54,30 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(self.store.get_by_id(0)['text'], 'first')
 
+    def test_queries_preserve_order_holes_and_channel_limits(self):
+        for i in range(40):
+            self.store.add('user', str(i), channel=('a', 'b', 'work')[i % 3], _bulk=True)
+        self.store.delete([2, 4, 7, 33])
+        self.store.rename_channel('b', 'a')
+        for store in (self.store, MessageStore(str(self.path))):
+            rows = store._messages
+            for channel in ('a', 'b', 'work', None):
+                expected = [m for m in rows if channel is None or m['channel'] == channel]
+                for n in (0, 1, 7, 70):
+                    self.assertEqual(store.get_recent(n, channel), expected[-n:])
+                for cursor in range(-1, 45):
+                    self.assertEqual(store.get_since(cursor, channel), [m for m in expected if m['id'] > cursor])
+                    self.assertEqual(store.get_by_id(cursor), next((m for m in rows if m['id'] == cursor), None))
+
+    def test_imported_disorder_never_uses_sorted_lookup(self):
+        # A binary lookup on this sequence silently loses the first two entries.
+        rows = [{**self.first, 'id': n, 'text': str(i)} for i, n in enumerate([9, 9, 1, 5])]
+        self.store._rewrite(rows)
+        for store in (self.store, MessageStore(str(self.path))):
+            self.assertEqual(store.get_by_id(9), rows[0])
+            self.assertEqual(store.get_since(6), rows[:2])
+            self.assertEqual(store.get_by_id(1), rows[2])
+
     def test_restart_never_reuses_deleted_ids(self):
         self.store.delete([self.last['id']])
         reloaded = MessageStore(str(self.path))

@@ -29,6 +29,72 @@ class TurnContextTests(unittest.TestCase):
         return SimpleNamespace(name='opus', channel='general', previous_session={}, receipts=set(), worktree='W:/scratch/opus',
                                entry={'chain': 'c', 'requests': requests})
 
+    def test_message_pages_advance_and_quotes_do_not_acknowledge_originals(self):
+        a = self.store.add('user', 'first', channel='general')
+        quoted = f"#{a['id']} user:\nfirst"
+        b = self.store.add('peer', 'extra ' * 35 + quoted, channel='general')
+        run = self.run_for(b)
+        start = len(quoted) + 1
+        page = self.room.read(run, 'messages', after_id=-1, offset=start, limit=500)
+        self.assertIn(quoted, page['text'])
+        self.assertEqual(len(run.receipts), 1)
+        self.room.state['spec'] = 'x' * 1000 + 'needle' + 'y' * 3000
+        first = self.room.read(run, 'spec', limit=400, query='needle')
+        second = self.room.read(run, 'spec', limit=400, query='needle', offset=first['next_offset'])
+        self.assertEqual(second['offset'], first['next_offset'])
+        self.assertNotEqual(first['text'], second['text'])
+
+    def test_team_and_withdrawn_spec_follow_the_actual_session(self):
+        self.room.state['spec'] = 'Use the prototype'
+        msg = self.store.add('user', '@opus report', channel='general')
+        def turn(context=None):
+            run = self.run_for(msg)
+            if context is not None:
+                run.previous_session = {'context': context}
+            return self.room.context(run), run.context_delivery
+        first, prior = turn()
+        self.assertIn('@astra (Astra)', first)
+        self.room.state['spec'] = ''
+        second, prior = turn(prior)
+        self.assertNotIn('Participants:', second)
+        self.assertIn('shared spec has been cleared', second)
+        self.r.states['astra']['handle'] = 'reviewer'
+        third, prior = turn(prior)
+        self.assertIn('@reviewer (Astra)', third)
+        self.assertNotIn('spec has been cleared', third)
+        compacted, _ = turn({'message_id': prior['message_id']})
+        self.assertIn('@reviewer (Astra)', compacted)
+        self.assertIn('@reviewer (Astra)', turn()[0])
+
+    def test_clipped_spec_is_eligible_for_resend_with_a_larger_window(self):
+        self.room.state['spec'] = 'research plan ' * 102 + 'VERIFY-THIS-END'
+        msg = self.store.add('user', '@opus read the plan', channel='general')
+        first = self.run_for(msg)
+        first.input_budget = 4000
+        self.assertNotIn('VERIFY-THIS-END', self.room.context(first))
+        second = self.run_for(msg)
+        second.previous_session = {'context': first.context_delivery}
+        self.assertIn('VERIFY-THIS-END', self.room.context(second))
+        third = self.run_for(msg)
+        third.previous_session = {'context': second.context_delivery}
+        self.assertNotIn('VERIFY-THIS-END', self.room.context(third))
+
+    def test_outer_clip_does_not_mark_omitted_board_as_delivered(self):
+        self.room.task('opus', 'create', title='Blind replication marker', owner='opus')
+        msg = self.store.add('user', '@opus ' + 'more ' * 500, channel='general')
+        run = self.run_for(msg)
+        run.input_budget = 4000
+        self.r.states.update({f'peer{i}': {'label': 'Independent verification teammate ' + str(i)}
+                              for i in range(32)})
+        self.store.add('astra', 'History ' * 90, channel='general')
+        self.room.state['spec'] = 'S' * 1110
+        prompt = self.room.context(run)
+        self.assertTrue(run.input_clipped)
+        self.assertNotIn('Blind replication marker', prompt)
+        follow = self.run_for(self.store.add('user', '@opus continue', channel='general'))
+        follow.previous_session = {'context': run.context_delivery}
+        self.assertIn('Blind replication marker', self.room.context(follow).split('Board:')[-1])
+
     def test_all_mention_asks_to_check_teammates_before_replying(self):
         m = self.store.add('user', '@all catch up on the board', channel='general')
         run = self.run_for(m)

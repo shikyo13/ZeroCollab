@@ -38,6 +38,65 @@ class Receipt(unittest.TestCase):
         self.assertNotIn('contributions', out)
         self.assertEqual(len(self.flow.get('backend', 'd1')['contributions']), 10)  # get still returns the record
 
+    def test_restart_retains_sealed_work_but_invalidates_in_flight_turns(self):
+        self.flow.runtime.project_room = SimpleNamespace(path=self.flow.path.with_name('coordination.json'))
+        self.d.update(stage='positions', contributions=self.d['contributions'][:2], chain='prior', position_chains=['prior'])
+        self.flow.runtime.project_room.chains = {'prior': {'turns': 4}}
+        self.flow.runtime.project_room.limits = {}
+        self.flow.runtime.parallel_capacity = lambda: 3
+        self.flow.runtime.project_room.new_chain = lambda channel: 'reset'
+        self.flow.runtime.states = {}
+        self.flow.save()
+        self.flow.load()
+        d = self.flow.find('d1')
+        self.assertTrue(d['interrupted'])
+        self.assertEqual(self.flow.owed(d), NAMES[2:])
+        self.assertTrue(all('text' not in c for c in self.flow.view(d)['contributions']))
+        self.assertFalse(self.flow.accepts({'decision': self.flow.token(d)}))
+        self.flow.runtime.paused = True
+        with self.assertRaisesRegex(ValueError, 'Resume'):
+            self.flow.act(d, 'continue', {})
+        self.flow.runtime.paused = False
+        self.flow.act(d, 'continue', {})
+        self.assertEqual(d['chain'], 'prior')
+        self.assertEqual(d['position_chains'], ['prior'])
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            self.flow.submit('qa', 'd1', 'positions', 1, 1, {'text': 'late'})
+        self.flow.submit('qa', 'd1', 'positions', 1, d['epoch'], {'text': 'accepted'})
+        self.flow.load()
+        d = self.flow.find('d1')
+        self.assertEqual(self.flow.owed(d), [n for n in NAMES[2:] if n != 'qa'])
+        self.flow.publish_soon = lambda _: None
+        self.flow.human_message('c', 91)
+        self.assertEqual(self.flow.owed(d), NAMES)
+        self.assertEqual(len(d['superseded']), 3)
+
+    def test_partial_dissent_survives_recovery_and_new_direction_resets_it(self):
+        self.flow.runtime.project_room = SimpleNamespace(path=self.flow.path.with_name('coordination.json'))
+        self.d.update(stage='verdicts')
+        self.flow.contribute(self.d, 'opus', 'proposal', text='proposed')
+        self.flow.submit('qa', 'd1', 'verdicts', 1, 1,
+                         {'proposal_id': self.flow.proposal(self.d)['id'], 'verdict': 'dissent', 'reason': 'bias'})
+        self.flow.load()
+        d = self.flow.find('d1')
+        self.assertEqual(self.flow.tally(d)['dissent'], 1)
+        self.assertNotIn('qa', self.flow.owed(d))
+        self.flow.pause(d, 'Reconsider', 52)
+        self.assertEqual(self.flow.tally(d)['dissent'], 0)
+
+    def test_queue_failure_has_safe_specific_guidance(self):
+        self.flow.runtime.states = {'qa': {'state': 'login_required', 'detail': 'PRIVATE'}}
+        self.flow.runtime.enqueue = lambda *args, **kwargs: False
+        self.flow.arm = lambda d: None
+        self.d['chain'] = 'pending'
+        self.flow.queue(self.d, ['qa'])
+        reason = self.d['turns']['qa']['detail']
+        self.assertIn('Sign in', reason)
+        self.assertNotIn('PRIVATE', reason)
+        self.flow.runtime.states['qa']['paused'] = True
+        self.flow.queue(self.d, ['qa'])
+        self.assertIn('Resume this agent', self.d['turns']['qa']['detail'])
+
     def test_no_token_for_a_non_participant(self):
         self.assertNotIn('token', self.flow.receipt(self.d, 'astra'))
         self.assertIn('owe a submission', self.flow.receipt(self.d, 'qa')['next'])

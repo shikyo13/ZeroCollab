@@ -599,7 +599,7 @@ class ProjectRoom:
         delivered = run.receipts
         receipts = [r for r in receipts if r not in delivered] + sorted(delivered - {''})
         self.state['receipts'][run.session_key] = receipts[-512:]
-        if run.provider_session:
+        if run.provider_session and not getattr(run, 'temporary_codex', False):
             self.state.setdefault('sessions', {})[run.session_key] = {'id': run.provider_session,
                 'settings': run.settings, 'provider': self.runtime.states[run.name]['provider'],
                 'template': self.runtime.states[run.name].get('template'),
@@ -1308,7 +1308,10 @@ class ProjectRoom:
         elif section == 'memory':
             text = json.dumps(self.state['notes'], ensure_ascii=False)
         elif section == 'messages':
-            text = '\n'.join(message_text(m, self.origin(), self.uploads()) for m in self.visible(run, self.runtime.host.store.get_since(int(after_id), channel=run.channel)))
+            messages = self.visible(run, self.runtime.host.store.get_since(int(after_id), channel=run.channel))
+            origin, uploads = self.origin(), self.uploads()
+            lines = [message_text(m, origin, uploads) for m in messages]
+            text = '\n'.join(lines)
         elif section == 'patches':
             if changes is None:
                 raise ValueError('Patch collection must be supplied by the async caller')
@@ -1327,7 +1330,7 @@ class ProjectRoom:
                 'limits': self.limits}, ensure_ascii=False)
         else:
             raise ValueError('Choose overview, spec, tasks, memory, messages, patches, participants, inbox, reviews or followups')
-        if query and section != 'review_artifact':
+        if query and not offset and section != 'review_artifact':
             found = text.lower().rfind(str(query).lower())
             if found < 0:
                 return {'text': 'No matching project text found.', 'next_offset': None, 'total_chars': len(text)}
@@ -1335,10 +1338,29 @@ class ProjectRoom:
         page = text[offset:offset+limit]
         # A clipped page must not acknowledge records/messages the model never received.
         if section == 'messages':
-            for m in self.visible(run, self.runtime.host.store.get_since(int(after_id), channel=run.channel)):
-                if message_text(m, self.origin(), self.uploads()) in page:
-                    self.observe_message(run, m)
-        elif section in ('inbox', 'reviews', 'followups', 'tasks'):
+            # Test exact positions in the same snapshot. A quoted older message
+            # cannot acknowledge the original, and the disk is not visited twice.
+            position = 0
+            for message, line in zip(messages, lines):
+                end = position + len(line)
+                if end > offset + len(page):
+                    break
+                if position >= offset:
+                    self.observe_message(run, message)
+                position = end + 1
+        elif section in ('reviews', 'followups', 'tasks'):
+            # These sections serialize arrays of whole objects. Decode only as
+            # far as the visible page, without re-encoding unrelated collections.
+            decoder, pos = json.JSONDecoder(), 1
+            while pos < len(text) - 1 and pos < offset + len(page):
+                item, end = decoder.raw_decode(text, pos)
+                if end > offset + len(page):
+                    break
+                if pos >= offset:
+                    run.receipts.add(receipt_key({'ref': {'collection': section,
+                        'id': item['id'], 'updated': item['updated']}}))
+                pos = end + 2  # json.dumps default separator is comma + space
+        elif section == 'inbox':
             for collection in ('reviews', 'followups', 'tasks'):
                 for item in self.state.get(collection, []):
                     if json.dumps(item, ensure_ascii=False) in page:
@@ -1455,6 +1477,7 @@ class ProjectRoom:
         relevant = [m for m in messages if m['sender'] != 'system' and not routine(m)
                     and not (run.previous_session and m['sender'] == run.name)]
         request, in_request = self.request_text(run, min(8000, maximum // 3))
+        request_receipts = run.receipts.copy()
         # Keep whole messages, newest first, so a sender and message ID are never sliced off. Messages
         # addressed to this agent are not cut to an excerpt; the one being answered appears once, in full, below.
         lines, used, shown = [], 0, set()
@@ -1508,19 +1531,30 @@ class ProjectRoom:
         # Relative ages change every minute; only real task changes or newly stale work count as new.
         board = [(t['id'], t['updated'], t['stale'], t['execution_state']) for t in mine] + [brief(t) for t in others]
         fingerprints['tasks'] = hashlib.sha256(json.dumps(board).encode('utf-8')).hexdigest()
-        run.context_delivery = {**fingerprints, 'message_id': latest_id}
+        # Only a complete block may suppress delivery on a resumed native session.
+        # Both the section budget and the final prompt budget can cut a block.
+        delivered = {'message_id': latest_id}
         unchanged = []
         def delivery(name, limit):
             if run.previous_session and previous.get(name) == fingerprints[name]:
                 unchanged.append(name)
+                delivered[name] = fingerprints[name]
                 return '[Unchanged; already in your native session. Pull details with room_read if needed.]'
+            if len(values[name]) <= limit:
+                delivered[name] = fingerprints[name]
             return clipped(values[name], limit)
         participants = ', '.join('@' + state.get('handle', name) + ' (' + state.get('label', name) + ')'
                                  for name, state in self.runtime.states.items() if not state.get('archived'))
+        roster = hashlib.sha256(participants.encode('utf-8')).hexdigest()
+        roster_text = f"Participants: {participants}\n"
+        if run.previous_session and previous.get('participants') == roster:
+            unchanged.append('participants')
+            roster_text = ''
+        delivered['participants'] = roster
         workspace = delivery('workspace', 2400)
         title =getattr(self.runtime, 'channel_title', lambda channel: '#' + channel)(run.channel)
         # Named blocks, so runtime_end can record each block's share of the prompt (task 844f5663).
-        blocks = {'participants': f"Participants: {participants}\n",
+        blocks = {'participants': roster_text,
                   'workspace': (workspace if workspace.startswith('Execution context') else 'Execution context: ' + workspace) + '\n',
                   'live': self.live_context(run) + '\n',
                   'conversation': f"Current conversation in {title}:\n{history or '[No new room messages]'}\n"}
@@ -1532,13 +1566,41 @@ class ProjectRoom:
             blocks['notes'] = f"Group notes and decisions:\n{delivery('memory', memory_limit)}\n"
         if patches:
             blocks['patches'] = f"Peer patches:\n{delivery('patches', peer_limit)}\n"
+        # A removed block is also a change. Do not let a resumed session keep
+        # following a withdrawn spec or treat an old assignment as current.
+        removed = {}
+        for label, key, notice in (
+            ('spec', 'spec', 'The shared spec has been cleared.'),
+            ('board', 'tasks', 'No tasks are in the current board summary.'),
+            ('notes', 'memory', 'No group notes or decisions are in the current summary.'),
+            ('patches', 'patches', 'No peer changes are in the current summary.'),
+        ):
+            if label not in blocks and previous.get(key):
+                blocks[label] = f'[{notice}]\n'
+                removed[label] = key
         prompt = ''.join(blocks.values())
         # Reserve the request at the end so the current user instruction cannot be lost behind history.
         room = maximum - len(request) - 60
         tail = '\nCurrent message or task:\n' + request
         run.input_blocks = {**{name: len(text) for name, text in blocks.items()}, 'request': len(tail)}
         run.input_clipped, run.input_unchanged = len(prompt) > room, unchanged
-        prompt = clipped(prompt, room) + tail
+        visible = clipped(prompt, room)
+        if run.input_clipped:
+            end = 0
+            for label, block in blocks.items():
+                end += len(block)
+                if end <= len(visible) and visible[:end] == prompt[:end]:
+                    continue
+                key = {'board': 'tasks', 'notes': 'memory'}.get(label, label)
+                if label in removed:
+                    delivered[key] = previous[key]  # repeat an unseen withdrawal
+                elif key not in unchanged:
+                    delivered.pop(key, None)
+                if label == 'conversation':
+                    delivered['message_id'] = cursor
+                    run.receipts.intersection_update(request_receipts)
+        run.context_delivery = delivered
+        prompt = visible + tail
         chain = self.chains.get(run.entry.get('chain'))
         if chain:
             chain['input_chars'] += len(prompt)
@@ -1905,6 +1967,8 @@ def upload_files(message, files, limit=8):
 
 def message_text(message, origin='', uploads=None):
     text = f"#{message['id']} {message['sender']}:"
+    if not message.get('attachments') and '/uploads/' not in message['text'] and '/api/files/ref/' not in message['text']:
+        return text + '\n' + message['text']
     for attachment in message.get('attachments', []):
         if not isinstance(attachment, dict):  # chat attachments are not validated server-side
             continue

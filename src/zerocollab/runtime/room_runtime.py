@@ -20,6 +20,7 @@ from pathlib import Path
 import zerocollab.legacy.queue_file as file_queue
 
 from zerocollab.storage.durable import atomic_write
+from zerocollab.storage import linework
 
 import httpx
 from fastapi import Request
@@ -450,10 +451,11 @@ def scoped_path(root, raw):
     if os.name == "nt" and ":" in raw.replace(str(candidate.drive), "", 1):
         raise ValueError("Alternate data streams are excluded")
     resolved = (root / candidate).resolve()
-    if not resolved.is_relative_to(root.resolve()):
+    base = root.resolve()
+    if not resolved.is_relative_to(base):
         raise ValueError("Path is outside this agent's worktree")
     if any(part.lower() in PRIVATE_PARTS or part.lower().startswith(".env.")
-           for part in resolved.relative_to(root.resolve()).parts):
+           for part in resolved.relative_to(base).parts):
         raise ValueError("Resolved path points to excluded private settings")
     # resolve() follows existing junctions/symlinks, including parent directories.
     return resolved
@@ -487,7 +489,7 @@ def execute_file_tool(root, name, params):
     if name == "read_file":
         if path.stat().st_size > 262144:
             raise ValueError("File exceeds 256 KiB limit")
-        lines = path.read_text("utf-8").splitlines()
+        lines = linework.read(path).splitlines()
         start = max(0, int(params.get("start_line", 1)) - 1)
         end = min(len(lines), int(params.get("end_line", start + 200)))
         return "\n".join(f"{i+1}: {lines[i]}" for i in range(start, end))[:16000]
@@ -495,21 +497,25 @@ def execute_file_tool(root, name, params):
         content = params.get("content", "")
         if not isinstance(content, str) or len(content.encode()) > 262144:
             raise ValueError("Content exceeds 256 KiB limit")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Revalidate after directory creation and before the actual write.
-        scoped_path(root, str(path))
+        if not path.parent.is_dir():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Revalidate if we created directories before reading the old contents.
+            if scoped_path(root, str(path)) != path:
+                raise ValueError('Destination changed during directory creation')
         # Bytes, not write_text: on Windows text mode turns every LF into CRLF. A file that already
         # uses CRLF keeps it; new files and LF files get exactly the newlines supplied.
-        if path.is_file() and file_uses_crlf(path.read_bytes().decode("utf-8")):
+        expected = linework.revision(path)
+        if path.is_file() and path.stat().st_size <= 262144 and file_uses_crlf(linework.read(path)):
             content = content.replace("\r\n", "\n").replace("\n", "\r\n")
-        path.write_bytes(content.encode("utf-8"))
+        linework.write(root, path, content, scoped_path, expected)
         return f"Wrote {path.relative_to(root)} ({len(content)} characters)"
     if name == "edit_file":
         if path.stat().st_size > 262144:
             raise ValueError("File exceeds 256 KiB limit")
         # Exact bytes: everything outside the edited spans, including newline style and the final
         # newline, is written back unchanged. Edit text follows the file's style when it is all CRLF.
-        original = path.read_bytes().decode("utf-8")
+        expected = linework.revision(path)
+        original = linework.read(path)
         crlf = file_uses_crlf(original)
         native = (lambda s: s.replace("\r\n", "\n").replace("\n", "\r\n")) if crlf else (lambda s: s)
         replacements = []
@@ -535,10 +541,12 @@ def execute_file_tool(root, name, params):
         if len(updated.encode()) > 262144:
             raise ValueError("Edited file exceeds 256 KiB limit")
         scoped_path(root, str(path))
-        path.write_bytes(updated.encode("utf-8"))
+        linework.write(root, path, updated, scoped_path, expected)
         return f"Edited {path.relative_to(root)}"
     if not path.is_dir():
         raise ValueError("Search path must be a directory")
+    if engine := linework.program():
+        return linework.search(engine, root.resolve(), path, name, params, PRIVATE_PARTS, scoped_path)
     output = []
     pattern = params.get("pattern", "")
     matcher = re.compile(re.escape(pattern) if params.get("literal", True) else pattern,
@@ -692,6 +700,12 @@ class Run:
             "Tool actions remain subject to provider permissions.\n\n"
             + (ROOT / 'COLLABORATION.md').read_text('utf-8').strip()
         )
+        if not self.manager_audit and manager.states[name].get('provider') in ROOM_TOOL_PROVIDERS and linework.program():
+            self.instructions += (
+                "\nFor authorized project files, default to Linework (lw) for search and file operations. "
+                "Use lw find --budget 12000, lw files, lw outline, lw show, lw lines for ranges and "
+                "lw wait for changes. Preview scoped replacements with lw replace --dry-run before applying. "
+                "Respect provider permissions. Use native tools if lw is unavailable or lacks the operation.")
         profile = self.profile = manager.profiles.items.get(name, {})
         self.instructions += (f"\n\nYour project identity is {profile.get('name', name)} "
                               f"(@{profile.get('handle', name)}). Your permanent internal ID is {name}; "
@@ -715,7 +729,10 @@ class Run:
         # The room tools' definitions are part of what a resumed session carries, so a change to them (an install
         # adding a parameter or a tool) starts a fresh session once, as an instruction change does (qa 9a3ae6e6).
         self.instruction_hash = hashlib.sha256((self.instructions + '\n' + room_tools_fingerprint()).encode('utf-8')).hexdigest()
-        self.previous_session = {} if self.manager_audit else manager.project_room.previous_session(self)
+        # Decide before building the prompt. An in-memory Codex turn needs full room context.
+        self.temporary_codex = (manager.states[name].get('provider') == 'codex'
+                                and manager.cfg.get('runtime', {}).get('test_room') is True)
+        self.previous_session = {} if self.manager_audit or self.temporary_codex else manager.project_room.previous_session(self)
         audit_record = getattr(getattr(manager, 'manager_wakes', None), 'record', {})
         if self.manager_audit:
             self.automatic_tool_approvals = False
@@ -1966,7 +1983,9 @@ class RoomRuntime:
         return budget
 
     async def worker(self, name):
-        while True:
+        # run_turn may consume cancellation to record an interrupted turn.
+        # Only worker cancellation ends this loop, never a single stopped turn.
+        while not asyncio.current_task().cancelling():
             # Keep pending work in the queue after provider failure. Refresh can
             # recover the provider; explicit Stop still drains the queue.
             while self.states[name]['state'] in ('blocked', 'login_required'):
@@ -2959,8 +2978,13 @@ class RoomRuntime:
                             if name not in FILE_TOOLS:
                                 raise ValueError("Tool is disabled")
                             root, file_params = file_tool_target(run.worktree, self.states[run.name].get('repositories', {}), params)
-                            if await run.approval(name, params, f"Bonsai file action · applies only to {root}"):
-                                result = execute_file_tool(root, name, file_params)
+                            if await run.approval(name, params, f"Project file action · applies only to {root}"):
+                                # Disk scans must not stall steering, live updates or other providers.
+                                # Writes stay ordered with project changes and Stop.
+                                if name in ('read_file', 'grep_search', 'file_glob_search'):
+                                    result = await asyncio.to_thread(execute_file_tool, root, name, file_params)
+                                else:
+                                    result = execute_file_tool(root, name, file_params)
                                 await run.tool_event(name, {"result": result[:4000]}, "completed")
                                 executed.append(name)
                     except (ValueError, OSError) as exc:

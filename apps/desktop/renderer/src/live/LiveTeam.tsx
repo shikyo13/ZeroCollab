@@ -53,6 +53,7 @@ export default function LiveTeam({ active, navigate }: { active: boolean; naviga
   }, [active]);
   const youArea = useMemo(() => ({ ...YOU, h: youH }), [youH]);
   const [paused, setPaused] = useState(false);
+  const [catchUp, setCatchUp] = useState(false);
   // Pause holds the displayed stage exactly: it shows the snapshot taken when you paused. The You area and
   // the watch session stay live, so anything waiting on you can still be answered.
   const frozen = useRef(feed);
@@ -95,6 +96,8 @@ export default function LiveTeam({ active, navigate }: { active: boolean; naviga
       <div className="workspace-page-heading"><h1>Live</h1><p role="status">{status}</p></div>
       <div className="lv-controls">
         <button type="button" aria-pressed={paused} onClick={() => setPaused(p => !p)} title="Space">{paused ? '▶ Resume' : '❚❚ Pause'}</button>
+        <button type="button" aria-pressed={catchUp} disabled={reduced || paused} onClick={() => setCatchUp(v => !v)}
+          title="Off reads about 180 words per minute. On skips to recent sentences when more than 600 characters behind.">Catch up</button>
         <button type="button" aria-pressed={reduced} onClick={() => setMotion(m => m === 'reduced' ? 'system' : 'reduced')} disabled={systemReduced} title={systemReduced ? 'Your system asks for reduced motion' : undefined}>Reduced motion</button>
         <button type="button" aria-expanded={legend} onClick={() => setLegend(v => !v)} aria-label="What the motion means">?</button>
       </div>
@@ -117,7 +120,7 @@ export default function LiveTeam({ active, navigate }: { active: boolean; naviga
             {asks.length > 3 && <li className="lv-muted">and {asks.length - 3} more</li>}</ul>
             : <p>Nothing needs you right now.</p>}
         </section>
-        {active && <LiveStage feed={stageFeed} reduced={reduced} paused={paused} youArea={youArea}
+        {active && <LiveStage feed={stageFeed} catchUpEnabled={catchUp} reduced={reduced} paused={paused} youArea={youArea}
           selectedPerson={focus?.kind === 'person' ? focus.agent : null} selectedTask={focus?.kind === 'work' ? focus.task : null}
           onSelectPerson={id => setFocus({ kind: 'person', agent: id })} onFollowWork={task => setFocus({ kind: 'work', task })} />}
         {feed.error && <p className="lv-error" role="alert">{feed.error}</p>}

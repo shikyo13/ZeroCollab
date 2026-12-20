@@ -6,8 +6,43 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def include_linework(backend):
+    """Optional private Windows build, from the owner's installed CLI and matching Rust source."""
+    source = os.environ.get('ZEROCOLLAB_LINEWORK_SOURCE')
+    if not source:
+        return
+    source = Path(source).resolve(strict=True)
+    cli = Path(os.environ['LOCALAPPDATA']) / 'Programs/Linework/lw.exe'
+    crate = source / 'crates/search/Cargo.toml'
+    version = tomllib.loads(subprocess.check_output([cli, 'split', '-n', '1/1', source / 'Cargo.toml']).decode('utf-8'))['package']['version']
+    if subprocess.check_output([cli, '--version'], text=True).strip() != f'lw {version}':
+        raise RuntimeError('Linework source and installed executable versions differ')
+    dest = backend / 'linework'
+    dest.mkdir()
+    # Keep all compiler intermediates out of both source trees and the installer.
+    with tempfile.TemporaryDirectory(prefix='zc-rust-') as folder:
+        release = Path(folder) / 'release'
+        env = dict(os.environ, CARGO_TARGET_DIR=folder, CARGO_PROFILE_RELEASE_DEBUG='1',
+                   CARGO_PROFILE_RELEASE_STRIP='none')
+        build = subprocess.check_output(['cargo', 'build', '--release', '--locked', '--offline',
+                                         '--manifest-path', crate, '--message-format=json-render-diagnostics'],
+                                        env=env, text=True, encoding='utf-8')
+        native = [arg for msg in map(json.loads, build.splitlines())
+                  if msg.get('reason') == 'build-script-executed'
+                  for path in msg['linked_paths'] for arg in ('-L', path)]
+        subprocess.run(['rustc', '--edition=2021', '--crate-type', 'cdylib', '--crate-name', 'zc_linework',
+                        '-C', 'opt-level=3', '-C', 'debuginfo=1', '-L', f'dependency={release / "deps"}',
+                        '--extern', f'linework_search={release / "liblinework_search.rlib"}', *native,
+                        '--out-dir', folder, ROOT / 'src/native/linework.rs'], check=True, env=env)
+        shutil.copyfile(Path(folder) / 'zc_linework.dll', dest / 'zc_linework.dll')
+    shutil.copyfile(cli, dest / 'lw.exe')
+    shutil.copyfile(source / 'LICENSE', dest / 'LICENSE')
 
 
 def main():
@@ -42,6 +77,7 @@ def main():
         shutil.rmtree(resources)
     backend = resources / 'backend'
     backend.mkdir(parents=True)
+    include_linework(backend)
     ignore = shutil.ignore_patterns('__pycache__', '*.pyc', 'node_modules')
     shutil.copytree(ROOT / 'src', backend / 'src', ignore=ignore)
     shutil.copytree(ROOT / 'apps/desktop/renderer/static', backend / 'apps/desktop/renderer/static', ignore=ignore)

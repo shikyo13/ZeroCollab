@@ -5,7 +5,10 @@ without passing a channel, the message should go to #X instead of
 the default "general" channel. Closes #58.
 """
 
+import json
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -14,6 +17,30 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import zerocollab.api.mcp_bridge as mcp_bridge
+
+
+class PageTests(unittest.TestCase):
+    def test_gap_free_pages_with_project_filter_and_replay(self):
+        from zerocollab.storage.store import MessageStore
+        with TemporaryDirectory() as folder:
+            store = MessageStore(str(Path(folder) / 'log'))
+            for n in range(11):
+                store.add('user', str(n), channel='foreign' if n in (4, 9, 10) else 'own', _bulk=True)
+            with patch.multiple(mcp_bridge, store=store, registry=None, _CURSORS_FILE=None,
+                                _cursors={}, _empty_read_count={}, channel_guard=lambda c: c == 'own'):
+                def read(**kw):
+                    return [m['id'] for m in json.loads(mcp_bridge.chat_read('reader', limit=2, **kw))]
+                mcp_bridge._cursors['reader'] = {'__all__': 0}
+                self.assertEqual(read(), [1, 2])
+                self.assertEqual(read(since_id=1), [2, 3])
+                self.assertEqual(read(), [5, 6])
+                self.assertEqual(read(since_id=1), [2, 3])
+                with patch.object(mcp_bridge, '_serialize_messages', side_effect=ValueError):
+                    with self.assertRaises(ValueError):
+                        read()
+                self.assertEqual(read(), [7, 8])
+                self.assertEqual([m['id'] for m in json.loads(mcp_bridge.chat_resync('reader', limit=2))], [7, 8])
+                self.assertIn('positive', mcp_bridge.chat_read('reader', limit=0))
 
 
 class ChannelFallbackStateTests(unittest.TestCase):
