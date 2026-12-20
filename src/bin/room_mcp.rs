@@ -5,7 +5,25 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--journal") {
         return journal(std::env::args().skip(2));
     }
+    if std::env::args().nth(1).as_deref() == Some("--tools") {
+        println!("{}", protocol::project_tools());
+        return Ok(());
+    }
     let run = Run::from_env()?;
+    if std::env::args().nth(1).as_deref() == Some("--call") {
+        let name = std::env::args()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("Usage: --call TOOL [JSON], or pipe JSON on stdin"))?;
+        let args = if let Some(arg) = std::env::args().nth(3) {
+            serde_json::from_str(&arg)?
+        } else {
+            serde_json::from_reader(std::io::stdin().lock())?
+        };
+        let args = protocol::arguments(&name, args)?;
+        let answer = run.send(&name, &args, 0)?;
+        println!("{answer}");
+        return Ok(());
+    }
     protocol::serve(&run, std::io::stdin().lock(), std::io::stdout().lock())
 }
 
@@ -27,10 +45,10 @@ fn journal(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
         }
         "posts" => {
-            "SELECT json_object('id',id,'channel',channel,'by',actor,'kind',kind,'task',task,'body',body,'at',created) AS doc FROM posts ORDER BY id"
+            "SELECT json_object('id',id,'channel',channel,'by',actor,'kind',kind,'task',task,'body',body,'at',created) AS doc FROM posts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=posts.task AND t.visible=0) ORDER BY id"
         }
         "records" => {
-            "SELECT json_object('id',id,'by',actor,'kind',kind,'task',task,'text',body,'state',state,'result',result,'reference',ref,'at',created) AS doc FROM records ORDER BY id"
+            "SELECT json_object('id',id,'by',actor,'kind',kind,'task',task,'text',body,'state',state,'result',result,'reference',ref,'at',created) AS doc FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id"
         }
         "turns" => {
             "SELECT json_object('id',id,'run',run,'by',actor,'task',task,'turn',turn,'phase',phase,'reason',reason,'at',created,'data',json_remove(data,'$.reply.key')) AS doc FROM receipts WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"

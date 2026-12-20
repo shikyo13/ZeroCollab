@@ -550,21 +550,9 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
                 );
             }
             context["linked_folders"] = c["linked_folders"].clone();
-            let bin = std::env::current_exe()?
-                .with_file_name(format!("zc-room-mcp{}", std::env::consts::EXE_SUFFIX));
-            #[cfg(test)]
-            let bin =
-                if bin.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("deps")) {
-                    bin.parent()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .join(bin.file_name().unwrap())
-                } else {
-                    bin
-                };
+            let bin = providers::room_binary()?;
             context["evidence"] = json!(format!(
-                "Use your own tools to inspect project files, Git and the room. Run \"{}\" --journal [tasks|history|posts|records|turns|prompts|tools] [search text] from your shell for the full project record, including failed attempts, supervisor actions and prior user directions. The environment points to this project. No other conclusions from your current round are published.",
+                "Use your own tools to inspect project files, Git and the room. Run \"{}\" --journal [tasks|history|posts|records|turns|prompts|tools] [search text] from your shell for the full project record, including failed attempts, supervisor actions and prior user directions. Use the ZeroCollab MCP tools or the same executable with --tools for schemas and --call TOOL followed by JSON or JSON on stdin. room_task handles assignments, room_update saves results, room_followup and room_review contact peers. Return the requested handoff when done. During a sealed panel keep conclusions in your response or room_update until reveal.",
                 bin.display()
             ));
         }

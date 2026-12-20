@@ -102,14 +102,14 @@ impl Room {
                  recent AS (SELECT id FROM posts ORDER BY id DESC LIMIT 256),
                  visible AS (SELECT id FROM current UNION ALL SELECT id FROM (SELECT id FROM recent WHERE id NOT IN (SELECT id FROM current) ORDER BY id DESC LIMIT 256-(SELECT count(*) FROM current)))
             SELECT json_object('id',p.id,'channel',p.channel,'sender',p.actor,'text',p.body,'task',p.task,'kind',p.kind,'time',p.created)
-            FROM visible v JOIN posts p ON p.id=v.id JOIN channels c ON c.id=p.channel WHERE c.closed=0 ORDER BY p.id")?;
+            FROM visible v JOIN posts p ON p.id=v.id JOIN channels c ON c.id=p.channel WHERE c.closed=0 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id")?;
         let records = rows(
             db,
-            "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result) FROM records ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
+            "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
         )?;
         let receipts = rows(
             db,
-            "SELECT json_object('id',id,'task',task,'actor',actor,'turn',turn,'phase',phase,'run',run,'reason',reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=receipts.task),'time',created,'bytes',json_extract(data,'$.bytes'),'context_ids',json_extract(data,'$.context_ids'),'skills',json_extract(data,'$.skills'),'reply',json_remove(json_extract(data,'$.reply'),'$.report.file','$.report.edits')) FROM receipts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=receipts.task AND t.visible=0) ORDER BY id DESC LIMIT 96",
+            "SELECT json_object('id',id,'task',task,'actor',actor,'turn',turn,'phase',phase,'run',run,'reason',reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=receipts.task),'time',created,'bytes',json_extract(data,'$.bytes'),'context_ids',json_extract(data,'$.context_ids'),'skills',json_extract(data,'$.skills'),'reply',json_remove(json_extract(data,'$.reply'),'$.report.file','$.report.edits','$.key')) FROM receipts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=receipts.task AND t.visible=0) ORDER BY id DESC LIMIT 96",
         )?;
         let tools = rows(
             db,
@@ -245,7 +245,7 @@ impl Room {
         }
         for row in rows(
             db,
-            "SELECT json_object('task',task,'by',actor,'kind',kind,'text',body,'time',created,'id',id) FROM history WHERE task!='' ORDER BY id DESC LIMIT 512",
+            "SELECT json_object('task',task,'by',actor,'kind',kind,'text',body,'time',created,'id',id) FROM history WHERE task!='' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=history.task AND t.visible=0) ORDER BY id DESC LIMIT 512",
         )? {
             if let Some(i) = by_task.get(text(&row, "task")) {
                 tasks[*i]["updates"]

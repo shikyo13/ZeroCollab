@@ -1,5 +1,4 @@
-//! Native transport for a single ZeroCollab run. Process lifetime is the
-//! credential boundary. The host always supplies a numeric loopback URL.
+//! Transport for a single ZeroCollab run in a local project or loopback host.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{net::SocketAddr, time::Duration};
@@ -168,12 +167,41 @@ impl Room {
     }
 }
 
-pub struct Run {
-    pub room: Room,
-    route: String,
+pub enum Run {
+    Loopback {
+        room: Room,
+        route: String,
+    },
+    #[cfg(feature = "desktop")]
+    Project {
+        path: std::path::PathBuf,
+        token: String,
+    },
 }
 impl Run {
+    pub fn project(&self) -> bool {
+        match self {
+            Self::Loopback { .. } => false,
+            #[cfg(feature = "desktop")]
+            Self::Project { .. } => true,
+        }
+    }
+    pub fn loopback(&self) -> Result<&Room> {
+        match self {
+            Self::Loopback { room, .. } => Ok(room),
+            #[cfg(feature = "desktop")]
+            Self::Project { .. } => bail!("Use project materials"),
+        }
+    }
     pub fn from_env() -> Result<Self> {
+        #[cfg(feature = "desktop")]
+        if let Some(path) = std::env::var_os("ZEROCOLLAB_JOURNAL") {
+            return Ok(Self::Project {
+                path: path.into(),
+                token: std::env::var("ZEROCOLLAB_TURN")
+                    .context("Run from an active project turn")?,
+            });
+        }
         let root = std::env::var("AGENT_ROOM_URL")?;
         let secret = std::env::var("AGENT_ROOM_SESSION_TOKEN")?;
         let run = std::env::var("AGENT_ROOM_RUN_ID")?;
@@ -184,14 +212,21 @@ impl Run {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
             "Invalid run identifier"
         );
-        Ok(Self {
+        Ok(Self::Loopback {
             room: Room::local(&root, secret)?,
             route: format!("/api/runtime/coordination/{run}"),
         })
     }
     pub fn send(&self, name: &str, args: &V, seconds: u64) -> Result<V> {
-        self.room
-            .post(&self.route, &json!({"tool":name,"arguments":args}), seconds)
+        match self {
+            Self::Loopback { room, route } => {
+                room.post(route, &json!({"tool":name,"arguments":args}), seconds)
+            }
+            #[cfg(feature = "desktop")]
+            Self::Project { path, token } => {
+                crate::workspace::room::agent::call(path, token, name, args)
+            }
+        }
     }
 }
 

@@ -286,8 +286,13 @@ impl Studio {
                             } else {
                                 "Idle".into()
                             };
+                            let queue = if compact {
+                                msg
+                            } else {
+                                format!("Queue  ·  {msg}")
+                            };
                             if ui
-                                .selectable_label(false, T::new(msg).color(p.quiet))
+                                .selectable_label(false, T::new(queue).color(p.quiet))
                                 .on_hover_text("Work queue")
                                 .clicked()
                             {

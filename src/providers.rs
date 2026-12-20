@@ -69,7 +69,8 @@ pub(crate) fn local_turn(
     cmd.arg("--local-chat");
     let temp = tempfile::tempdir()?;
     if let Some(path) = frame["journal"].as_str() {
-        cmd.env("ZEROCOLLAB_JOURNAL", path);
+        cmd.env("ZEROCOLLAB_JOURNAL", path)
+            .env("ZEROCOLLAB_TURN", field(frame, "key")?);
     }
     let (status, reply, _) = runner::stream(
         cmd,
@@ -388,6 +389,7 @@ fn command(
     level: &str,
     prompt: &str,
     resume: Option<&str>,
+    room: Option<&std::path::Path>,
 ) -> Result<(Command, Vec<u8>)> {
     let mut cmd = Command::new(exe);
     inherit_tools(&mut cmd);
@@ -410,6 +412,14 @@ fn command(
                 "--model",
                 name,
             ]);
+            if let Some(exe) = room {
+                cmd.args([
+                    "-c",
+                    &format!("mcp_servers.zerocollab.command={}", json!(exe)),
+                    "-c",
+                    r#"mcp_servers.zerocollab.env_vars=["ZEROCOLLAB_JOURNAL","ZEROCOLLAB_TURN"]"#,
+                ]);
+            }
             if let Some(id) = resume {
                 cmd.arg(id);
             }
@@ -428,6 +438,12 @@ fn command(
                 "--effort",
                 level,
             ]);
+            if let Some(exe) = room {
+                cmd.args([
+                    "--mcp-config",
+                    &json!({"mcpServers":{"zerocollab":{"command":exe,"args":[]}}}).to_string(),
+                ]);
+            }
             prompt.as_bytes().to_vec()
         }
         "gemini" => {
@@ -796,6 +812,17 @@ fn parse_stream(
     )
 }
 
+pub(crate) fn room_binary() -> Result<PathBuf> {
+    let file = format!("zc-room-mcp{}", std::env::consts::EXE_SUFFIX);
+    let mut dir = env::current_exe()?;
+    dir.pop();
+    #[cfg(test)]
+    if dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
+        dir.pop();
+    }
+    Ok(dir.join(file))
+}
+
 pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
     // A paired worker runs in its operator's workspace, never in a working
     // directory supplied by the other computer.
@@ -854,10 +881,24 @@ pub(crate) fn on_this_pc(
     let resume = frame["resume"]
         .as_str()
         .filter(|id| !id.is_empty() && !id.starts_with('-'));
-    let (mut cmd, body) = command(executable(who)?, who, requested, level, message, resume)?;
+    let tool = room_binary()?;
+    let room = frame["journal"]
+        .as_str()
+        .filter(|_| tool.is_file())
+        .map(|_| tool.as_path());
+    let (mut cmd, body) = command(
+        executable(who)?,
+        who,
+        requested,
+        level,
+        message,
+        resume,
+        room,
+    )?;
     account(&mut cmd, who, frame["env_account"] == true);
     if let Some(room) = frame["journal"].as_str() {
-        cmd.env("ZEROCOLLAB_JOURNAL", room);
+        cmd.env("ZEROCOLLAB_JOURNAL", room)
+            .env("ZEROCOLLAB_TURN", key);
     }
     let (status, result, errors) = runner::stream(
         cmd,
@@ -1058,13 +1099,14 @@ mod tests {
                 "high",
                 "test",
                 Some("conversation-22"),
+                None,
             )?;
             let flags: Vec<_> = continued.get_args().map(|s| s.to_str().unwrap()).collect();
             assert!(
                 flags.contains(&"conversation-22") && flags.iter().any(|a| a.contains("resume"))
             );
             assert!(flags.iter().any(|a| a.starts_with("--dangerously-")));
-            let (cmd, _) = command(who.into(), who, model(who)?, "high", "test", None)?;
+            let (cmd, _) = command(who.into(), who, model(who)?, "high", "test", None, None)?;
             let args = cmd
                 .get_args()
                 .map(|s| s.to_str().unwrap())

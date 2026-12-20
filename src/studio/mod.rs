@@ -92,6 +92,7 @@ pub enum Page {
 }
 #[derive(Default)]
 struct Draft {
+    editing: Option<V>,
     title: String,
     details: String,
     owner: String,
@@ -185,7 +186,7 @@ impl Studio {
         Self {
             media: None,
             zoom: None,
-            reduced: false,
+            reduced: system_reduced_motion(),
             transcript: false,
             still: None,
             link_time: -100.,
@@ -713,6 +714,12 @@ impl Studio {
                             self.page = Page::Rooms;
                         }
                     }
+                    "update" if self.creating && self.draft.editing.is_some() => {
+                        self.creating = false;
+                        self.draft = Draft::default();
+                        self.new_owner.clear();
+                        self.trail();
+                    }
                     "create" => {
                         self.creating = false;
                         self.draft = Draft::default();
@@ -1031,6 +1038,19 @@ impl Studio {
                 self.zoom = None;
             }
         }
+        if let Some(focus) = ctx.memory(|m| m.focused())
+            && let Some(response) = ctx.read_response(focus)
+            && response.has_focus()
+            && response.interact_rect.is_positive()
+        {
+            let g = ctx.layer_painter(response.layer_id);
+            g.rect_stroke(
+                response.interact_rect.expand(2.),
+                5.,
+                (2., p.focus),
+                egui::StrokeKind::Outside,
+            );
+        }
         if self.hosted && self.connected && self.busy() != self.busy_report {
             let busy = self.busy();
             if self.send(json!({"action":"composing","busy":busy})) {
@@ -1039,6 +1059,25 @@ impl Studio {
         }
     }
 }
+fn system_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut on: i32 = 1;
+        // SAFETY: this action stores a BOOL in the supplied live i32.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0)
+        };
+        ok != 0 && on == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.draw(ctx)

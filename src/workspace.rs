@@ -301,6 +301,19 @@ impl Workspace {
                         }
                     }
                     _ => {
+                        if input.get("title").is_some() || input.get("details").is_some() {
+                            if input.get("title").is_some() {
+                                ensure!(!title.is_empty(), "Enter a title");
+                            }
+                            let before: String = tx.query_row(
+                                "SELECT title||char(10)||details FROM work WHERE id=?1",
+                                [&id],
+                                |r| r.get(0),
+                            )?;
+                            tx.execute("UPDATE work SET title=coalesce(?2,title),details=coalesce(?3,details) WHERE id=?1",
+                                params![id,input["title"].as_str().map(str::trim),input["details"].as_str()])?;
+                            note = format!("Previous brief\n{before}\n{note}");
+                        }
                         let change_owner = input.get("owner").is_some();
                         let new_owner = if change_owner {
                             text(input, "owner")

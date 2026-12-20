@@ -1547,8 +1547,42 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
             assert!(brief.contains("Only use the summary") && brief.contains("--journal"));
             if stage == 0 {
                 assert!(!brief.contains(&stamp) && !brief.contains(&calibration));
+                let path = Path::new(room.data.db.path().unwrap());
+                let key = text(&frame, "key");
+                if i == 0 {
+                    let note = agent::call(
+                        path,
+                        key,
+                        "room_update",
+                        &json!({"kind":"progress","text":"Private alternative 1"}),
+                    )?;
+                    assert_eq!(note["sealed"], true);
+                }
+                for section in ["records", "messages", "tasks"] {
+                    let visible = agent::call(path, key, "room_read", &json!({"section":section}))?;
+                    assert!(!visible.to_string().contains("Private alternative 1"));
+                }
+                assert!(
+                    view::journal(
+                        &room.data.db,
+                        &json!({"source":"Records","query":"Private alternative 1"})
+                    )?["entries"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
             } else {
                 assert!(brief.contains(&stamp));
+                assert_eq!(
+                    view::journal(
+                        &room.data.db,
+                        &json!({"source":"Records","query":"Private alternative 1"})
+                    )?["entries"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
             }
             let mut response = reply(&frame, "answer", "");
             response["report"]["text"] = json!(match stage {
@@ -2005,5 +2039,304 @@ fn compare_archived_projects() -> Result<()> {
         room.present(&|_| Ok(()), V::Null)?;
     }
     ensure!(failures == 0, "{failures} imports lost data or failed");
+    Ok(())
+}
+
+#[test]
+fn project_tools_use_the_live_queue_and_the_actual_actor() -> Result<()> {
+    use crate::{protocol, transport::Run};
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    let id = start_project(
+        &mut room,
+        root,
+        "Check the evidence and involve a reviewer",
+        0,
+    )?;
+    let frame = scheduler::claim_for(&mut room.data.db, 0, Some(root))?.unwrap();
+    let key = text(&frame, "key");
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let run = Run::Project {
+        path: path.clone(),
+        token: key.to_owned(),
+    };
+    let input=[
+        json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"id":2,"jsonrpc":"2.0","method":"tools/list"}),
+        json!({"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"name":"room_update","arguments":{"kind":"memory","text":"Replication Δ"}}}),
+        json!({"id":4,"jsonrpc":"2.0","method":"tools/call","params":{"name":"room_task","arguments":{"action":"create","title":"Check raw values","owner":"opus","priority":1,"labels":["replication"]}}}),
+        json!({"id":5,"jsonrpc":"2.0","method":"tools/call","params":{"name":"room_read","arguments":{"section":"tasks","query":"Check raw"}}})
+    ].iter().map(V::to_string).collect::<Vec<_>>().join("\n");
+    let mut wire = vec![];
+    protocol::serve(&run, input.as_bytes(), &mut wire)?;
+    let out = serde_json::Deserializer::from_slice(&wire)
+        .into_iter::<V>()
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    for response in &out[2..] {
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+    assert!(out[4].to_string().contains("Check raw values"));
+    let db = &room.data.db;
+    assert_eq!(
+        db.query_row(
+            "SELECT actor FROM records WHERE body='Replication Δ'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "codex"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT actor FROM history WHERE kind='create' AND body='Check raw values'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "codex"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM tool_events WHERE token=?1",
+            [key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        4
+    );
+    let ask = protocol::arguments(
+        "room_followup",
+        json!({"action":"create","text":"Read the original","assigned_to":"gemini"}),
+    )?;
+    let event = run.send("room_followup", &ask, 0)?;
+    assert_eq!(event["assigned_to"], "gemini");
+    assert_eq!(
+        db.query_row(
+            "SELECT parent FROM subtasks JOIN jobs ON child=task WHERE jobs.actor='gemini'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        id
+    );
+    let task = run.send(
+        "room_task",
+        &protocol::arguments(
+            "room_task",
+            json!({"action":"update","update":"Still working","next_action":"Return results"}),
+        )?,
+        0,
+    )?;
+    assert_eq!(task["task_id"], id);
+    assert_eq!(
+        db.query_row("SELECT next FROM work WHERE id=?1", [&id], |r| r
+            .get::<_, String>(0))?,
+        "Return results"
+    );
+    deliver(&mut room, &frame, "finish", "")?;
+    assert!(
+        run.send("room_update", &json!({"kind":"memory","text":"stale"}), 0)
+            .is_err()
+    );
+    Ok(())
+}
+
+// This uses the normal UI, worker and SQLite store. The renderer needs no
+// access to a desktop or system input devices.
+#[cfg(feature = "preview")]
+#[test]
+fn drag_between_columns_persists_through_the_desktop_session() -> Result<()> {
+    use crate::{session::Source, studio::Studio};
+    use eframe::egui::vec2;
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (dir, mut room) = home();
+    let card = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Replicate original result","details":"Raw measurements"}),
+    )?;
+    let anchor = send(
+        &mut room,
+        json!({"action":"create","owner":"codex","title":"Check the control"}),
+    )?;
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":anchor,"status":"blocked"}),
+    )?;
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    drop(room);
+    let app = Studio::new(Source::Room {
+        path: dir.path().join("Studio"),
+        create: false,
+    });
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(PathBuf::from);
+    let builder = Harness::builder().with_size(vec2(1370., 810.));
+    let builder = if save.is_some() {
+        builder.wgpu()
+    } else {
+        builder
+    };
+    let mut h = builder.build_state(|ctx, s: &mut Studio| s.draw(ctx), app);
+    let wait = |h: &mut Harness<'_, Studio>, lane: usize| -> Result<()> {
+        let begin = std::time::Instant::now();
+        while !h
+            .state()
+            .board
+            .all
+            .get(&card)
+            .is_some_and(|c| c.lane == lane)
+            || !h.state().art_ready()
+        {
+            h.step();
+            ensure!(
+                begin.elapsed() < Duration::from_secs(25),
+                "No echo from desktop for lane {lane}"
+            );
+            thread::park_timeout(Duration::from_millis(3));
+        }
+        h.run_steps(4);
+        Ok(())
+    };
+    let shot = |h: &mut Harness<'_, Studio>, name: &str| -> Result<()> {
+        if let Some(dir) = &save {
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("native-desktop-{name}.png")))?;
+        }
+        Ok(())
+    };
+    wait(&mut h, 0)?;
+    shot(&mut h, "board")?;
+    let from = h.get_by_label("Replicate original result").rect().center();
+    let to = h.get_by_label("Check the control").rect().center() + vec2(0., 178.);
+    h.drag_at(from);
+    h.step();
+    for i in 1..=12 {
+        h.hover_at(from + (to - from) * (i as f32 / 12.));
+        h.step();
+    }
+    shot(&mut h, "drag")?;
+    h.drop_at(to);
+    wait(&mut h, 2)?;
+    shot(&mut h, "moved")?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let status = || {
+        db.query_row("SELECT status FROM work WHERE id=?1", [&card], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    assert_eq!(status()?, "blocked");
+    h.get_by_label("Replicate original result").click();
+    h.run_steps(4);
+    shot(&mut h, "details")?;
+    h.key_press_modifiers(eframe::egui::Modifiers::ALT, eframe::egui::Key::ArrowLeft);
+    wait(&mut h, 1)?;
+    assert_eq!(status()?, "working");
+    h.get_by_label("Edit").click();
+    h.run_steps(4);
+    h.get_by_label("Save changes");
+    shot(&mut h, "edit")?;
+    h.key_press(eframe::egui::Key::Escape);
+    h.run_steps(4);
+    h.key_press(eframe::egui::Key::Tab);
+    h.run_steps(3);
+    assert!(h.ctx.memory(|m| m.focused()).is_some());
+    shot(&mut h, "focus")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses the signed-in Codex and Claude clients in an isolated project"]
+fn signed_in_agent_tools() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("ZC_EVIDENCE").context("Set the evidence parent folder")?)
+            .join(nonce()?);
+    fs::create_dir(&path)?;
+    eprintln!("Evidence {}", path.display());
+    let mut room = Room::open(path.join("Studio"), true)?;
+    let mut settings = config(&room.data.db)?;
+    settings["agents"]["opus"]["model"] = json!("opus");
+    save(&room.data.db, &settings)?;
+    let project = path.join("Work");
+    fs::create_dir(&project)?;
+    control(&mut room, "repository", json!({"path":project}))?;
+    let secret = nonce()?;
+    let note = nonce()?;
+    fs::write(project.join("sample.txt"), &secret)?;
+    control(&mut room, "memory", json!({"text":note}))?;
+    for actor in ["opus", "codex"] {
+        let id = send(
+            &mut room,
+            json!({"action":"create","owner":actor,"title":"Test the connected room tools","details":"This is a disposable product integration check. Use Linework to read sample.txt, use room_read to inspect project memory, then call room_update with kind reference containing the exact two strings you observed. Exercise the connected ZeroCollab MCP tools and report if missing. You also have the executable's --call interface available and your entire toolkit. Return the observed strings in your final text with decision answer."}),
+        )?;
+        send(
+            &mut room,
+            json!({"action":"update","task_id":id,"start":true,"direct":true}),
+        )?;
+    }
+    send(&mut room, json!({"action":"resume"}))?;
+    let mut team = LocalTeam::connect(&room, &json!({"folder":project}))?;
+    team.tick(&mut room)?;
+    ensure!(team.active.len() == 2, "Expected both agents");
+    let mut passed = 0;
+    for job in team.active.drain(..) {
+        let outcome = job.rx.recv()?;
+        job.drain(&mut room.data.db)?;
+        match outcome {
+            Ok(answer) => {
+                let actor = text(&answer, "provider");
+                let matches:i64=room.data.db.query_row("SELECT count(*) FROM records WHERE kind='reference' AND actor=?1 AND instr(body,?2)>0 AND instr(body,?3)>0",params![actor,secret,note],|r|r.get(0))?;
+                let counts:(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER (WHERE label='room_read'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&job.key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                eprintln!(
+                    "requested={} actual={} effort={} reported_effort={} auth={} mode={} servers={} tools={} verified writes={matches} reads={} Linework={}",
+                    answer["model"],
+                    answer["reported_model"],
+                    answer["effort"],
+                    answer["reported_effort"],
+                    answer["auth_source"],
+                    answer["permission_mode"],
+                    answer["mcp_servers"],
+                    answer["tools"],
+                    counts.0,
+                    counts.1
+                );
+                passed += usize::from(matches > 0 && counts.0 > 0 && counts.1 > 0);
+                finish(&mut room.data.db, &job.key, &answer)?;
+            }
+            Err(e) => {
+                eprintln!("Turn failed {e:#}");
+                scheduler::failure(&mut room.data.db, &job.key, &e.to_string())?;
+            }
+        }
+    }
+    ensure!(
+        passed == 2,
+        "Only {passed} agents demonstrated the full round trip"
+    );
+    Ok(())
+}
+
+#[test]
+fn revised_task_preserves_earlier_brief_and_detects_concurrent_edits() -> Result<()> {
+    let (_dir, mut room) = home();
+    let id = send(
+        &mut room,
+        json!({"action":"create","title":"Original title","details":"Original brief","owner":"codex"}),
+    )?;
+    let read = |r: &mut Room| -> Result<V> { Ok(r.data.snapshot()?["tasks"][0].clone()) };
+    let before = read(&mut room)?;
+    let change = json!({"action":"update","task_id":id,"edited_at":before["updated"],"title":"Verify findings","details":"Reproduce results","priority":1});
+    send(&mut room, change.clone())?;
+    let after = read(&mut room)?;
+    assert_eq!(after["title"], "Verify findings");
+    assert_eq!(after["details"], "Reproduce results");
+    assert_eq!(after["owner"], "codex");
+    assert_eq!(after["priority"], 1);
+    let mut stale = change;
+    stale["edited_at"] = json!(0.);
+    assert!(send(&mut room, stale).is_err());
+    let journal = view::journal(
+        &room.data.db,
+        &json!({"source":"Changes","query":"Original brief"}),
+    )?;
+    assert_eq!(journal["entries"].as_array().unwrap().len(), 1);
     Ok(())
 }

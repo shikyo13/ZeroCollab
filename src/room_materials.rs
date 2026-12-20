@@ -146,7 +146,7 @@ pub(super) fn annotate(db: &Connection, b: &V) -> Result<()> {
 pub(super) fn library(db: &Connection) -> Result<Vec<V>> {
     view::rows(
         db,
-        "SELECT json_object('post',m.post,'name',m.name,'channel',c.title,'kind',a.kind,'size',length(a.bytes),'notes',(SELECT count(*) FROM remarks WHERE post=m.post)) FROM material m JOIN assets a USING(hash) JOIN posts p ON p.id=m.post JOIN channels c ON c.id=p.channel ORDER BY m.post DESC",
+        "SELECT json_object('post',m.post,'name',m.name,'channel',c.title,'kind',a.kind,'size',length(a.bytes),'notes',(SELECT count(*) FROM remarks WHERE post=m.post)) FROM material m JOIN assets a USING(hash) JOIN posts p ON p.id=m.post JOIN channels c ON c.id=p.channel WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY m.post DESC",
     )
 }
 #[cfg(test)]

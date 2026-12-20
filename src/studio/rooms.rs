@@ -1077,7 +1077,43 @@ impl Studio {
         let owner = field(t, "owner");
         let active = self.available() && self.note.trim().is_empty();
         ui.separator();
-        ui.label(title("Routing", 16.));
+        if self.native {
+            if let Some(target) = t["transfer"]["to"].as_str() {
+                ui.label(format!("Offered to @{target}"));
+            }
+            ui.collapsing("Review or follow-up",|ui|{
+                member(ui,"Send to",&mut self.new_owner,&self.runtime,"Choose a teammate");
+                ui.add(TextEdit::singleline(&mut self.admin.review).hint_text("Revision or artifact"));
+                let can=self.available() && !self.note.trim().is_empty() && !self.new_owner.is_empty();
+                ui.horizontal_wrapped(|ui|{
+                    if primary(ui,p,"Request review",can&&!self.admin.review.trim().is_empty()){
+                        self.control("review","",json!({"action":"request","reviewer":self.new_owner,"revision":self.admin.review,"text":self.note,"task_id":id,"notify":true,"channel":self.channel}));
+                    }
+                    if ui.add_enabled(can, Button::new("Send follow-up")).on_disabled_hover_text("Choose a teammate and add a note").clicked(){
+                        self.control("followup","",json!({"action":"create","assigned_to":self.new_owner,"text":self.note,"task_id":id,"notify":true,"channel":self.channel}));
+                    }
+                });
+            });
+            if !owner.is_empty()
+                && !field(t, "next_action").is_empty()
+                && t["job"]["state"] != "running"
+            {
+                ui.collapsing("Schedule", |ui|{
+                    let armed=t["next_action_state"]=="ready";
+                    if !armed {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label("Delay");
+                            ui.add(egui::DragValue::new(&mut self.desk.delay).range(0..=i64::MAX).suffix(" s"));
+                        });
+                    }
+                    if ui.add_enabled(active,Button::new(if armed{"Clear schedule"}else{"Schedule next action"})).clicked(){
+                        self.change(json!({"action":"update","task_id":id,"delay":self.desk.delay,"next_action_state":if armed{""}else{"ready"}}));
+                    }
+                });
+            }
+            return;
+        }
+        ui.label(title("Assignment", 16.));
         let current = t["priority"].as_u64().unwrap_or(3);
         ui.horizontal_wrapped(|ui| {
             ui.small("Priority");
@@ -1132,7 +1168,7 @@ impl Studio {
                 }
                 if !owner.is_empty()&&ui.button("Release owner").clicked(){self.change(json!({"action":"release","task_id":id}));}
             });
-            ui.small("A human reassignment is immediate. Agent transfers need acceptance.");
+
             if !owner.is_empty()&&!field(t,"next_action").is_empty(){
                 let armed=t["next_action_state"]=="ready";
                 if self.native && !armed {ui.horizontal_wrapped(|ui|{for (s,k) in [(0,"Now"),(30,"In 30s"),(120,"In 2m")]{ui.selectable_value(&mut self.desk.delay,s,k);}});}
@@ -1144,7 +1180,7 @@ impl Studio {
         ui.collapsing("Ask for review or follow-up",|ui|{
             ui.label("Choose a recipient above, then describe the request in Task note.");
             ui.add(TextEdit::singleline(&mut self.admin.review).hint_text("Revision or artifact reference"));
-            ui.small("Notify the recipient and record the request in the room.");
+
             let can=self.available()&&!self.note.trim().is_empty()&&!self.new_owner.is_empty();
             if primary(ui,p,"Request review",can&&!self.admin.review.trim().is_empty()){
                 self.control("review","",json!({"action":"request","reviewer":self.new_owner,"revision":self.admin.review,"text":self.note,"task_id":id,"notify":true,"channel":self.channel}));

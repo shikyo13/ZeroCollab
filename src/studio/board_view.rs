@@ -35,6 +35,47 @@ fn line(ui: &mut egui::Ui, name: &str, entry: &mut String, hint: &str) {
     )
     .labelled_by(label.id);
 }
+#[derive(Clone, Copy)]
+struct Placement {
+    lane: usize,
+    last: egui::Pos2,
+    from: egui::Pos2,
+    start: f64,
+}
+
+// Remember only visible cards. Reflow and scrolling within a lane stay immediate.
+fn placement(ui: &egui::Ui, card: &Card, target: egui::Rect, list: bool) -> (egui::Rect, bool) {
+    if list || ui.style().animation_time == 0. {
+        return (target, false);
+    }
+    let now = ui.input(|i| i.time);
+    let key = egui::Id::new(("column-transition", card.id()));
+    let mut point = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<Placement>(key))
+        .unwrap_or(Placement {
+            lane: card.lane,
+            last: target.min,
+            from: target.min,
+            start: f64::NEG_INFINITY,
+        });
+    if point.lane != card.lane {
+        point.from = point.last;
+        point.lane = card.lane;
+        point.start = now;
+    }
+    let t = ((now - point.start) / 0.26).clamp(0., 1.) as f32;
+    let moving = t < 1.;
+    point.last = if moving {
+        ui.ctx().request_repaint();
+        point.from + (target.min - point.from) * (1. - (1. - t).powi(3))
+    } else {
+        target.min
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(key, point));
+    (egui::Rect::from_min_size(point.last, target.size()), moving)
+}
+
 fn card_height(card: &Card, list: bool) -> f32 {
     if list {
         70.
@@ -57,7 +98,6 @@ pub(super) fn task_row(
     list: bool,
     crew: &crew::Crew,
 ) -> bool {
-    let pos = ui.cursor().min;
     let b = design::block(ui, card_height(item, list));
     if !ui.is_rect_visible(b) {
         return false;
@@ -73,7 +113,14 @@ pub(super) fn task_row(
     if res.drag_started() {
         res.dnd_set_drag_payload(item.id().to_owned());
     }
-    let g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
+    let (b, moving) = placement(ui, item, b, list);
+    let g = if moving {
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Middle, res.id))
+            .with_clip_rect(b)
+    } else {
+        ui.painter().with_clip_rect(b.intersect(ui.clip_rect()))
+    };
     let owner = item.owner();
     let look = crew.look(owner);
     let color = if owner.is_empty() {
@@ -84,7 +131,7 @@ pub(super) fn task_row(
     let job = &t["job"];
     let active = job["state"] == "running";
     let sealed = job["sealed"] == 1 || job["sealed"] == true;
-    let x = pos.x + 12.;
+    let x = b.left() + 12.;
     let y = b.top();
     let ink = p.ink;
     let live = active && !sealed;
@@ -214,11 +261,13 @@ pub(super) fn task_row(
                 "Queued"
             }
         } else if item.lane == 2 && field(t, "next_action").is_empty() {
-            "Blocked"
+            field(t, "details")
         } else if !items(t, "depends_on").is_empty() {
             "Has prerequisites"
-        } else {
+        } else if !field(t, "next_action").is_empty() {
             field(t, "next_action")
+        } else {
+            field(t, "details")
         };
         let tint = if job["state"] == "failed" {
             p.stages[2]
@@ -513,7 +562,11 @@ impl Studio {
                     ui.spacing_mut().button_padding.x = 6.;
                     for (i, name) in TITLES.iter().enumerate() {
                         let s = format!("{name}  {}", self.board.lanes[i].len());
-                        ui.selectable_value(&mut self.lane, i, T::new(s).color(p.stages[i]));
+                        let tab =
+                            ui.selectable_value(&mut self.lane, i, T::new(s).color(p.stages[i]));
+                        if let Some(id) = tab.dnd_release_payload::<String>() {
+                            dropped = Some((id.to_string(), i));
+                        }
                     }
                 });
             }
@@ -659,6 +712,26 @@ impl Studio {
         if let Some(id) = clicked {
             self.open_task(&id, 4);
         }
+        if !self.creating
+            && self.note.is_empty()
+            && let Some(c) = self.board.all.get(&self.selected)
+        {
+            let shift = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                    -1
+                } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                    1
+                } else {
+                    0
+                }
+            });
+            if shift != 0 {
+                dropped = Some((
+                    self.selected.clone(),
+                    c.lane.saturating_add_signed(shift).min(4),
+                ));
+            }
+        }
         if let Some((id, i)) = dropped
             && let Some(c) = self.board.all.get(&id).cloned()
             && c.lane != i
@@ -715,6 +788,15 @@ impl Studio {
                 ui.colored_label(p.stages[c.lane],TITLES[c.lane]);
                 ui.label(if c.owner().is_empty(){"Unassigned"}else{c.owner()});
                 ui.label(T::new(format!("P{}",c.priority)).monospace().color(p.quiet));
+                if self.native && t["job"].is_null() && t["edit"].is_null() && matches!(c.lane,0|1|2) && c.owner()!="team" && self.note.is_empty() && ui.small_button("Edit").clicked(){
+                    let joined=|k:&str|items(t,k).iter().filter_map(V::as_str).collect::<Vec<_>>().join(", ");
+                    self.draft=Draft{
+                        editing:Some(t.clone()),title:field(t,"title").to_owned(),details:field(t,"details").to_owned(),
+                        owner:c.owner().to_owned(),paths:joined("paths"),area:joined("labels"),depends:joined("depends_on"),
+                        step:field(t,"next_action").to_owned(),priority:Some(c.priority as u8)
+                    };
+                    self.new_task();
+                }
             });
             }
             if !field(t,"execution_state").is_empty(){ui.label(field(t,"execution_state").replace('_'," "));}
@@ -733,16 +815,15 @@ if self.native{
             }
         });
     }
-    self.exception(ui,p,c.id());
 }
             let expanded_review=self.native&&c.lane==3&&c.owner()!="team"&&ui.ctx().content_rect().width()>=1030.;
             let brief=field(t,"details");
             if !brief.is_empty(){
-                ui.strong("Brief");
+                ui.add_space(4.);
                 if let Some((index,_))=brief.char_indices().nth(170){
                     let head=&brief[..index];
                     ui.label(format!("{}…",&brief[..head.rfind(char::is_whitespace).unwrap_or(index)]));
-                    ui.collapsing("Full task brief",|ui|ui.label(brief));
+                    ui.collapsing("More",|ui|ui.label(brief));
                 }else{ui.label(brief);}
             }
             if !expanded_review&&!field(t,"next_action").is_empty(){ui.add_space(5.);ui.strong("Next action");ui.label(field(t,"next_action"));}
@@ -860,8 +941,9 @@ ui.label("Paired Rust lab");
                 let stale=self.review_digest!=current_digest;
                 if stale {ui.colored_label(p.stages[2],"This task changed. Copy or discard the old note before continuing.");}
                 let active=self.available() && (!reviewing || t["evidence"].is_string()) && !stale;
-                let caption = ui.strong(if reviewing && !t["approved"].is_string() {"Review decision"} else {"Task note"});
-                ui.add_enabled(active||stale,TextEdit::multiline(&mut self.note).hint_text(if reviewing{"Explain your decision or describe the change you need"}else{"Add a note or record evidence"}).desired_rows(3).desired_width(f32::INFINITY)).labelled_by(caption.id);
+                let caption=if reviewing{"Review decision"}else if t["job"].is_object(){"New direction"}else{"Add a note"};
+                let entry=ui.add_enabled(active||stale,TextEdit::multiline(&mut self.note).hint_text(caption).desired_rows(2).desired_width(f32::INFINITY));
+                entry.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::TextEdit,entry.enabled(),caption));
                 let note=!self.note.trim().is_empty();
 
                 ui.horizontal_wrapped(|ui|{
@@ -898,9 +980,9 @@ ui.label("Paired Rust lab");
                         if c.lane==1&&text_button(ui,"Submit for review",true,p,active&&note){
                             command=Some(json!({"action":"submit","reviewer":"user"}));
                         }
-                        for (i,label) in [(0,"Reopen"),(1,"Work"),(2,"Block")]{
+                        if !self.native || note {for (i,label) in [(0,"Reopen"),(1,"Work"),(2,"Block")]{
                             if c.lane!=i&&text_button(ui,label,false,p,active&&(i!=1||!c.owner().is_empty())){command=Some(json!({"action":"update","status":LANES[i]}));}
-                        }
+                        }}
                     }
                     if let Some(mut data)=command{
                         data["task_id"]=json!(c.id());
@@ -909,7 +991,6 @@ ui.label("Paired Rust lab");
                     }
                 });
                 if self.hosted && !reviewing && c.owner()!="team" {
-                    self.assignment(ui,p,t);
                     if self.native && c.lane != 2 && !c.owner().is_empty() && t["job"].is_null() {
                         ui.horizontal_wrapped(|ui|{
                             if let Some(path)=self.settings["repository"].as_str().filter(|s|!s.is_empty()) && text_button(ui,"Run in project",true,p,active&&!note){
@@ -919,6 +1000,7 @@ ui.label("Paired Rust lab");
                             if text_button(ui,k,!direct,p,active&&!note){ self.change(json!({"action":"update","start":true,"run":true,"direct":direct,"task_id":c.id()})); }
                         }});
                     }
+                    self.assignment(ui,p,t);
                 }
                 if !self.hosted && c.lane!=3 && recipient.is_empty(){
                     let assign=c.owner().is_empty();
@@ -932,9 +1014,10 @@ ui.label("Paired Rust lab");
                     });
                 }
             }
+            if self.native{self.exception(ui,p,c.id());}
             let events=if self.hosted{items(t,"updates")}else{&self.trail};
             if events.is_empty()||expanded_review{return;}
-            ui.separator();egui::CollapsingHeader::new("Task history").default_open(!recorded).show(ui,|ui|{for entry in events{
+            ui.separator();egui::CollapsingHeader::new("Task history").default_open(false).show(ui,|ui|{for entry in events{
                 let (actor,body)=if self.hosted{(field(entry,"by"),field(entry,"text"))}else{(field(entry,"actor"),field(entry,"body"))};
                 ui.colored_label(p.quiet,format!("{actor}   {}",field(entry,"kind")));
                 ui.label(body);
@@ -945,16 +1028,19 @@ ui.label("Paired Rust lab");
     pub(super) fn compose(&mut self, ctx: &egui::Context, p: Paint) {
         let active = self.available() && self.modal_project == self.board.project;
         let mut open = true;
-        egui::Window::new("New task").title_bar(false).collapsible(false).resizable(true).default_width(512.).max_height((ctx.content_rect().height()-70.).max(180.)).vscroll(true).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
-ui.label(design::title("New task",22.));
+        let editing = self.draft.editing.is_some();
+        let caption = if editing { "Edit task" } else { "New task" };
+        egui::Window::new(caption).title_bar(false).collapsible(false).resizable(true).default_width(512.).max_height((ctx.content_rect().height()-70.).max(180.)).vscroll(true).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
+ui.label(design::title(caption,22.));
             ui.add_enabled_ui(active,|ui|{
-                let starts=[("Blank",""),("Research","State a testable claim, find contrary evidence and cite primary sources."),("Development","Reproduce the issue, implement the change and report the tests."),("Creative","Sketch two directions, compare tradeoffs and develop the stronger one.")];
+                if !editing{let starts=[("Blank",""),("Research","State a testable claim, find contrary evidence and cite primary sources."),("Development","Reproduce the issue, implement the change and report the tests."),("Creative","Sketch two directions, compare tradeoffs and develop the stronger one.")];
                 let standard=starts.iter().any(|(_,s)|*s==self.draft.step);
                 ui.horizontal_wrapped(|ui|{
                     for (key,s) in starts{
                         if ui.add_enabled(standard,egui::Button::selectable(s==self.draft.step,key)).on_disabled_hover_text("Clear the custom next action to use a starter.").clicked(){self.draft.step=s.to_owned();}
                     }
                 });
+                }
                 line(ui,"Title",&mut self.draft.title,"A concrete deliverable");
                 let details=ui.label("Details");
                 ui.add(TextEdit::multiline(&mut self.draft.details).desired_rows(4).desired_width(f32::INFINITY).hint_text("Describe the goal and the evidence you want back.")).labelled_by(details.id);
@@ -985,17 +1071,30 @@ ui.horizontal_wrapped(|ui|{
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}
             ui.horizontal(|ui|{
                 let ready=active&&!self.draft.title.trim().is_empty();
-                let run=self.native&&!self.draft.owner.is_empty()&&text_button(ui,"Create and run",true,p,ready);
-                if text_button(ui,"Create task",self.draft.owner.is_empty()||!self.native,p,ready)||run{
+                let run=!editing&&self.native&&!self.draft.owner.is_empty()&&text_button(ui,"Create and run",true,p,ready);
+                if text_button(ui,if editing{"Save changes"}else{"Create task"},editing||self.draft.owner.is_empty()||!self.native,p,ready)||run{
                     let d=&self.draft;
-                    self.change(json!({"action":"create","start":run,"run":run,"folder":self.settings["repository"].as_str().filter(|s|run && !s.is_empty()),"title":d.title,"owner":d.owner,"details":d.details,
-                        "priority":d.priority.unwrap_or(3),"labels":split(&d.area),"paths":split(&d.paths),"depends_on":split(&d.depends),"next_action":d.step}));
+                    let mut data=json!({"action":"create","start":run,"run":run,"folder":self.settings["repository"].as_str().filter(|s|run && !s.is_empty()),"title":d.title,"owner":d.owner,"details":d.details,
+                        "priority":d.priority.unwrap_or(3),"labels":split(&d.area),"paths":split(&d.paths),"depends_on":split(&d.depends),"next_action":d.step});
+                    if let Some(t)=&d.editing{
+                        data["action"]=json!("update");
+                        data["task_id"]=t["id"].clone();
+                        data["edited_at"]=t["updated"].clone();
+                        for key in ["owner","title","details","next_action","priority","labels","paths","depends_on"]{
+                            if data[key]==t[key]{data.as_object_mut().unwrap().remove(key);}
+                        }
+                    }
+                    self.change(data);
                 }
                 if ui.add_enabled(!self.pending,Button::new("Discard")).clicked(){open=false;}
             });
         });
         if !self.pending && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.creating = false;
+            if editing {
+                open = false;
+            } else {
+                self.creating = false;
+            }
         }
         if !open {
             self.creating = false;

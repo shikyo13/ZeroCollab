@@ -27,7 +27,7 @@ fn agents(c: &V, name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn ticket(
+pub(super) fn ticket(
     db: &Connection,
     key: &str,
     txt: &str,
@@ -177,6 +177,16 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
     let a = text(cmd, "action");
     let id = text(cmd, "task_id");
     ensure!(a != "accept", "The recipient must accept this delegation");
+    if let Some(stamp) = cmd["edited_at"].as_f64() {
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work WHERE id=?1 AND updated=?2)",
+                params![id, stamp],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "This card changed while you were editing. Your draft is still open."
+        );
+    }
     let is_owner = matches!(a, "delegate" | "release") || cmd.get("owner").is_some();
     if is_owner && !text(cmd, "owner").is_empty() {
         agents(c, text(cmd, "owner"))?;

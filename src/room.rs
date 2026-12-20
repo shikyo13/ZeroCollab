@@ -12,6 +12,8 @@ use std::{
     },
     thread,
 };
+#[path = "room_agent.rs"]
+pub mod agent;
 #[path = "room_backup.rs"]
 mod backup;
 #[path = "room_checks.rs"]

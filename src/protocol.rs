@@ -19,6 +19,61 @@ fn tools() -> &'static [V] {
     CONTRACT["tools"].as_array().unwrap()
 }
 
+pub fn project_tools() -> V {
+    let mut list = tools().to_vec();
+    for item in &mut list {
+        let name = item["name"].as_str().unwrap_or_default();
+        let description = match name {
+            "room_read" => {
+                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, inbox, reviews, followups, reference, decision, records. The project journal also has attempts, tools and prompts."
+            }
+            "room_update" => {
+                "Save progress, memory, reference, decision, spec, blocker or handoff in this project. During a private panel round your update is sealed with your position."
+            }
+            "room_task" => {
+                "Get, create, claim, update, delegate, accept or release a task. Set next_action_state to ready to schedule an owner. Delegating the running task creates a child assignment and preserves this turn."
+            }
+            "room_review" => {
+                "Request a review by reviewer with text, task_id and revision. Respond to review_id with findings or cancel a request."
+            }
+            "room_followup" => {
+                "Create a follow-up using assigned_to and text. Use resolve or cancel with followup_id. Set notify for a new turn."
+            }
+            "room_decision" => {
+                "Open a panel with a question, criteria and inputs, get panel status, or submit evidence to your current panel. Give your conclusion in your final reply to finish your turn."
+            }
+            "room_goal" => {
+                "Read project goal status or record completion or blocking evidence. Return the corresponding handoff to close your turn."
+            }
+            "room_image" => "Read the attached image at /uploads/<post id>.",
+            "room_markup" => {
+                "Post an annotated image using an absolute file path or /uploads/<post id> and marks."
+            }
+            "room_skill" => {
+                "List or load a project skill by name. Provider skills are also available."
+            }
+            "room_browser" => {
+                "Record a shared browser request or see outstanding requests. Use your connected browser tools for direct interaction."
+            }
+            "room_release" => {
+                "Track a release request, its references and its status. A saved request is not a deployment."
+            }
+            "room_repository" => {
+                "Request a repository addition or primary change. Use your own tools on connected workspaces."
+            }
+            "room_team_builder" => {
+                "Get the current team or send profile proposals and challenges to the owner."
+            }
+            _ => continue,
+        };
+        item["description"] = json!(description);
+        if item["name"] == "room_read" {
+            item["inputSchema"]["properties"]["limit"]["default"] = json!(0);
+        }
+    }
+    V::Array(list)
+}
+
 fn matches_schema(rule: &V, val: &V) -> bool {
     if let Some(choices) = rule["anyOf"].as_array() {
         return choices.iter().any(|r| matches_schema(r, val));
@@ -45,6 +100,7 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
         .iter()
         .find(|t| t["name"] == name)
         .context("Unknown tool")?["inputSchema"];
+    let data_has_limit = data.get("limit").is_some();
     let props = spec["properties"].as_object().unwrap();
     let args = data
         .as_object_mut()
@@ -69,6 +125,9 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
     let suggest = action == "suggest";
     let record = action == "record_start";
     match name {
+        "room_read" if !data_has_limit => {
+            args.insert("limit".into(), json!(0));
+        }
         "room_task" => {
             if args["close_reason"].is_null() && args["close_pointer"] == "" {
                 args.remove("close_reason");
@@ -171,10 +230,27 @@ fn upload(run: &Run, path: &str) -> Result<String> {
         },
         "Screenshot contents disagree with extension"
     );
-    run.room.upload(name, fmt, &data)
+    run.loopback()?.upload(name, fmt, &data)
 }
 
 fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
+    if run.project() && name == "room_image" {
+        let answer = run.send(name, &args, 0)?;
+        ensure!(answer["kind"] == "image", "Attachment is not an image");
+        let data = answer["encoded"].as_str().context("No image data")?;
+        let fmt = if data.starts_with("/9j/") {
+            "jpeg"
+        } else if data.starts_with("R0lG") {
+            "gif"
+        } else if data.starts_with("UklG") {
+            "webp"
+        } else {
+            "png"
+        };
+        return Ok(
+            json!({"content":[image(data.into(),fmt),{"type":"text","text":answer["notes"].to_string()}],"isError":false}),
+        );
+    }
     if name == "room_image" {
         let file = args["url"]
             .as_str()
@@ -183,10 +259,10 @@ fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
             .1;
         let fmt = kind(file)?;
         return Ok(
-            json!({"content":[image(STANDARD.encode(run.room.download(file)?),fmt)],"isError":false}),
+            json!({"content":[image(STANDARD.encode(run.loopback()?.download(file)?),fmt)],"isError":false}),
         );
     }
-    if name == "room_markup" {
+    if !run.project() && name == "room_markup" {
         let file = args["image"].as_str().context("Image required")?;
         if !file.contains("/uploads/") {
             args["image"] = V::String(upload(run, file)?);
@@ -237,13 +313,13 @@ fn dispatch(run: &Run, mut req: V, ready: &mut bool) -> Option<V> {
                 PROTOCOLS[3]
             };
             *ready = true;
-            json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"project_room","version":env!("CARGO_PKG_VERSION")},"instructions":CONTRACT["instructions"]})
+            json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"project_room","version":env!("CARGO_PKG_VERSION")},"instructions":if run.project(){json!("Coordinate work in the current project. The acting identity comes from the active turn. All your usual tools remain available.")}else{CONTRACT["instructions"].clone()}})
         }
         "ping" => json!({}),
         _ if !*ready => return Some(error(&id, -32002, "Initialize the room first")),
         "tools/list" => {
             let _ = run.send("tools_listed", &json!({"count":tools().len()}), 3);
-            json!({"tools":tools()})
+            json!({"tools":if run.project(){project_tools()}else{json!(tools())}})
         }
         "tools/call" => {
             let args = params
