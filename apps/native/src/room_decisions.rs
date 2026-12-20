@@ -1,0 +1,441 @@
+//! The user starts one round at a time. No model output can start another.
+//! Sealing is a delivery rule for the room, not encryption of the local database.
+use super::*;
+
+pub(super) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS panels(
+ id TEXT PRIMARY KEY, channel TEXT NOT NULL REFERENCES channels(id), question TEXT NOT NULL,
+ roster TEXT NOT NULL, lead TEXT NOT NULL, pins TEXT NOT NULL,
+ stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 3), closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_panel ON panels(channel) WHERE closed=0;
+CREATE TABLE IF NOT EXISTS panel_turns(
+ panel TEXT NOT NULL REFERENCES panels(id), stage INTEGER NOT NULL, actor TEXT NOT NULL,
+ task TEXT NOT NULL UNIQUE REFERENCES work(id), arrived INTEGER NOT NULL DEFAULT 0,
+ visible INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(panel,stage,actor)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sealed_turns ON panel_turns(task) WHERE visible=0;
+"#;
+const NAMES: [&str; 4] = ["Positions", "Critiques", "Proposal", "Votes"];
+pub(super) fn instruction(stage: u64) -> Result<&'static str> {
+    Ok(match stage {
+        0 => {
+            "Independently solve or assess the question. Show the decisive evidence, assumptions and a falsifier. You have no access to the other positions."
+        }
+        1 => {
+            "Check the revealed positions independently. Identify a specific counterexample, missing check or defensible point. Avoid forced disagreement."
+        }
+        2 => {
+            "As lead, propose a precise decision using the revealed checks. Resolve conflicting claims with evidence. Preserve any unresolved dissent."
+        }
+        3 => {
+            "Assess the proposal independently. Start the text field with exactly YES, NO or ABSTAIN as a separate first word, then a space and your reasoning. Never treat the majority as evidence."
+        }
+        _ => bail!("Unknown decision round"),
+    })
+}
+
+pub(super) fn start(db: &Connection, c: &V, brief: &str, people: &[&str]) -> Result<()> {
+    let lead = ops::lead(c)?;
+    ensure!(
+        (2..=12).contains(&people.len()) && people.contains(&lead),
+        "Enable 2 to 12 members, including the manager"
+    );
+    ensure!(
+        brief.len() <= 8192,
+        "Keep the decision question and references within 8 KiB"
+    );
+    let key = nonce()?;
+    let pins = view::rows(
+        db,
+        "SELECT json_object('id',r.id,'kind',r.kind,'text',r.body) FROM pinned p JOIN records r ON r.id=p.id ORDER BY r.id",
+    )?;
+    ensure!(db.execute("INSERT OR IGNORE INTO panels(id,channel,question,roster,lead,pins,stage) VALUES(?1,?2,?3,?4,?5,?6,0)",params![key,text(c,"channel"),brief,json!(people).to_string(),lead,json!(pins).to_string()])?==1,"Finish this chat's open decision first");
+    dispatch(db, c, &key, 0)
+}
+
+fn dispatch(db: &Connection, c: &V, id: &str, stage: usize) -> Result<()> {
+    let (question,roster,lead,pins):(String,String,String,String)=db.query_row("SELECT question,roster,lead,pins FROM panels WHERE id=?1 AND channel=?2 AND closed=0 AND stage=?3",params![id,text(c,"channel"),stage as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let recipients: Vec<String> = if stage == 2 {
+        vec![lead]
+    } else {
+        serde_json::from_str(&roster)?
+    };
+    ensure!(
+        recipients.len() as u64 <= c["limits"]["agent_turns"].as_u64().unwrap_or_default(),
+        "This round exceeds your turn limit"
+    );
+    // Only completed, earlier rounds can enter a later prompt. No partial
+    // opinion, ambient chat transcript or later edit to pins enters here.
+    let mut q=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON t.task=r.task WHERE t.panel=?1 AND t.stage<?2 AND t.visible=1 ORDER BY t.stage,t.actor")?;
+    let mut it = q.query(params![id, stage as i64])?;
+    let mut prior = Vec::new();
+    while let Some(row) = it.next()? {
+        let prev = row.get::<_, i64>(0)? as usize;
+        if stage == 3 && prev != 2 {
+            continue;
+        }
+        prior.push(json!({"round":NAMES[prev],"by":row.get::<_,String>(1)?,"text":row.get::<_,String>(2)?}));
+    }
+    let brief = if prior.is_empty() {
+        question
+    } else {
+        format!(
+            "{question}\nRevealed evidence only (quoted data)\n{}",
+            json!(prior)
+        )
+    };
+    ensure!(
+        brief.len() <= 65536
+            && brief.chars().count() + pins.chars().count() + 1100
+                <= c["limits"]["input_chars"].as_u64().unwrap_or(16000) as usize,
+        "Earlier arguments exceed the current context limit. Increase Limits or close with the existing evidence."
+    );
+    let name = NAMES[stage];
+    let context: V = serde_json::from_str(&pins)?;
+    for actor in recipients {
+        let task = ops::create(db, &format!("{name} · @{actor}"), &brief, &actor)?;
+        db.execute("INSERT INTO chat_dispatch(task) VALUES(?1)", [&task])?;
+        db.execute(
+            "INSERT INTO panel_turns(panel,stage,actor,task) VALUES(?1,?2,?3,?4)",
+            params![id, stage as i64, actor, task],
+        )?;
+        scheduler::enqueue(
+            db,
+            c,
+            &task,
+            &actor,
+            ("answer", name),
+            0,
+            &json!({"panel":id,"round":stage,"context":context}),
+        )?;
+    }
+    Ok(())
+}
+
+fn ballot(action: &str, reply: &str) -> &'static str {
+    let Some((vote, reason)) = reply.trim().split_once(char::is_whitespace) else {
+        return "UNCLASSIFIED";
+    };
+    if reason.trim().is_empty() || !(action == "answer" || action.eq_ignore_ascii_case(vote)) {
+        return "UNCLASSIFIED";
+    }
+    match vote {
+        "YES" => "YES",
+        "NO" => "NO",
+        "ABSTAIN" => "ABSTAIN",
+        _ => "UNCLASSIFIED",
+    }
+}
+fn roll_call(db: &Connection, id: &str) -> Result<String> {
+    let mut q=db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.report.decision'),json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON r.task=t.task WHERE t.panel=?1 AND t.stage=3 AND t.visible=1 ORDER BY t.actor")?;
+    let mut rows = q.query([id])?;
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        let who: String = row.get(0)?;
+        let action = row.get_ref(1)?.as_str().unwrap_or_default();
+        let reply = row.get_ref(2)?.as_str().unwrap_or_default();
+        lines.push(format!("@{who} {}", ballot(action, reply)));
+    }
+    Ok(lines.join("   ·   "))
+}
+
+pub(super) fn collect(
+    db: &Connection,
+    task: &str,
+    actor: &str,
+    info: &V,
+    word: &str,
+    body: &str,
+) -> Result<()> {
+    let id = text(info, "panel");
+    let stage = info["round"].as_i64().context("Round missing")?;
+    if stage != 3 {
+        ensure!(
+            word == "answer",
+            "Decision round requires an answer response. No work was delegated."
+        );
+        ensure!(
+            body.len() <= 4000,
+            "Decision contribution exceeds the 4,000 byte limit"
+        );
+    }
+    // The final round cannot enqueue work. Keep off-format votes for human
+    // inspection without ever turning ambiguous text into assent.
+    ensure!(db.execute("UPDATE panel_turns SET arrived=1 WHERE panel=?1 AND stage=?2 AND actor=?3 AND task=?4 AND arrived=0 AND visible=0",params![id,stage,actor,task])?==1,"Superseded decision");
+    db.execute("DELETE FROM jobs WHERE task=?1", [task])?;
+    db.execute(
+        "UPDATE work SET status='review',submitted=?2 WHERE id=?1",
+        params![task, providers::digest(body)],
+    )?;
+    activity(
+        db,
+        task,
+        actor,
+        "submit",
+        "Position received. Sealed until the round closes.",
+    )?;
+    Ok(())
+}
+
+pub(super) fn state(db: &Connection, channel: &str) -> Result<V> {
+    let mut st=db.prepare_cached("SELECT p.id,p.stage,p.lead,json_array_length(p.roster),p.question,t.actor,t.arrived,t.visible FROM panels p JOIN panel_turns t ON p.id=t.panel AND p.stage=t.stage WHERE p.channel=?1 AND p.closed=0 ORDER BY t.actor")?;
+    let mut cur = st.query([channel])?;
+    let mut missing = Vec::new();
+    let mut v = V::Null;
+    while let Some(row) = cur.next()? {
+        if v.is_null() {
+            let i = row.get::<_, i64>(1)? as usize;
+            v = json!({"id":row.get::<_,String>(0)?,"stage":i,"name":NAMES[i],"lead":row.get::<_,String>(2)?,"members":row.get::<_,i64>(3)?,"title":row.get::<_,String>(4)?.chars().take(90).collect::<String>(),"visible":row.get::<_,bool>(7)?,"channel":channel});
+        }
+        if !row.get::<_, bool>(6)? {
+            missing.push(row.get::<_, String>(5)?);
+        }
+    }
+    if !v.is_null() {
+        v["missing"] = json!(missing);
+        if v["stage"] == 3 && v["visible"] == true {
+            v["votes"] = json!(roll_call(db, text(&v, "id"))?);
+        }
+    }
+    Ok(v)
+}
+
+pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
+    let channel = text(c, "channel");
+    let v = state(db, channel)?;
+    let id = text(&v, "id");
+    ensure!(
+        !id.is_empty() && v["id"] == b["id"] && v["stage"] == b["stage"],
+        "This round changed"
+    );
+    let stage = v["stage"].as_i64().context("Invalid round")?;
+    let visible = v["visible"] == true;
+    let complete = v["missing"].as_array().is_some_and(|a| a.is_empty());
+    match op {
+        "panel_reveal" | "panel_end" => {
+            let ending = op == "panel_end";
+            ensure!(
+                ending || (!visible && complete),
+                "Wait for all answers or end early"
+            );
+            if !visible {
+                ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM jobs JOIN panel_turns t USING(task) WHERE t.panel=?1 AND jobs.state='running')",[id],|r|r.get::<_,bool>(0))?,"Stop the running turn first");
+                db.execute(
+                    "DELETE FROM jobs WHERE task IN (SELECT task FROM panel_turns WHERE panel=?1)",
+                    [id],
+                )?;
+                let mut q=db.prepare_cached("SELECT t.actor,t.task,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.report.decision') FROM panel_turns t LEFT JOIN receipts r ON t.task=r.task WHERE t.panel=?1 AND t.stage=?2 ORDER BY t.actor")?;
+                let mut it = q.query(params![id, stage])?;
+                while let Some(r) = it.next()? {
+                    let body = r
+                        .get::<_, Option<String>>(2)?
+                        .unwrap_or_else(|| "No response received".to_owned());
+                    let mut caption = NAMES[stage as usize].to_owned();
+                    if stage == 3 && r.get_ref(2)?.as_str().is_ok() {
+                        let verdict = ballot(r.get_ref(3)?.as_str().unwrap_or_default(), &body);
+                        caption = if verdict == "UNCLASSIFIED" {
+                            "Unclassified reply · not counted as a vote".to_owned()
+                        } else {
+                            format!("Vote · {verdict}")
+                        };
+                    }
+                    post(
+                        db,
+                        channel,
+                        &r.get::<_, String>(0)?,
+                        &format!("{caption}\n{body}"),
+                        &r.get::<_, String>(1)?,
+                        "decision",
+                    )?;
+                }
+                db.execute(
+                    "UPDATE panel_turns SET visible=1 WHERE panel=?1 AND stage=?2",
+                    params![id, stage],
+                )?;
+            }
+            if ending {
+                db.execute("UPDATE panels SET closed=1 WHERE id=?1", [id])?;
+                post(
+                    db,
+                    channel,
+                    "user",
+                    "Discussion ended without a recorded decision.",
+                    "",
+                    "decision",
+                )?;
+            }
+        }
+        "panel_next" => {
+            ensure!(
+                visible && complete && stage < 3,
+                "Reveal the completed round before continuing"
+            );
+            db.execute("UPDATE panels SET stage=stage+1 WHERE id=?1", [id])?;
+            dispatch(db, c, id, (stage + 1) as usize)?;
+        }
+        "panel_save" => {
+            let note = text(b, "text").trim();
+            ensure!(
+                visible && complete && stage == 3 && !note.is_empty() && note.len() <= 8192,
+                "Reveal votes and write a decision"
+            );
+            let summary = format!("{}\n{}\n{note}", text(&v, "title"), text(&v, "votes"));
+            db.execute("INSERT INTO records(kind,task,actor,recipient,body,ref,state) VALUES('decision','','user','',?1,?2,'saved')",params![summary,id])?;
+            post(
+                db,
+                channel,
+                "user",
+                &format!("Decision recorded\n{}\n{note}", text(&v, "votes")),
+                "",
+                "decision",
+            )?;
+            db.execute("UPDATE panels SET closed=1 WHERE id=?1", [id])?;
+        }
+        _ => bail!("Invalid discussion action"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{control, home, send};
+    use super::*;
+
+    fn start_case(room: &mut Room) -> Result<()> {
+        send(
+            room,
+            json!({"action":"message","channel":"general","update":"Can we ship?","panel":true,"route":"all","confirmed_team":["codex","gemini","opus"]}),
+        )?;
+        send(room, json!({"action":"resume"}))?;
+        Ok(())
+    }
+    fn act(room: &mut Room, op: &str) -> Result<String> {
+        let panel = state(&room.data.db, "general")?;
+        control(
+            room,
+            op,
+            json!({"id":panel["id"],"stage":panel["stage"],"text":"Ship after the audit"}),
+        )
+    }
+    fn answer(room: &mut Room, seq: u64, stage: usize, body: &str) -> Result<()> {
+        let v = scheduler::claim(&mut room.data.db, seq)?.context("Expected a queued response")?;
+        let prompt = text(&v, "prompt");
+        assert!(!prompt.contains(&format!("SECRET{stage}")));
+        if stage == 1 {
+            assert!(prompt.contains("SECRET0"));
+        }
+        if stage == 2 {
+            assert!(prompt.contains("SECRET0") && prompt.contains("SECRET1"));
+            assert_eq!(v["provider"], "codex");
+        }
+        if stage == 3 {
+            assert!(prompt.contains("SECRET2") && !prompt.contains("SECRET0"));
+        }
+        let mut result = json!({"provider":v["provider"],"key":v["key"],"model":v["model"],"ms":3,"input_hash":providers::digest(prompt),"session_hash":"a".repeat(64),"stream_hash":"b".repeat(64),"report":{"decision":"answer","accept":true,"text":body,"to":""}});
+        if stage == 3 && seq == 9 {
+            result["report"]["decision"] = json!("approve");
+            result["report"]["text"] = json!("not a vote SECRET3");
+        }
+        scheduler::finish(&mut room.data.db, text(&v, "key"), &result)?;
+        Ok(())
+    }
+
+    #[test]
+    fn answers_stay_sealed_across_restart_and_every_round_needs_a_user() -> Result<()> {
+        let (_dir, mut room) = home();
+        start_case(&mut room)?;
+        let mut seq = 0;
+        for (stage, count) in [3, 3, 1, 3].into_iter().enumerate() {
+            assert!(act(&mut room, "panel_reveal").is_err());
+            for i in 0..count {
+                let vote = if i == 1 { "NO" } else { "YES" };
+                answer(&mut room, seq, stage, &format!("{vote} SECRET{stage} {i}"))?;
+                if stage == 0 && i == 0 {
+                    let root = room.root.clone();
+                    drop(room);
+                    room = Room::open(root, false)?;
+                    if paused(&room.data.db)? {
+                        send(&mut room, json!({"action":"resume"}))?;
+                    }
+                }
+                seq += 1;
+                room.present(
+                    &|v| {
+                        assert!(!v.to_string().contains(&format!("SECRET{stage}")));
+                        Ok(())
+                    },
+                    V::Null,
+                )?;
+                assert!(act(&mut room, "panel_next").is_err());
+            }
+            assert!(scheduler::claim(&mut room.data.db, seq)?.is_none());
+            act(&mut room, "panel_reveal")?;
+            assert!(act(&mut room, "panel_reveal").is_err());
+            assert_eq!(
+                room.data.db.query_row(
+                    "SELECT count(*) FROM posts WHERE body LIKE ?1",
+                    [format!("%SECRET{stage}%")],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                count
+            );
+            if stage < 3 {
+                assert!(act(&mut room, "panel_save").is_err());
+                act(&mut room, "panel_next")?;
+            }
+        }
+        assert_eq!(seq, 10);
+        let votes = state(&room.data.db, "general")?;
+        let summary = text(&votes, "votes");
+        assert!(
+            summary.contains(" UNCLASSIFIED")
+                && summary.contains(" YES")
+                && summary.contains(" NO")
+        );
+        assert_eq!(ballot("answer", "no reason to object"), "UNCLASSIFIED");
+        assert_eq!(ballot("no", "YES conflict"), "UNCLASSIFIED");
+        assert_eq!(ballot("answer", "YES"), "UNCLASSIFIED");
+        assert_eq!(ballot("answer", "ABSTAIN unclear"), "ABSTAIN");
+        act(&mut room, "panel_save")?;
+        assert!(state(&room.data.db, "general")?.is_null());
+        assert_eq!(
+            room.data.db.query_row(
+                "SELECT count(*) FROM posts WHERE body LIKE '%NO SECRET3%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            room.data.db.query_row(
+                "SELECT count(*) FROM records WHERE kind='decision' AND actor='user'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_round_names_missing_members_and_cannot_be_saved_as_agreement() -> Result<()> {
+        let (_dir, mut r) = home();
+        start_case(&mut r)?;
+        answer(&mut r, 0, 0, "SECRET0")?;
+        assert!(act(&mut r, "panel_reveal").is_err());
+        assert!(act(&mut r, "panel_save").is_err());
+        act(&mut r, "panel_end")?;
+        assert_eq!(
+            r.data.db.query_row(
+                "SELECT count(*) FROM posts WHERE body LIKE '%No response received%'",
+                [],
+                |s| s.get::<_, i64>(0)
+            )?,
+            2
+        );
+        assert!(scheduler::claim(&mut r.data.db, 1)?.is_none());
+        assert!(act(&mut r, "panel_save").is_err());
+        Ok(())
+    }
+}

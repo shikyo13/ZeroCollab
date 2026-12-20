@@ -1,0 +1,240 @@
+use super::*;
+pub(super) fn rows(db: &Connection, sql: &str) -> Result<Vec<V>> {
+    let mut q = db.prepare_cached(sql)?;
+    let mut it = q.query([])?;
+    let mut out = vec![];
+    while let Some(r) = it.next()? {
+        out.push(serde_json::from_slice(r.get_ref(0)?.as_str()?.as_bytes())?);
+    }
+    Ok(out)
+}
+impl Room {
+    pub(super) fn present(
+        &mut self,
+        publish: &impl Fn(V) -> Result<()>,
+        connection: V,
+    ) -> Result<()> {
+        let projects = rows(
+            &self.catalog.db,
+            "SELECT json_object('name',name,'id',id,'path',path,'archived',json(iif(archived,'true','false'))) FROM projects ORDER BY active DESC,name",
+        )?;
+        let project = projects.first().context("Project missing")?;
+        let mut state = self.data.room_snapshot()?;
+        let db = &self.data.db;
+        let c = config(db)?;
+        let is_paused = paused(db)?;
+        let jobs = rows(
+            db,
+            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'bytes',json_extract(j.info,'$.bytes')) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
+        )?;
+        let sessions = rows(
+            db,
+            "SELECT json_object('id',id,'title',title) FROM channels WHERE closed=0 ORDER BY rowid",
+        )?;
+        let closed = rows(
+            db,
+            "SELECT json_object('id',id,'title',title) FROM channels WHERE closed=1 ORDER BY rowid DESC",
+        )?;
+        // Reserve the active chat's own window, even after another thread
+        // has produced hundreds of posts. Search can still see recent peers.
+        let messages = rows(db,"WITH current AS (SELECT id FROM posts WHERE channel=(SELECT json_extract(value,'$.channel') FROM options WHERE id=1) ORDER BY id DESC LIMIT 192),
+                 recent AS (SELECT id FROM posts ORDER BY id DESC LIMIT 256),
+                 visible AS (SELECT id FROM current UNION ALL SELECT id FROM (SELECT id FROM recent WHERE id NOT IN (SELECT id FROM current) ORDER BY id DESC LIMIT 256-(SELECT count(*) FROM current)))
+            SELECT json_object('id',p.id,'channel',p.channel,'sender',p.actor,'text',p.body,'task',p.task,'kind',p.kind,'time',p.created)
+            FROM visible v JOIN posts p ON p.id=v.id JOIN channels c ON c.id=p.channel WHERE c.closed=0 ORDER BY p.id")?;
+        let records = rows(
+            db,
+            "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result) FROM records ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
+        )?;
+        let receipts = rows(
+            db,
+            "SELECT json_object('id',id,'task',task,'actor',actor,'turn',turn,'phase',phase,'run',run,'reason',reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=receipts.task),'time',created,'bytes',json_extract(data,'$.bytes'),'context_ids',json_extract(data,'$.context_ids'),'skills',json_extract(data,'$.skills'),'reply',json_remove(json_extract(data,'$.reply'),'$.report.file','$.report.edits')) FROM receipts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=receipts.task AND t.visible=0) ORDER BY id DESC LIMIT 96",
+        )?;
+        let usage = rows(
+            db,
+            "SELECT json_object('actor',actor,'turns',count(*),'ms',sum(json_extract(data,'$.reply.ms')),'bytes',sum(json_extract(data,'$.bytes')),'reported',sum(coalesce(length(json_extract(data,'$.reply.reported_model')),0)>0)) FROM receipts GROUP BY actor ORDER BY actor",
+        )?;
+        let mut cfg = c["agents"].clone();
+        let mut people = vec![];
+        let mut links = vec![];
+        let mut runs = vec![];
+        let mut approvals = vec![];
+        for (index, (k, v)) in cfg
+            .as_object_mut()
+            .context("Bad team")?
+            .iter_mut()
+            .enumerate()
+        {
+            let current = jobs
+                .iter()
+                .find(|r| r["agent"] == *k && r["state"] == "running");
+            let paused = is_paused || v["paused"] == true;
+            let queued = jobs
+                .iter()
+                .filter(|r| r["agent"] == *k && r["state"] == "queued")
+                .count();
+            let status = if paused {
+                "stopped"
+            } else if current.is_some() {
+                "working"
+            } else if queued > 0 {
+                "queued"
+            } else {
+                "idle"
+            };
+            let engine = text(v, "engine").to_owned();
+            let model = providers::profile_model(v)?.to_owned();
+            v["state"] = json!(status);
+            v["queued"] = json!(queued);
+            v["controls"] = json!({"selected":{"model":model,"effort":if engine=="local" {"server"}else{"high"}}});
+            let mut person = json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":if paused{"Stopped"}else{""}});
+            if let Some(r) = current {
+                runs.push(r);
+                person["task_title"] = r["title"].clone();
+                person["task_id"] = r["task_id"].clone();
+                person["activity"] = json!(format!("{} • {}", text(r, "phase"), text(r, "title")));
+            }
+            if current.is_none()
+                && let Some(j) = jobs.iter().find(|j| j["agent"] == *k)
+            {
+                person["task_id"] = j["task_id"].clone();
+                person["task_title"] = j["title"].clone();
+                person["activity"] = j["reason"].clone();
+                if !paused {
+                    person["reason"] =
+                        json!(format!("Next • {}\n{}", text(j, "phase"), text(j, "title")));
+                }
+            }
+            if !paused
+                && current.is_none()
+                && queued == 0
+                && let Some(last) = receipts.iter().find(|r| r["actor"] == *k)
+            {
+                if let Some(t) = state["tasks"]
+                    .as_array()
+                    .and_then(|tasks| tasks.iter().find(|t| t["id"] == last["task"]))
+                {
+                    person["task_title"] = t["title"].clone();
+                } else if last["question"].is_string() {
+                    person["task_title"] = last["question"].clone();
+                }
+                person["activity"] = json!(format!(
+                    "{}   ·   {:.1}s",
+                    text(&last["reply"]["report"], "decision"),
+                    last["reply"]["ms"].as_f64().unwrap_or_default() / 1000.
+                ));
+            }
+            people.push(person);
+        }
+        let mut seen = BTreeSet::new();
+        for r in &receipts {
+            let target = text(&r["reply"]["report"], "to").trim_start_matches('@');
+            if matches!(
+                text(&r["reply"]["report"], "decision"),
+                "delegate" | "deliver"
+            ) && !target.is_empty()
+                && seen.insert(text(r, "actor"))
+            {
+                links.push(json!({"id":r["id"].to_string(),"from":r["actor"],"to":target,"kind":r["phase"],"time":r["time"]}));
+            }
+        }
+        let mut by_task = std::collections::HashMap::new();
+        let tasks = state["tasks"].as_array_mut().context("No board")?;
+        for (i, t) in tasks.iter_mut().enumerate() {
+            if t["status"] == "review" && t["approved"].is_null() {
+                approvals.push(t["id"].clone());
+            }
+            if t["recipient"].is_string() {
+                t["transfer"] = json!({"to":t["recipient"]});
+            }
+            by_task.insert(text(t, "id").to_owned(), i);
+            t["updates"] = json!([]);
+            t["labels"] = json!([]);
+        }
+        for edit in rows(
+            db,
+            "SELECT json_object('task',task,'base',base,'path',path,'published',published) FROM file_edits",
+        )? {
+            if let Some(i) = by_task.get(text(&edit, "task")) {
+                tasks[*i]["edit"] = edit;
+            }
+        }
+        for row in rows(
+            db,
+            "SELECT json_object('task',task,'label',label) FROM tags",
+        )? {
+            if let Some(i) = by_task.get(text(&row, "task")) {
+                tasks[*i]["labels"]
+                    .as_array_mut()
+                    .context("Task labels")?
+                    .push(row["label"].clone());
+            }
+        }
+        for row in rows(
+            db,
+            "SELECT json_object('task',task,'by',actor,'kind',kind,'text',body,'time',created,'id',id) FROM history WHERE task!='' ORDER BY id DESC LIMIT 512",
+        )? {
+            if let Some(i) = by_task.get(text(&row, "task")) {
+                tasks[*i]["updates"]
+                    .as_array_mut()
+                    .context("Task activity")?
+                    .push(row);
+            }
+        }
+        for r in &receipts {
+            if let Some(i) = by_task.get(text(r, "task")) {
+                let t = &mut tasks[*i];
+                if t["status"] == "review" && t["review_summary"].is_null() {
+                    let actor = text(r, "actor");
+                    t["review_summary"] = json!(if t["approved"].is_string() {
+                        "Accepted • ready to close".to_owned()
+                    } else if r["phase"] == "review" {
+                        format!("Reviewed by @{actor} • your decision")
+                    } else {
+                        format!("Submitted by @{actor} • your decision")
+                    });
+                }
+            }
+        }
+        for row in &jobs {
+            if let Some(i) = by_task.get(text(row, "task_id")) {
+                let t = &mut tasks[*i];
+                t["execution_state"] = row["state"].clone();
+                t["job"] = row.clone();
+                t["next_action_state"] = json!("ready");
+            }
+        }
+        state["project_id"] = json!(self.id);
+        state["stream_id"] = json!(self.stream);
+        state["project_name"] = project["name"].clone();
+        let mut audit = c["audit"].clone();
+        audit["project_id"] = json!(self.id);
+        audit["budget"] = json!({"remaining":audit["remaining"],"per_hour":60/audit["config"]["interval_minutes"].as_i64().unwrap_or(30).max(1)});
+        let first = [text(&c, "lead"), text(&c, "backup")]
+            .into_iter()
+            .chain(
+                cfg.as_object()
+                    .into_iter()
+                    .flat_map(|o| o.keys().map(String::as_str)),
+            )
+            .find(|a| enabled(&c, a) && !is_paused);
+        let runtime = json!({"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        let folders = rows(
+            &self.catalog.db,
+            "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
+        )?;
+        let panel = decisions::state(db, text(&c, "channel"))?;
+        let settings = json!({"panel":panel,"folders":folders,"project_name":project["name"],"repository":project["path"],"project_id":self.id,"sessions":sessions,"closed_chats":closed,"last_session":c["channel"],"materials":materials::library(db)?,"room_folder":self.root,"alerts":c["alerts"],"tools":c["tools"],"access":c["access"]});
+        publish(json!({"type":"project_state","data":state}))?;
+        publish(json!({"type":"settings","data":settings}))?;
+        publish(json!({"type":"runtime_state","data":runtime}))?;
+        publish(
+            json!({"type":"management","data":{"audit":audit,"projects":projects,"usage":usage,"records":records,"receipts":receipts,"tools":["Tasks","Delegation","Reviews","Check-ins","Goals","Chat","Handoffs","Evidence","Decisions","Memory"]}}),
+        )?;
+        publish(
+            json!({"type":"scene","data":{"project_id":self.id,"agents":people,"interactions":links}}),
+        )?;
+        publish(json!({"type":"history","messages":messages}))?;
+        Ok(())
+    }
+}

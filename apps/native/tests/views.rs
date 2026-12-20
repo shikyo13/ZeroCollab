@@ -1,0 +1,293 @@
+#![cfg(feature = "preview")]
+use egui_kittest::{Harness, kittest::Queryable};
+use serde_json::json;
+use zerocollab::{session::Source, studio::Studio};
+
+fn example() -> Studio {
+    let mut ui = Studio::new(Source::Hosted {
+        port: 0,
+        token: String::new(),
+    });
+    ui.preview = true;
+    let rows = [
+        (
+            "open",
+            "Sketch the alternate concept",
+            "opus",
+            "Two editorial directions",
+            2,
+        ),
+        (
+            "open",
+            "Isolate the window resize cost",
+            "codex",
+            "Profile a cold start",
+            3,
+        ),
+        (
+            "open",
+            "Write the study brief",
+            "",
+            "Define exclusions first",
+            3,
+        ),
+        (
+            "working",
+            "Measure transfer to a new task",
+            "gemini",
+            "Run the second blind trial",
+            1,
+        ),
+        (
+            "working",
+            "Review the native board",
+            "opus",
+            "Reproduce on small screens",
+            2,
+        ),
+        (
+            "working",
+            "Inspect read amplification",
+            "codex",
+            "Capture a cold trace",
+            3,
+        ),
+        (
+            "blocked",
+            "Confirm the test corpus",
+            "gemini",
+            "Waiting on source rights",
+            1,
+        ),
+        (
+            "review",
+            "Compare memory layouts",
+            "codex",
+            "Read the evidence",
+            2,
+        ),
+        (
+            "review",
+            "Revise the poster typography and adapt its layout for a mobile viewport",
+            "opus",
+            "Open the latest preview",
+            3,
+        ),
+        (
+            "done",
+            "Verify the control sample",
+            "gemini",
+            "Reviewed by the team",
+            2,
+        ),
+        (
+            "done",
+            "Preserve the raw logs",
+            "codex",
+            "Checksums recorded",
+            3,
+        ),
+    ];
+    let tasks:Vec<_>=rows.iter().enumerate().map(|(i,(status,title,owner,next,priority))|json!({
+        "id":format!("{:08x}",i+22),"status":status,"title":title,"owner":owner,"next_action":next,
+        "priority":priority,"details":"Preserve the same inputs and compare each run with its paired control.",
+        "paths":["study/measure.rs"],"updated":1024-i
+    })).collect();
+    ui.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":76,"tasks":tasks}}));
+    ui.settings = json!({"project_id":"lab","project_name":"Studio trials","sessions":[{"id":"team","title":"General"}]});
+    ui.runtime = json!({"agents":{"codex":{"state":"running"},"gemini":{"state":"running"},"opus":{"state":"running"}},
+        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":[]});
+    for (run, agent, title, body) in [
+        (
+            "ov",
+            "opus",
+            "Inspect the layout",
+            "This sealed placeholder must never appear.",
+        ),
+        (
+            "rs",
+            "codex",
+            "Read the timing log",
+            "I found a second pass over the same records. I’m checking how much time each pass takes before changing the index.",
+        ),
+        (
+            "gm",
+            "gemini",
+            "Read the study manifest",
+            "The test and control have the same experience budget. I’ll check whether the difference survives a change of task family. Both reports will retain the raw observations.",
+        ),
+    ] {
+        ui.live.say(&json!({"run":run,"message":"a","agent":agent,"text":body,"end":body.chars().count(),"draft":true,"sealed":agent=="opus"}),true);
+        ui.live
+            .notice(json!({"agent":agent,"label":title,"status":"running"}));
+    }
+    for (n, id, name, activity, k) in [
+        (0, "codex", "Codex", "Reading timing log", 5),
+        (1, "gemini", "Gemini", "Inspecting the study manifest", 3),
+        (2, "opus", "Opus", "working on a team decision", 4),
+    ] {
+        let title = ui.board.all[&format!("{:08x}", k + 22)].data["title"].clone();
+        ui.live.person(json!({"id":id,"name":name,"order":n,"state":"working","activity":activity,"task_title":title}));
+    }
+    ui.live.link(json!({"id":"1","from":"codex","to":"gemini","kind":"handoff","task_title":"Measure transfer to a new task","text":"Controls are ready for the blind trial."}));
+    ui.live.link(json!({"id":"2","from":"gemini","to":"opus","kind":"review_request","task_title":"Review the native board","text":"Check whether task titles remain legible on a narrow screen."}));
+    ui
+}
+
+#[test]
+fn real_views() {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let build = Harness::builder().with_size(eframe::egui::vec2(1370., 810.));
+    let build = if save.is_some() { build.wgpu() } else { build };
+    let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), example());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !h.state().art_ready() {
+        h.step();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Animation atlas did not load"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(3));
+    }
+    h.run_steps(4);
+    let capture = |h: &mut Harness<'_, Studio>, name: &str| {
+        if let Some(dir) = &save {
+            h.render()
+                .unwrap()
+                .save(dir.join(format!("native-{name}.png")))
+                .unwrap();
+        }
+    };
+    h.get_by_label("Tasks");
+    capture(&mut h, "board");
+    if save.is_some() {
+        let image = h.render().unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().preview_image(
+            &ctx,
+            image.as_raw(),
+            [image.width() as usize, image.height() as usize],
+        );
+    }
+    h.get_by_label("Live").click();
+    h.run_steps(4);
+    h.get_by_label("Tool activity");
+    assert!(
+        h.query_by_label("This sealed placeholder must never appear.")
+            .is_none()
+    );
+    capture(&mut h, "live");
+    h.get_by_label("Transcript").click();
+    h.run_steps(4);
+    h.get_by_label("Sealed position");
+    h.get_by_label("Stage").click();
+    h.run_steps(4);
+    h.get_by_label("Board").click();
+    h.run_steps(4);
+    h.get_by_label("List").click();
+    h.run_steps(4);
+    h.get_by_label("Columns");
+    capture(&mut h, "list");
+    h.get_by_label("Columns").click();
+    h.run_steps(4);
+    h.set_size(eframe::egui::vec2(640., 540.));
+    h.run_steps(4);
+    capture(&mut h, "narrow");
+    h.set_size(eframe::egui::vec2(1390., 842.));
+    for (n, who, job) in [
+        (3, "luna", "Comparing the validation results"),
+        (4, "curator", "Preparing the visual assets"),
+        (5, "atlas", "Checking boundaries"),
+    ] {
+        h.state_mut().runtime["agents"][who] = json!({"state":"available"});
+        h.state_mut().live.person(
+            json!({"id":who,"name":who,"order":n,"state":"ready","activity":job,"task_title":job}),
+        );
+    }
+    h.run_steps(3);
+    for name in ["Crew", "Customize curator", "Lynx", "Rose", "Apply style"] {
+        h.get_by_label(name).click();
+        h.run_steps(4);
+    }
+    h.get_by_label("Customize atlas");
+    capture(&mut h, "crew");
+    h.get_by_label("Live").click();
+    h.run_steps(4);
+    capture(&mut h, "roster");
+    h.get_by_label("Chat").click();
+    h.run_steps(4);
+    capture(&mut h, "chat");
+}
+
+#[test]
+fn installed_run() {
+    use eframe::egui::vec2;
+    use zerocollab::workspace::Workspace;
+    let Some(source) = std::env::var_os("ZC_RUN_SAMPLE") else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("Workspace.zcwork");
+    std::fs::copy(source, &path).unwrap();
+    let mut db = Workspace::open(&path).unwrap();
+    let mut state = db.snapshot().unwrap();
+    state["stream_id"] = json!("native");
+    state["project_id"] = json!("local");
+    state["project_name"] = json!("Workspace");
+    let run = db.run_view("").unwrap();
+    assert_eq!(run["turns"].as_array().unwrap().len(), 6);
+    assert!(run["initial"].get("private").is_none());
+    let mut app = Studio::new(Source::Local(path));
+    app.preview = true;
+    app.apply_preview(json!({"type":"project_state","data":state,"run":run}));
+    let mut h = Harness::builder()
+        .with_size(vec2(1390., 842.))
+        .wgpu()
+        .build_state(|ctx, a: &mut Studio| a.draw(ctx), app);
+    let save = std::path::PathBuf::from(std::env::var_os("ZC_NATIVE_PICTURES").unwrap());
+    let shot = |h: &mut Harness<'_, Studio>, key: &str| {
+        h.run_steps(4);
+        h.render()
+            .unwrap()
+            .save(save.join(format!("native-{key}.png")))
+            .unwrap();
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !h.state().art_ready() {
+        h.step();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Animation atlas did not load"
+        );
+        std::thread::park_timeout(std::time::Duration::from_millis(3));
+    }
+    assert!(h.state().art_ready());
+    shot(&mut h, "overview");
+    for name in [
+        "Crew",
+        "Customize codex",
+        "Cobalt",
+        "Apply style",
+        "Overview",
+    ] {
+        h.get_by_label(name).click();
+        h.run_steps(4);
+    }
+    shot(&mut h, "tinted");
+    for (label, file) in [
+        ("Review changes", "review"),
+        ("Source", "source"),
+        ("Tests", "tests"),
+        ("Experiments", "experiments"),
+        ("Handoffs", "handoffs"),
+        ("Live", "flow"),
+        ("Board", "one"),
+        ("Overview", "home"),
+        ("Light", "day"),
+    ] {
+        h.get_by_label(label).click();
+        shot(&mut h, file);
+    }
+    h.set_size(vec2(640., 540.));
+    shot(&mut h, "small");
+}

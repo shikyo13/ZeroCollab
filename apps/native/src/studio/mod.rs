@@ -1,0 +1,1013 @@
+mod activity;
+mod board_view;
+mod crew;
+mod dashboard;
+mod design;
+mod evidence;
+mod feed;
+mod files;
+mod finder;
+mod handoff;
+mod resources;
+mod rooms;
+mod shell;
+mod stage;
+mod tools;
+mod views;
+#[cfg(windows)]
+mod voice;
+mod workbench;
+use std::sync::Arc;
+
+use crate::{
+    board::{Board, field, items},
+    live::Live,
+    session::{Session, Source},
+};
+use eframe::egui::{self, Align, Button, Color32 as C, Frame, Layout, Margin, RichText as T, Vec2};
+use serde_json::{Value as V, json};
+
+#[derive(Clone, Copy)]
+struct Paint {
+    light: bool,
+    face: Option<design::Tiles>,
+    base: C,
+    rail: C,
+    ink: C,
+    quiet: C,
+    line: C,
+    focus: C,
+    stages: [C; 5],
+}
+impl Paint {
+    fn new(light: bool) -> Self {
+        fn rgb(h: u32) -> C {
+            C::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+        }
+        let [
+            base,
+            rail,
+            ink,
+            quiet,
+            line,
+            focus,
+            blue,
+            amber,
+            purple,
+            green,
+        ] = if light {
+            [
+                0xf4f5fa, 0xffffff, 0x191b2c, 0x5d647f, 0xdce0eb, 0x087c75, 0x245da1, 0x984606,
+                0x693f9e, 0x28704b,
+            ]
+        } else {
+            [
+                0x0e0f17, 0x14151f, 0xf2f3ff, 0xa2a7c0, 0x2a2d40, 0x6deaca, 0x72bbff, 0xffb279,
+                0xba9aff, 0x61e6b0,
+            ]
+        }
+        .map(rgb);
+        Self {
+            light,
+            face: None,
+            base,
+            rail,
+            ink,
+            quiet,
+            line,
+            focus,
+            stages: [quiet, blue, amber, purple, green],
+        }
+    }
+}
+#[derive(PartialEq, Clone, Copy)]
+pub enum Page {
+    Overview,
+    Board,
+    Live,
+    Chat,
+    Files,
+    Crew,
+    Rooms,
+}
+#[derive(Default)]
+struct Draft {
+    title: String,
+    details: String,
+    owner: String,
+    paths: String,
+    area: String,
+    depends: String,
+    step: String,
+    priority: Option<u8>,
+}
+
+pub struct Studio {
+    source: Option<Source>,
+    media: Option<crate::media::Media>,
+    zoom: Option<egui::TextureHandle>,
+    reduced: bool,
+    transcript: bool,
+    still: Option<Live>,
+    link_time: f64,
+    clock: f64,
+    pub board: Board,
+    pub live: Live,
+    pub runtime: V,
+    team: V,
+    pub settings: V,
+    pub page: Page,
+    files: files::Files,
+    admin: rooms::RoomControls,
+    crew: crew::Crew,
+    cast: design::Cast,
+    latest: Arc<V>,
+    inspected: Arc<V>,
+    turn: Option<usize>,
+    replay: Option<f64>,
+    tab: usize,
+    private_only: bool,
+    show_history: bool,
+    fonts_ready: bool,
+    session: Option<Session>,
+    hosted: bool,
+    native: bool,
+    desk: workbench::Desk,
+    views: views::Views,
+    finder: finder::Finder,
+    light: bool,
+    configured: Option<bool>,
+    connected: bool,
+    locked: bool,
+    loading: bool,
+    busy_report: bool,
+    pending: bool,
+    refreshing: bool,
+    chat_query: String,
+    chat_filter: String,
+    message: String,
+    resources: resources::Resources,
+    tools: tools::Tools,
+    #[cfg(windows)]
+    voice: voice::Voice,
+    error: String,
+    receipt: String,
+    filter: String,
+    focus: String,
+    attached: Option<i64>,
+    picked_note: Option<i64>,
+    selected: String,
+    channel: String,
+    lane: usize,
+    list: bool,
+    all_lanes: bool,
+    creating: bool,
+    trail: Vec<V>,
+    note: String,
+    new_owner: String,
+    review_digest: String,
+    lab_project: Option<String>,
+    draft: Draft,
+    modal_project: String,
+    scroll_to_end: bool,
+    pub preview: bool,
+}
+impl Studio {
+    #[cfg(not(windows))]
+    fn dictating(&self) -> bool {
+        false
+    }
+    pub fn new(source: Source) -> Self {
+        let native = matches!(source, Source::Room { .. });
+        let hosted = native || matches!(source, Source::Hosted { .. });
+        Self {
+            media: None,
+            zoom: None,
+            reduced: false,
+            transcript: false,
+            still: None,
+            link_time: -100.,
+            clock: 0.,
+            source: Some(source),
+            board: Board::default(),
+            live: Live::default(),
+            runtime: V::Null,
+            team: V::Null,
+            settings: V::Null,
+            page: if hosted { Page::Board } else { Page::Overview },
+            files: files::Files::default(),
+            admin: rooms::RoomControls::default(),
+            crew: crew::Crew::default(),
+            cast: design::Cast::new(),
+            latest: Arc::new(V::Null),
+            inspected: Arc::new(V::Null),
+            turn: None,
+            replay: None,
+            tab: 0,
+            private_only: false,
+            show_history: false,
+            fonts_ready: false,
+            session: None,
+            hosted,
+            native,
+            desk: workbench::Desk::default(),
+            views: views::Views::default(),
+            finder: finder::Finder::default(),
+            light: false,
+            configured: None,
+            connected: false,
+            locked: false,
+            loading: true,
+            busy_report: false,
+            pending: false,
+            refreshing: false,
+            chat_query: String::new(),
+            chat_filter: String::new(),
+            message: String::new(),
+            resources: Default::default(),
+            tools: Default::default(),
+            #[cfg(windows)]
+            voice: Default::default(),
+            error: String::new(),
+            receipt: String::new(),
+            filter: String::new(),
+            focus: String::new(),
+            attached: None,
+            picked_note: None,
+            selected: String::new(),
+            channel: String::new(),
+            lane: 0,
+            list: false,
+            all_lanes: false,
+            creating: false,
+            trail: Vec::new(),
+            note: String::new(),
+            new_owner: String::new(),
+            review_digest: String::new(),
+            lab_project: None,
+            draft: Draft::default(),
+            modal_project: String::new(),
+            scroll_to_end: true,
+            preview: false,
+        }
+    }
+
+    #[cfg(feature = "preview")]
+    pub fn preview_image(&mut self, ctx: &egui::Context, bytes: &[u8], size: [usize; 2]) {
+        assert!(self.preview);
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, bytes);
+        self.media = Some(crate::media::Media::example(ctx.load_texture(
+            "board example",
+            image,
+            egui::TextureOptions::LINEAR,
+        )));
+        self.live.people.get_mut("opus").unwrap()["artifact"] =
+            json!({"url":"/uploads/example.png","at":1});
+        self.live.people.get_mut("codex").unwrap()["artifact"] =
+            json!({"url":"/uploads/example.png","at":1});
+    }
+    #[cfg(feature = "preview")]
+    pub fn art_ready(&self) -> bool {
+        self.cast.ready()
+    }
+    fn busy(&self) -> bool {
+        self.pending || self.dirty()
+    }
+    fn dirty(&self) -> bool {
+        self.creating
+            || self.files.dirty()
+            || self.resources.dirty()
+            || self.tools.busy()
+            || self.dictating()
+            || !self.note.is_empty()
+            || !self.message.is_empty()
+            || self.hosted
+                && (self.admin.lead_dirty
+                    || self.desk.dirty()
+                    || !self.admin.goal.is_empty()
+                    || !self.admin.evidence.is_empty()
+                    || !self.admin.review.is_empty()
+                    || !self.admin.project_name.is_empty()
+                    || !self.admin.repo.is_empty()
+                    || self
+                        .admin
+                        .limit
+                        .as_ref()
+                        .is_some_and(|v| v != &self.runtime["limits"]))
+    }
+    fn available(&self) -> bool {
+        self.connected && !self.pending && !self.locked && !self.refreshing && !self.preview
+    }
+    fn send(&mut self, data: V) -> bool {
+        if data["action"] == "pause" {
+            self.tools.stop();
+        }
+        if let Some(s) = &self.session {
+            if let Err(e) = s.submit(data) {
+                self.error = e.to_string();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+    fn change(&mut self, mut data: V) {
+        if !self.available() {
+            return;
+        }
+        if self.hosted {
+            if matches!(
+                field(&data, "action"),
+                "create" | "update" | "accept" | "delegate" | "claim" | "release"
+            ) {
+                let updated = self
+                    .board
+                    .all
+                    .get(field(&data, "task_id"))
+                    .map(|c| &c.data["updated"]);
+                data["native_view"] = json!({"project_id":self.board.project,"stream_id":self.board.stream,"rev":self.board.revision,"updated":updated});
+            } else if data["action"] == "message" {
+                data["project_id"] = json!(self.board.project);
+                data["channel"] = json!(self.channel);
+            }
+        } else {
+            data["rev"] = json!(self.board.revision);
+        }
+        if self.native {
+            data["room"] = json!(self.board.project);
+            data["stream"] = json!(self.board.stream);
+            data["rev"] = json!(self.board.revision);
+        }
+        self.error.clear();
+        self.receipt.clear();
+        self.pending = self.send(data);
+    }
+    fn refresh(&mut self) {
+        if !self.refreshing && self.session.is_some() {
+            self.refreshing = self.send(json!({"action":"refresh"}));
+        }
+    }
+    fn trail(&mut self) {
+        if self.native
+            && self
+                .board
+                .all
+                .get(&self.selected)
+                .is_some_and(|c| c.owner() == "team")
+        {
+            self.send(json!({"action":"trail","stream":self.board.stream,"task_id":self.selected}));
+        } else if !self.hosted && !self.selected.is_empty() {
+            self.send(json!({"action":"trail","task_id":self.selected}));
+        }
+    }
+    fn select(&mut self, id: &str) {
+        if id != self.selected && !self.note.trim().is_empty() {
+            self.error = "Finish or discard the open note before changing tasks.".into();
+            return;
+        }
+        self.new_owner.clear();
+        self.admin.review.clear();
+        self.review_digest.clear();
+        self.lab_project = None;
+        if self.selected != id {
+            self.attached = None;
+            self.picked_note = None;
+            self.inspected = if self.latest["id"] == id {
+                self.latest.clone()
+            } else {
+                Arc::new(V::Null)
+            };
+            self.turn = None;
+            self.replay = None;
+            self.tab = 6;
+        }
+        self.desk.delay = 0;
+        self.desk.review_tab = 0;
+        self.selected = id.into();
+        self.trail.clear();
+        self.trail();
+    }
+    #[cfg(feature = "preview")]
+    pub fn apply_preview(&mut self, v: V) {
+        assert!(self.preview);
+        self.accept(v)
+    }
+    fn follow_project(&mut self, data: &V) -> bool {
+        if !self.hosted || self.board.stream.is_empty() || data["project_id"] == self.board.project
+        {
+            return true;
+        }
+        if self.dirty() {
+            self.connected = false;
+            self.error =
+                "Another view switched project. Copy your drafts before reopening this room."
+                    .into();
+            self.session = None;
+            return false;
+        }
+        self.board = Board::default();
+        self.live = Live::default();
+        self.files = files::Files::default();
+        self.resources = Default::default();
+        self.tools = Default::default();
+        #[cfg(windows)]
+        {
+            self.voice = Default::default();
+        }
+        self.admin = rooms::RoomControls::default();
+        self.desk = workbench::Desk::default();
+        self.views = views::Views::default();
+        self.finder = finder::Finder::default();
+        self.runtime = V::Null;
+        self.settings = V::Null;
+        self.selected.clear();
+        self.channel.clear();
+        self.filter.clear();
+        self.focus.clear();
+        self.new_owner.clear();
+        self.still = None;
+        self.connected = false;
+        self.zoom = None;
+        self.trail.clear();
+        self.latest = Arc::new(V::Null);
+        self.inspected = Arc::new(V::Null);
+        self.review_digest.clear();
+        self.chat_filter.clear();
+        self.chat_query.clear();
+        self.receipt.clear();
+        self.refresh();
+        self.send(json!({"action":"management"}));
+        true
+    }
+    fn accept(&mut self, mut v: V) {
+        let data = v.get_mut("data").map(V::take).unwrap_or_default();
+        match field(&v, "type") {
+            "project_state" => {
+                self.refreshing = false;
+                if !self.hosted
+                    && let Some(run) = v.get_mut("run")
+                {
+                    if self.latest["start"] != run["start"] {
+                        self.turn = None;
+                        self.replay = None;
+                    }
+                    self.latest = Arc::new(run.take());
+                    if self.latest["id"] == self.selected {
+                        self.inspected = self.latest.clone();
+                    }
+                }
+                if !self.follow_project(&data) {
+                    return;
+                }
+                match self.board.reset(data) {
+                    Ok(()) => {
+                        self.connected = true;
+                        self.loading = false;
+                        if !self.selected.is_empty() && !self.board.all.contains_key(&self.selected)
+                        {
+                            if self.note.is_empty() {
+                                self.selected.clear()
+                            } else {
+                                self.error =
+                                    "Task no longer available. Copy the pending note.".into();
+                            }
+                        }
+                        self.trail();
+                    }
+                    Err(e) => {
+                        self.connected = false;
+                        self.error = e.to_string();
+                    }
+                }
+            }
+            "project_delta" => {
+                let refresh_trail = !self.hosted
+                    && !self.selected.is_empty()
+                    && data["local_event"]["task"] == self.selected;
+                match self.board.delta(data) {
+                    Err(e) => {
+                        self.error = e.to_string();
+                        self.refresh();
+                    }
+                    Ok(()) if refresh_trail => self.trail(),
+                    Ok(()) => {}
+                }
+            }
+            "team" => self.team = data,
+            "runtime_state" => {
+                if !self.follow_project(&data) {
+                    return;
+                }
+                if self.admin.limit.as_ref() == Some(&self.runtime["limits"]) {
+                    self.admin.limit = None;
+                }
+                self.runtime = data;
+            }
+            "settings" => {
+                if self.channel.is_empty() || self.native && self.message.is_empty() {
+                    let name = field(&data, "last_session");
+                    if self.channel != name {
+                        self.desk.quote = None;
+                        self.desk.route = 0;
+                    }
+                    self.channel = name.to_owned();
+                }
+                self.settings = data;
+            }
+            "scene" if data["project_id"] == self.board.project => {
+                self.live.people.clear();
+                if self.native
+                    && items(&data, "interactions").first().map(|l| &l["id"])
+                        != self.live.links.front().map(|l| &l["id"])
+                {
+                    self.link_time = self.clock;
+                }
+                self.live.links.clear();
+                for person in items(&data, "agents") {
+                    self.live.person(person.clone());
+                }
+                for link in items(&data, "interactions").iter().rev() {
+                    self.live.link(link.clone());
+                }
+            }
+            "live" => match field(&data, "kind") {
+                "agent" => self.live.person(data["agent"].clone()),
+                "interaction" => {
+                    if self.live.link(data["interaction"].clone()) {
+                        self.link_time = self.clock
+                    }
+                }
+                _ => {}
+            },
+            "history" => {
+                if let Some(V::Array(rows)) = v.get_mut("messages") {
+                    // The native event is an ordered snapshot, not an append.
+                    // Replaying an older chat must also evict closed messages.
+                    let mut batch = std::mem::take(rows);
+                    if self.native {
+                        batch.retain(|row| self.owns(row));
+                        if !self.live.replace_history(batch) {
+                            self.error =
+                                "The chat snapshot was out of order. Reopen this project.".into();
+                        }
+                    } else {
+                        for row in batch {
+                            if self.owns(&row) {
+                                self.live.chat(row);
+                            }
+                        }
+                    }
+                }
+            }
+            "message" => {
+                if self.owns(&data) {
+                    self.live.chat(data);
+                }
+            }
+            "clear" => {
+                self.live
+                    .messages
+                    .retain(|m| !v["channel"].is_null() && m["channel"] != v["channel"]);
+            }
+            "runtime_draft" => {
+                if self.owns(&data) && !self.live.say(&data, false) {
+                    self.refresh();
+                }
+            }
+            "speech" => {
+                for r in items(&data, "runs") {
+                    if self.owns(r) {
+                        self.live.say(r, true);
+                    }
+                }
+            }
+            "runtime_end" | "runtime_message_end" => self.live.end(&data),
+            "runtime_tool" | "runtime_focus" | "runtime_start" => {
+                if self.owns(&data) {
+                    self.live.notice(data);
+                }
+            }
+            "management" => {
+                if self.native {
+                    let receipts = items(&data, "receipts");
+                    self.live.speech = receipts
+                        .iter()
+                        .take(48)
+                        .map(|r| crate::live::Speech {
+                            run: field(r, "run").into(),
+                            message: r["id"].to_string(),
+                            agent: field(r, "actor").into(),
+                            text: field(&r["reply"]["report"], "text").into(),
+                            ..Default::default()
+                        })
+                        .collect();
+                }
+                self.room_sync(data)
+            }
+            "resource" => {
+                self.pending = false;
+                if v["stream"] == self.board.stream
+                    && let Err(e) = self.resources.receive(field(&v, "op"), data)
+                {
+                    self.error = e.to_string();
+                }
+            }
+            "files" => {
+                self.pending = false;
+                if self.native && v["stream"] == self.board.stream {
+                    self.files.receive(data);
+                    self.page = Page::Files;
+                }
+            }
+            "control_saved" => {
+                if v["op"] == "repository" {
+                    self.files = files::Files::default();
+                }
+                self.pending = false;
+                self.receipt = "Updated in the managed room".into();
+                match field(&v, "op") {
+                    "annotate" => self.resources.saved_note(),
+                    "panel_reveal" | "panel_end" | "panel_next" | "panel_save" => {
+                        self.desk.end_round = false;
+                        if matches!(field(&v, "op"), "panel_end" | "panel_save") {
+                            self.desk.verdict.clear();
+                        }
+                        self.scroll_to_end = true;
+                    }
+                    "skill" => self.desk.skill_source.clear(),
+                    "lead" => self.admin.lead_dirty = false,
+                    "project_add" => {
+                        self.admin.project_name.clear();
+                        self.admin.repo.clear();
+                    }
+                    "review" | "followup" => {
+                        self.note.clear();
+                        self.admin.review.clear();
+                    }
+                    "limits" => self.admin.limit = None,
+                    "spec" | "memory" | "decision" | "reference" | "blocker" | "add_member"
+                    | "role" | "channel" | "resolve" | "project_rename" | "repository"
+                    | "rename_chat" | "import_legacy" => self.desk.saved(field(&v, "op")),
+                    "goal" => {
+                        self.admin.goal.clear();
+                        self.admin.evidence.clear();
+                    }
+                    _ => {}
+                }
+            }
+            "room_error" => {
+                self.pending = false;
+                self.error = field(&v, "text").into();
+            }
+            "saved" => {
+                if v["action"] != "pause" {
+                    self.pending = false;
+                }
+                match field(&v, "action") {
+                    "file_task" => {
+                        self.files.queued();
+                        self.admin.tab = 4;
+                        self.page = Page::Rooms;
+                    }
+                    "publish_file" | "approve" | "revise" if self.page == Page::Files => {
+                        self.files.decision();
+                        if v["action"] == "revise" {
+                            self.admin.tab = 4;
+                            self.page = Page::Rooms;
+                        }
+                    }
+                    "create" => {
+                        self.creating = false;
+                        self.draft = Draft::default();
+                        self.filter.clear();
+                        self.board.set_filter("");
+                        self.new_owner.clear();
+                        self.review_digest.clear();
+                        self.trail.clear();
+                        self.inspected = Arc::new(V::Null);
+                        self.tab = 0;
+                        self.turn = None;
+                        self.page = Page::Board;
+                        self.attached = None;
+                        self.picked_note = None;
+                        self.lab_project = None;
+                        self.selected = field(&v, "id").into();
+                        self.trail();
+                    }
+                    "message" => {
+                        self.message.clear();
+                        self.resources.clear_draft();
+                        self.desk.route = 0;
+                        self.desk.quote = None;
+                        self.scroll_to_end = true;
+                    }
+                    "pause" | "resume" => {}
+                    _ => {
+                        self.note.clear();
+                        self.new_owner.clear();
+                        self.review_digest.clear();
+                    }
+                }
+                self.receipt = if self.hosted {
+                    match field(&v, "action") {
+                        "file_task" => "Change queued",
+                        "publish_file" => "Local branch saved",
+                        "approve" => "Approved",
+                        "revise" => "Feedback sent to the editor",
+                        "resume" => "Ready to connect",
+                        "pause" => "Paused",
+                        _ => "Saved",
+                    }
+                    .into()
+                } else {
+                    "Saved locally".into()
+                };
+            }
+            "refused" => {
+                self.pending = false;
+                self.error = field(&v, "text").to_owned();
+                self.refresh();
+            }
+            "offline" => {
+                self.connected = false;
+                self.pending = false;
+                self.error = field(&v, "text").to_owned();
+                self.loading = false;
+            }
+            "trail"
+                if v["task_id"] == self.selected
+                    && (!self.native || v["stream"] == self.board.stream) =>
+            {
+                if let Some(view) = v.get_mut("run") {
+                    self.inspected = Arc::new(view.take());
+                    if self.native {
+                        self.latest = self.inspected.clone();
+                    }
+                }
+                if let V::Array(rows) = data {
+                    self.trail = rows;
+                }
+            }
+            "deployment_prepare" => {
+                self.locked = true;
+                self.send(json!({"action":"ack","id":v["id"],"busy":self.busy()}));
+            }
+            "deployment_release" => self.locked = false,
+            "deployment_state" => self.locked = !v["id"].is_null(),
+            _ => {}
+        }
+    }
+    fn owns(&self, v: &V) -> bool {
+        !self.hosted
+            || (self.settings["project_id"] == self.board.project
+                && items(&self.settings, "sessions")
+                    .iter()
+                    .any(|s| s["id"] == v["channel"]))
+    }
+    fn theme(&mut self, ctx: &egui::Context, p: Paint) {
+        if self.configured == Some(self.light) {
+            return;
+        }
+        let mut visual = if self.light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        visual.override_text_color = Some(p.ink);
+        visual.panel_fill = p.base;
+        visual.window_fill = p.rail;
+        visual.extreme_bg_color = if self.light {
+            C::WHITE
+        } else {
+            C::from_rgb(10, 14, 17)
+        };
+        visual.widgets.noninteractive.bg_stroke.color = p.line;
+        visual.widgets.inactive.bg_fill = p.rail;
+        visual.widgets.inactive.weak_bg_fill = p.layer();
+        for style in [
+            &mut visual.widgets.inactive,
+            &mut visual.widgets.active,
+            &mut visual.widgets.hovered,
+            &mut visual.widgets.open,
+        ] {
+            style.corner_radius = egui::CornerRadius::same(7);
+        }
+        visual.widgets.active.weak_bg_fill = p.layer();
+        visual.widgets.inactive.bg_stroke.color = p.line;
+        visual.widgets.hovered.weak_bg_fill = p.line;
+        visual.selection.bg_fill = design::alpha(p.accent(), 38);
+        ctx.set_visuals(visual);
+        ctx.style_mut(|s| {
+            s.spacing.item_spacing = Vec2::new(9., 7.);
+            s.spacing.button_padding = Vec2::new(10., 6.);
+            s.spacing.interact_size.y = 32.;
+            s.spacing.text_edit_width = 210.;
+            s.text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
+            s.text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
+            s.text_styles
+                .insert(egui::TextStyle::Button, design::bold(14.));
+        });
+        self.configured = Some(self.light);
+    }
+
+    pub fn draw(&mut self, ctx: &egui::Context) {
+        self.clock = ctx.input(|i| i.time);
+        if !self.preview
+            && self.session.is_none()
+            && let Some(source) = self.source.take()
+        {
+            if let Source::Hosted { port, ref token } = source {
+                self.media = Some(crate::media::Media::start(port, token.clone(), ctx.clone()));
+            }
+            self.session = Some(Session::start(source, ctx.clone()));
+        }
+        for i in 0..64 {
+            let Some(s) = &self.session else { break };
+            match s.incoming.try_recv() {
+                Ok(v) => self.accept(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.session = None;
+                    self.loading = false;
+                    self.connected = false;
+                    if self.error.is_empty() {
+                        self.error = "Room connection closed.".into();
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+            if i == 63 {
+                ctx.request_repaint();
+            }
+        }
+        if !self.fonts_ready {
+            // On small displays let Windows fit the decorated window to
+            // the actual work area, including taskbars and display scale.
+            if !self.preview
+                && ctx.input(|i| {
+                    i.viewport()
+                        .monitor_size
+                        .is_some_and(|m| m.x < 1430. || m.y < 980.)
+                })
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            design::fonts(ctx);
+            if !self.preview
+                && let Err(e) = self.crew.load()
+            {
+                self.error = format!("Unable to load portraits: {e}");
+            }
+            self.fonts_ready = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.cast.looks = design::IDS.map(|key| self.crew.look(key));
+        self.cast.prepare(ctx);
+        let mut p = Paint::new(self.light);
+        p.face = self.cast.icon();
+        self.theme(ctx, p);
+        let wide = ctx.content_rect().width() >= 1030.;
+        let paused = if self.hosted {
+            self.runtime["paused"] == true
+        } else {
+            self.board.paused
+        };
+        let status = if self.preview {
+            "Example"
+        } else if self.loading {
+            "Opening"
+        } else if !self.connected {
+            "Offline"
+        } else if self.locked {
+            "Deploying"
+        } else if self.refreshing {
+            "Refreshing"
+        } else if paused {
+            "Paused"
+        } else if self.native && self.runtime["link"]["used"].is_null() && self.team.is_null() {
+            "Room open"
+        } else if self.hosted {
+            "Connected"
+        } else {
+            "Local"
+        };
+        self.navigation(ctx, p, status, paused);
+        if !self.receipt.is_empty() || paused || self.hosted && self.connected {
+            egui::TopBottomPanel::bottom("receipt")
+                .frame(
+                    Frame::new()
+                        .fill(p.rail)
+                        .inner_margin(Margin::symmetric(18, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if paused {
+                            ui.colored_label(p.stages[2], "Paused");
+                        }
+                        if !self.receipt.is_empty() {
+                            ui.colored_label(p.focus, &self.receipt);
+                        }
+                        if self.hosted {
+                            ui.label(field(&self.settings, "project_name"));
+                            ui.colored_label(
+                                p.quiet,
+                                format!(
+                                    "{} running   ·   {} awaiting review",
+                                    items(&self.runtime, "runs").len(),
+                                    items(&self.runtime, "approvals").len()
+                                ),
+                            );
+                        }
+                    });
+                });
+        }
+        if !self.error.is_empty() {
+            egui::TopBottomPanel::bottom("error")
+                .frame(Frame::new().fill(p.rail).inner_margin(10))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error.clear();
+                        }
+                        ui.colored_label(p.stages[2], &self.error);
+                    });
+                });
+        }
+        if self.page == Page::Board && !self.selected.is_empty() && wide {
+            egui::SidePanel::right("inspector")
+                .resizable(true)
+                .default_width(363.)
+                .width_range(285.0..=480.0)
+                .frame(Frame::new().fill(p.rail).inner_margin(16))
+                .show(ctx, |ui| self.details(ui, p));
+        }
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.base)
+                    .inner_margin(Margin::symmetric(if wide { 24 } else { 14 }, 18)),
+            )
+            .show(ctx, |ui| match self.page {
+                Page::Rooms => self.rooms(ui, p),
+                Page::Crew => self.crew_page(ui, p),
+                Page::Overview => self.overview(ui, p),
+                Page::Board
+                    if !wide
+                        && !self.selected.is_empty()
+                        && (items(&self.inspected, "turns").is_empty() || self.tab == 4) =>
+                {
+                    self.details(ui, p)
+                }
+                Page::Board
+                    if !self.selected.is_empty() && !items(&self.inspected, "turns").is_empty() =>
+                {
+                    self.insights(ui, p, !wide)
+                }
+                Page::Board if !self.selected.is_empty() => self.story(ui, p),
+                Page::Board => self.board_view(ui, p),
+                Page::Live => self.live_view(ui, p),
+                Page::Chat if self.show_history && !self.hosted => self.journal_feed(ui, p),
+                Page::Chat => self.chat_view(ui, p),
+                Page::Files => self.files_view(ui, p),
+            });
+        if self.native {
+            self.tools.poll();
+            #[cfg(windows)]
+            self.speech_panel(ctx);
+            self.materials(ctx, p);
+            self.monitor(ctx, p);
+        }
+        self.find_work(ctx, p);
+        if self.creating {
+            self.compose(ctx, p);
+        }
+        if let Some(tex) = &self.zoom {
+            let mut open = true;
+            egui::Window::new("Preview")
+                .open(&mut open)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.add(egui::Image::new(tex).max_size(ctx.content_rect().size() * 0.82));
+                });
+            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.zoom = None;
+            }
+        }
+        if self.hosted && self.connected && self.busy() != self.busy_report {
+            let busy = self.busy();
+            if self.send(json!({"action":"composing","busy":busy})) {
+                self.busy_report = busy
+            }
+        }
+    }
+}
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx)
+    }
+}

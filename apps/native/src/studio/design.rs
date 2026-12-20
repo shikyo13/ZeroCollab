@@ -1,0 +1,736 @@
+//! Shared drawing primitives. One resident texture per actual Blender frame.
+//! Loading and decoding stay off the UI thread. Idle pages need no timer.
+use super::*;
+use egui::{
+    FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
+use std::sync::mpsc;
+pub const IDS: [&str; 3] = ["codex", "gemini", "opus"];
+pub const NAMES: [&str; 3] = ["Codex", "Gemini", "Opus"];
+pub const MODELS: [&str; 3] = ["Astra 6.3", "Neon 4", "Opus 5.5"];
+pub fn id(s: &str) -> usize {
+    match s {
+        "codex" | "astra" => 0,
+        "gemini" | "neon" => 1,
+        "opus" | "claude" => 2,
+        _ => 3,
+    }
+}
+pub fn rgb(n: u32) -> C {
+    C::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+}
+pub fn alpha(c: C, a: u8) -> C {
+    C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+impl Paint {
+    pub fn crew(self, i: usize) -> C {
+        if let Some(a) = self.face
+            && let Some(look) = a.looks.get(i)
+        {
+            return look.hue(self.light);
+        }
+        rgb(if self.light {
+            [0x007f77, 0x7643d6, 0xb4480d, 0x385adc]
+        } else {
+            [0x61efd1, 0xba99ff, 0xffb066, 0x91abff]
+        }[i.min(3)])
+    }
+    pub fn surface(self) -> C {
+        if self.light { C::WHITE } else { rgb(0x181a25) }
+    }
+    pub fn layer(self) -> C {
+        if self.light {
+            rgb(0xeef1f8)
+        } else {
+            rgb(0x202231)
+        }
+    }
+    pub fn accent(self) -> C {
+        if self.light {
+            rgb(0x6145d8)
+        } else {
+            rgb(0xb09cff)
+        }
+    }
+    pub fn brand(self) -> C {
+        if self.light {
+            rgb(0x664cdb)
+        } else {
+            rgb(0x805dea)
+        }
+    }
+    pub fn high(self) -> C {
+        if self.light {
+            rgb(0x0b9367)
+        } else {
+            rgb(0x62e6ad)
+        }
+    }
+}
+
+// The original Blender colors stay verbatim. Below the original are two
+// registered passes: untinted light with coverage, then additive pigment.
+// The shader already multiplies image samples by the per-vertex color.
+// One shared texture per pose, independent of roster size.
+#[derive(Clone, Copy)]
+pub struct Tiles {
+    pub texture: egui::TextureId,
+    pub full: bool,
+    pub looks: [super::crew::Look; 3],
+}
+impl Tiles {
+    pub fn draw(self, g: &Painter, at: Pos2, size: f32, look: super::crew::Look) {
+        let d = Rect::from_center_size(at, Vec2::splat(size));
+        if !d.intersects(g.clip_rect()) {
+            return;
+        }
+        let shape = look.shape() as f32;
+        let h = if self.full { 1. / 3. } else { 2. / 3. };
+        if let Some(hue) = look.pigment() {
+            let w = if self.full { 1. / 3. } else { 1. / 6. };
+            let v = 2. / 3.;
+            g.image(self.texture, d, rect(shape * w, h, w, 1. / 3.), C::WHITE);
+            g.image(
+                self.texture,
+                d,
+                rect(shape * w + if self.full { 0. } else { 0.5 }, v, w, 1. / 3.),
+                hue,
+            );
+        } else {
+            g.image(self.texture, d, rect(shape / 3., 0., 1. / 3., h), C::WHITE);
+        }
+    }
+}
+fn split_pixel(c: C) -> (C, C) {
+    let [r, g, b, a] = c.to_array();
+    let lo = r.min(g).min(b);
+    let diff = r.max(g).max(b) - lo;
+    // Leave a little light on the metal even with deeply saturated finishes.
+    let lift = diff / 8;
+    let base = lo + lift;
+    let d = diff - lift;
+    (
+        C::from_rgba_premultiplied(base, base, base, a),
+        C::from_rgb_additive(d, d, d),
+    )
+}
+fn shade(mut im: egui::ColorImage, full: bool) -> egui::ColorImage {
+    let [w, h] = im.size;
+    let n = w * h;
+    let v = &mut im.pixels;
+    if full {
+        v.reserve_exact(2 * n);
+        for i in 0..n {
+            v.push(split_pixel(v[i]).0);
+        }
+        for i in 0..n {
+            v.push(split_pixel(v[i]).1);
+        }
+        im.size[1] = h * 3;
+    } else {
+        v.reserve_exact(n / 2);
+        for y in (0..h).step_by(2) {
+            let j = v.len();
+            for x in (0..w).step_by(2) {
+                let i = y * w + x;
+                let mut sums = [2u16; 4];
+                for pixel in [v[i], v[i + 1], v[i + w], v[i + w + 1]] {
+                    for (acc, v) in sums.iter_mut().zip(pixel.to_array()) {
+                        *acc += v as u16;
+                    }
+                }
+                let [r, g, b, a] = sums.map(|v| (v >> 2) as u8);
+                v.push(C::from_rgba_premultiplied(r, g, b, a));
+            }
+            for i in j..j + w / 2 {
+                let (light, paint) = split_pixel(v[i]);
+                v[i] = light;
+                v.push(paint);
+            }
+        }
+        im.size[1] = h + h / 2;
+    }
+    im.source_size.y = im.size[1] as f32;
+    im
+}
+fn small(im: &egui::ColorImage) -> egui::ColorImage {
+    let mut icons = egui::ColorImage::filled([144, 48], C::TRANSPARENT);
+    for y in 0..48 {
+        let top = y * 224 / 48;
+        let bottom = (y + 1) * 224 / 48;
+        for x in 0..144 {
+            let left = x * 224 / 48;
+            let right = (x + 1) * 224 / 48;
+            let count = ((right - left) * (bottom - top)) as u32;
+            let mut sums = [count / 2; 4];
+            for row in top..bottom {
+                for sample in &im.pixels[672 * row + left..672 * row + right] {
+                    for (k, v) in sums.iter_mut().zip(sample.to_array()) {
+                        *k += u32::from(v);
+                    }
+                }
+            }
+            let [r, g, b, a] = sums.map(|v| (v / count) as u8);
+            icons.pixels[y * 144 + x] = C::from_rgba_premultiplied(r, g, b, a);
+        }
+    }
+    shade(icons, true)
+}
+type Upload = (egui::ColorImage, Option<egui::ColorImage>);
+pub struct Cast {
+    frames: Vec<egui::TextureHandle>,
+    small: Option<egui::TextureHandle>,
+    pending: Option<mpsc::Receiver<Upload>>,
+    initialized: bool,
+    pub looks: [super::crew::Look; 3],
+}
+impl Cast {
+    pub fn new() -> Self {
+        Self {
+            frames: Vec::with_capacity(96),
+            small: None,
+            pending: None,
+            initialized: false,
+            looks: super::crew::DEFAULTS,
+        }
+    }
+    pub fn prepare(&mut self, ctx: &egui::Context) {
+        if !self.initialized {
+            self.initialized = true;
+            let (out, rx) = mpsc::sync_channel(3);
+            self.pending = Some(rx);
+            let cx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("crew-atlas".into())
+                .spawn(move || {
+                    let mut data = &include_bytes!("crew.motion")[4..];
+                    let mut first = true;
+                    while let Some((s, rest)) = data.split_first_chunk::<4>() {
+                        let Some((frame, tail)) =
+                            rest.split_at_checked(u32::from_le_bytes(*s) as usize)
+                        else {
+                            return;
+                        };
+                        let Ok(im) =
+                            image::load_from_memory_with_format(frame, image::ImageFormat::Png)
+                        else {
+                            return;
+                        };
+                        if im.width() != 672 || im.height() != 224 {
+                            return;
+                        }
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [672, 224],
+                            im.into_rgba8().as_raw(),
+                        );
+                        let thumb = first.then(|| small(&image));
+                        if out.send((shade(image, first), thumb)).is_err() {
+                            return;
+                        }
+                        first = false;
+                        cx.request_repaint();
+                        data = tail;
+                    }
+                });
+        }
+        if let Some(rx) = &self.pending {
+            for _ in 0..4 {
+                match rx.try_recv() {
+                    Ok((image, icons)) => {
+                        if let Some(im) = icons {
+                            self.small = Some(ctx.load_texture(
+                                "Crew icons",
+                                im,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        self.frames.push(ctx.load_texture(
+                            "Crew",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.pending = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pub fn icon(&self) -> Option<Tiles> {
+        Some(Tiles {
+            texture: self.small.as_ref()?.id(),
+            full: true,
+            looks: self.looks,
+        })
+    }
+    pub fn frame(&self, n: usize) -> Option<Tiles> {
+        let i = if n < self.frames.len() { n } else { 0 };
+        Some(Tiles {
+            texture: self.frames.get(i)?.id(),
+            full: i == 0,
+            looks: self.looks,
+        })
+    }
+    #[cfg(feature = "preview")]
+    pub fn ready(&self) -> bool {
+        self.frames.len() == 96
+    }
+}
+pub fn fonts(ctx: &egui::Context) {
+    let mut defs = egui::FontDefinitions::default();
+    let body = FontFamily::Proportional;
+    let bold = FontFamily::Name("Display".into());
+    defs.families
+        .insert(bold.clone(), defs.families[&body].clone());
+    #[cfg(windows)]
+    if let Some(win) = std::env::var_os("WINDIR") {
+        let dir = std::path::PathBuf::from(win).join("Fonts");
+        let map = [
+            ("segoeui", body),
+            ("seguisb", bold),
+            ("consola", FontFamily::Monospace),
+        ];
+        let blobs = std::thread::scope(|s| {
+            let threads = map.map(|(name, family)| {
+                let path = dir.join(format!("{name}.ttf"));
+                (name, family, s.spawn(move || std::fs::read(path)))
+            });
+            threads.map(|(name, family, h)| (name, family, h.join()))
+        });
+        for (name, family, value) in blobs {
+            let Ok(Ok(data)) = value else { continue };
+            if data.len() <= 4 << 20 && data.starts_with(&[0, 1, 0, 0]) {
+                defs.font_data
+                    .insert(name.into(), egui::FontData::from_owned(data).into());
+                defs.families
+                    .get_mut(&family)
+                    .unwrap()
+                    .insert(0, name.into());
+            }
+        }
+    }
+    ctx.set_fonts(defs);
+}
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Display".into()))
+}
+pub fn title(s: impl Into<String>, size: f32) -> T {
+    T::new(s).font(bold(size))
+}
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w.max(0.), h.max(0.)))
+}
+pub fn block(ui: &mut Ui, h: f32) -> Rect {
+    ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover())
+        .0
+}
+pub fn panel(g: &Painter, r: Rect, p: Paint) {
+    g.rect(r, 15., p.surface(), (1., p.line), StrokeKind::Inside);
+}
+pub fn line(g: &Painter, a: Pos2, b: Pos2, c: C, w: f32) {
+    g.line_segment([a, b], (w, c));
+}
+pub fn letter(
+    g: &Painter,
+    point: Pos2,
+    s: impl ToString,
+    font: FontId,
+    c: C,
+    anchor: egui::Align2,
+) {
+    g.text(point, anchor, s.to_string(), font, c);
+}
+pub fn label(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::LEFT_CENTER)
+}
+pub fn center(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::CENTER_CENTER)
+}
+pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER)
+}
+pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize) {
+    let mut job = egui::text::LayoutJob::simple(
+        s[..s.floor_char_boundary(s.len().min(1050))].into(),
+        font,
+        c,
+        r.width().max(1.),
+    );
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    let galley = g.layout_job(job);
+    g.with_clip_rect(r).galley(r.min, galley, c);
+}
+pub fn hit(ui: &Ui, r: Rect, name: &str, key: impl std::hash::Hash) -> Response {
+    let response = ui
+        .interact(r, ui.make_persistent_id(key), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
+    });
+    response
+}
+pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
+    let a = |x: f32, y: f32| at + vec2(x - 10., y - 10.) * (s / 20.);
+    let pen = Stroke::new(1.65 * s / 20., c);
+    let path = |v: &[(f32, f32)]| {
+        g.add(Shape::line(v.iter().map(|&(x, y)| a(x, y)).collect(), pen));
+    };
+    let boxy = |x, y, u, v| {
+        g.rect_stroke(
+            Rect::from_two_pos(a(x, y), a(u, v)),
+            1.8,
+            pen,
+            StrokeKind::Middle,
+        );
+    };
+    let circ = |x, y, r: f32| {
+        g.circle_stroke(a(x, y), r * s / 20., pen);
+    };
+    match kind {
+        "Crew" | "Team" => {
+            circ(8., 6., 3.4);
+            path(&[
+                (1., 17.),
+                (2., 13.),
+                (5., 11.),
+                (11., 11.),
+                (14., 13.),
+                (15., 17.),
+            ]);
+            path(&[(14., 3.), (16., 4.), (16., 8.), (14., 9.)]);
+            path(&[(16., 11.), (19., 13.), (19., 17.)]);
+        }
+        "Overview" | "Project settings" => {
+            for x in [2., 11.5] {
+                for y in [2., 11.5] {
+                    boxy(x, y, x + 6.5, y + 6.5)
+                }
+            }
+        }
+        "Board" | "Tasks" | "Columns" => {
+            boxy(1.8, 2.5, 18.2, 17.5);
+            path(&[(7.2, 3.), (7.2, 17.)]);
+            path(&[(12.8, 3.), (12.8, 17.)])
+        }
+        "Live" | "Live activity" => path(&[
+            (0.5, 10.),
+            (4.7, 10.),
+            (8., 2.5),
+            (12., 17.5),
+            (15., 10.),
+            (19.5, 10.),
+        ]),
+        "Rooms" | "Room" | "Home" => {
+            path(&[
+                (1., 9.),
+                (10., 2.),
+                (19., 9.),
+                (19., 18.),
+                (13., 18.),
+                (13., 11.),
+                (7., 11.),
+                (7., 18.),
+                (1., 18.),
+                (1., 9.),
+            ]);
+        }
+        "Journal" | "Memory" => {
+            boxy(3.5, 2., 17., 18.);
+            path(&[(7., 2.5), (7., 17.5)]);
+            path(&[(10., 6.), (14., 6.)])
+        }
+        "Chat" => path(&[
+            (3., 3.),
+            (17., 3.),
+            (17., 15.),
+            (8., 15.),
+            (3., 18.),
+            (3., 3.),
+        ]),
+        "Limits" => {
+            for (x, y) in [(3., 12.), (10., 4.), (17., 8.)] {
+                path(&[(x, y), (x, 17.)]);
+            }
+            path(&[(1., 18.), (19., 18.)]);
+        }
+        "Work queue" | "List" => {
+            for y in [4., 10., 16.] {
+                path(&[(6., y), (18., y)]);
+                g.circle_filled(a(2., y), 1.1, c);
+            }
+        }
+        "Changes" | "Source" => {
+            path(&[(6., 5.), (1., 10.), (6., 15.)]);
+            path(&[(14., 5.), (19., 10.), (14., 15.)]);
+            path(&[(11., 3.), (9., 17.)])
+        }
+        "Experiments" => {
+            path(&[(6., 2.), (14., 2.)]);
+            path(&[
+                (8., 2.),
+                (8., 8.),
+                (2., 16.),
+                (3., 18.),
+                (17., 18.),
+                (18., 16.),
+                (12., 8.),
+                (12., 2.),
+            ]);
+            path(&[(6., 11.5), (14., 11.5)])
+        }
+        "Review" | "Requests" => {
+            circ(10., 10., 8.2);
+            path(&[(5.5, 10.), (8.7, 13.), (14., 7.)])
+        }
+        "History" | "Turn log" => {
+            circ(10., 10., 8.);
+            path(&[(10., 4.5), (10., 10.), (14., 12.)])
+        }
+        "Play" | "Resume" => {
+            g.add(Shape::convex_polygon(
+                vec![a(5., 2.), a(17., 10.), a(5., 18.)],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        "Pause" | "Stop all" => {
+            for x in [6., 13.] {
+                g.rect_filled(Rect::from_two_pos(a(x - 1.4, 3.), a(x + 1.4, 17.)), 1., c);
+            }
+        }
+        "New" => {
+            path(&[(10., 2.), (10., 18.)]);
+            path(&[(2., 10.), (18., 10.)])
+        }
+        "Next" => {
+            path(&[(2., 10.), (18., 10.)]);
+            path(&[(11., 3.), (18., 10.), (11., 17.)])
+        }
+        "Back" => {
+            path(&[(2., 10.), (18., 10.)]);
+            path(&[(9., 3.), (2., 10.), (9., 17.)])
+        }
+        "Light" => {
+            circ(10., 10., 4.);
+            for i in 0..8 {
+                let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                line(g, at + v * s * 0.34, at + v * s * 0.48, c, pen.width);
+            }
+        }
+        "Dark" => path(&[
+            (8., 2.),
+            (7., 7.),
+            (9., 11.),
+            (13., 13.),
+            (18., 12.),
+            (16., 16.),
+            (11., 18.),
+            (6., 17.),
+            (2., 13.),
+            (2., 8.),
+            (4., 4.),
+            (8., 2.),
+        ]),
+        "Files" | "Projects" => {
+            path(&[
+                (3., 2.),
+                (12., 2.),
+                (17., 7.),
+                (17., 18.),
+                (3., 18.),
+                (3., 2.),
+            ]);
+            path(&[(12., 2.), (12., 7.), (17., 7.)]);
+            path(&[(6., 11.), (14., 11.)]);
+            path(&[(6., 14.), (11., 14.)])
+        }
+        "Copy" => {
+            boxy(7., 6., 18., 18.);
+            path(&[(4., 14.), (2., 14.), (2., 2.), (13., 2.), (13., 4.)])
+        }
+        "Motion" => {
+            circ(10., 10., 3.);
+            for sign in [-1., 1.] {
+                let x = 10. + 6. * sign;
+                path(&[(x, 4.), (x + 2. * sign, 7.), (x + 2. * sign, 13.), (x, 16.)]);
+            }
+        }
+        "Search" => {
+            circ(8., 8., 6.6);
+            path(&[(13., 13.), (18., 18.)])
+        }
+        "Close" => {
+            path(&[(4., 4.), (16., 16.)]);
+            path(&[(4., 16.), (16., 4.)])
+        }
+        _ => {
+            path(&[(7., 4.), (13., 10.), (7., 16.)]);
+        }
+    }
+}
+pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) -> bool {
+    let res = hit(
+        ui,
+        r,
+        name,
+        (name, r.left().round() as i32, r.top().round() as i32),
+    );
+    let (fill, c) = if primary {
+        (
+            if res.hovered() {
+                rgb(0x9172ff)
+            } else {
+                p.brand()
+            },
+            C::WHITE,
+        )
+    } else {
+        (if res.hovered() { p.line } else { p.layer() }, p.ink)
+    };
+    let g = ui.painter();
+    g.rect(
+        r,
+        9.,
+        fill,
+        (1., if primary { alpha(C::WHITE, 42) } else { p.line }),
+        StrokeKind::Inside,
+    );
+    let icon_only = r.width() < 51.;
+    if !sym.is_empty() {
+        icon(
+            g,
+            if icon_only {
+                r.center()
+            } else {
+                r.left_center() + vec2(19., 0.)
+            },
+            sym,
+            c,
+            15.,
+        );
+    }
+    if !icon_only {
+        center(
+            g,
+            r.center().x + if sym.is_empty() { 0. } else { 10. },
+            r.center().y - 1.,
+            name,
+            bold(14.),
+            c,
+        )
+    }
+    if icon_only {
+        res.on_hover_text(name).clicked()
+    } else {
+        res.clicked()
+    }
+}
+pub fn glow(g: &Painter, at: Pos2, r: f32, c: C, opacity: u8) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(at, alpha(c, opacity));
+    for i in 0..=48 {
+        let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 48.);
+        mesh.colored_vertex(at + dir * r, C::TRANSPARENT);
+        if i > 0 {
+            mesh.add_triangle(0, i, i + 1)
+        }
+    }
+    g.add(mesh);
+}
+pub fn portrait(g: &Painter, tex: Option<Tiles>, at: Pos2, size: f32, who: usize) {
+    if let Some(t) = tex
+        && let Some(look) = t.looks.get(who)
+    {
+        t.draw(g, at, size, *look);
+    }
+}
+pub fn duration(ms: u64) -> String {
+    if ms >= 60000 {
+        format!("{}m {:02}s", ms / 60000, ms / 1000 % 60)
+    } else if ms >= 1000 {
+        format!("{:.1}s", ms as f32 / 1000.)
+    } else {
+        format!("{ms} ms")
+    }
+}
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    #[test]
+    #[ignore = "measure a release build, isolated from provider work"]
+    fn palette_cost() {
+        let ctx = egui::Context::default();
+        let crew = super::super::crew::Crew::default();
+        let tile = Tiles {
+            texture: egui::TextureId::Managed(19),
+            looks: super::super::crew::DEFAULTS,
+            full: false,
+        };
+        let regular = crew.look("codex");
+        let tinted = crew.look("extra");
+        assert!(regular.pigment().is_none() && tinted.pigment().is_some());
+        let mut distributions = [vec![], vec![]];
+        for k in 0..212 {
+            for j in [k & 1, 1 - (k & 1)] {
+                let look = if j == 0 { regular } else { tinted };
+                let mut duration = 0;
+                let result = ctx.run(egui::RawInput::default(), |ctx| {
+                    let g = ctx.layer_painter(egui::LayerId::background());
+                    let now = std::time::Instant::now();
+                    for i in 0..30 {
+                        tile.draw(
+                            &g,
+                            pos2(25. + 50. * (i % 6) as f32, 25. + 50. * (i / 6) as f32),
+                            45.,
+                            std::hint::black_box(look),
+                        );
+                    }
+                    duration = now.elapsed().as_nanos();
+                });
+                assert_eq!(result.shapes.len(), 30 * (1 + j));
+                if k >= 12 {
+                    distributions[j].push(duration);
+                }
+            }
+        }
+        for mut d in distributions {
+            d.sort_unstable();
+            println!(
+                "30 portraits, CPU enqueue only, p50 {} ns p95 {} ns",
+                d[99], d[189]
+            );
+        }
+    }
+    #[test]
+    fn light_survives_and_masks_match() {
+        let sample = [
+            C::from_rgb(0, 205, 180),
+            C::WHITE,
+            C::from_rgba_premultiplied(67, 24, 77, 80),
+            C::TRANSPARENT,
+            C::from_gray(132),
+            C::from_rgb(220, 111, 0),
+        ];
+        let image = egui::ColorImage::new([3, 2], sample.to_vec());
+        let atlas = shade(image, true);
+        assert_eq!(atlas.size, [3, 6]);
+        for (i, px) in sample.iter().enumerate() {
+            let lo = atlas.pixels[6 + i];
+            let hi = atlas.pixels[12 + i];
+            assert_eq!(atlas.pixels[i], *px);
+            assert_eq!(lo.a(), px.a());
+            assert_eq!(hi.a(), 0);
+            assert_eq!(lo.r() + hi.g(), px.r().max(px.g()).max(px.b()));
+        }
+        assert_ne!(atlas.pixels[12], atlas.pixels[13]);
+        let folded = shade(egui::ColorImage::filled([6, 2], sample[0]), false);
+        assert_eq!(folded.size, [6, 3]);
+        assert_eq!(folded.pixels[12], atlas.pixels[6]);
+        assert_eq!(folded.pixels[17], atlas.pixels[12]);
+    }
+}
