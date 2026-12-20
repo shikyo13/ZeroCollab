@@ -125,7 +125,10 @@ impl Studio {
                     ) == evidence
             });
         if final_pair.is_none()
-            && latest.is_none_or(|r| field(&r["reply"]["report"], "text").trim() != evidence)
+            && latest.is_none_or(|r| {
+                !(task["review_receipt"].is_i64() && task["review_receipt"] == r["id"])
+                    && field(&r["reply"]["report"], "text").trim() != evidence
+            })
         {
             rows.clear();
         }

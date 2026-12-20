@@ -1,7 +1,13 @@
 use super::*;
 use scheduler::{claim, finish};
+fn temporary_room() -> std::io::Result<tempfile::TempDir> {
+    match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
+        Some(root) => tempfile::tempdir_in(root),
+        None => tempfile::tempdir(),
+    }
+}
 pub(super) fn home() -> (tempfile::TempDir, Room) {
-    let t = tempfile::tempdir().unwrap();
+    let t = temporary_room().unwrap();
     let room = Room::open(t.path().join("Studio"), true).unwrap();
     (t, room)
 }
@@ -528,7 +534,7 @@ fn linework_activity(db: &Connection, token: &str) -> Result<i64> {
 #[ignore = "uses the three signed-in local CLIs in a disposable project"]
 fn signed_in_project_handoff() -> Result<()> {
     let (_room_dir, mut room) = home();
-    let dir = tempfile::tempdir()?;
+    let dir = temporary_room()?;
     let mut settings = config(&room.data.db)?;
     settings["agents"]["gemini"]["model"] = json!("gemini-4-neon-xhigh");
     save(&room.data.db, &settings)?;
@@ -1458,7 +1464,7 @@ fn change_sets_protect_context_and_publish_only_reviewed_edits() -> Result<()> {
 #[test]
 #[ignore = "Measures actual Windows Git launches on a temporary checkout"]
 fn project_read_cost() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = temporary_room()?;
     let (git, base) = linked_tree(dir.path().to_str().unwrap())?;
     let paths = [
         "src/B",
@@ -1881,7 +1887,7 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
     finish(&mut room.data.db, text(&lead, "key"), &answer)?;
     let root = dir.path().join("Studio");
     drop(room);
-    let room = Room::open(root, false)?;
+    let mut room = Room::open(root, false)?;
     let goal = &config(&room.data.db)?["goal"];
     assert_eq!(goal["status"], "review");
     let evidence = text(goal, "evidence");
@@ -1901,6 +1907,28 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
     assert_eq!(original, claim);
     let notice:String=room.data.db.query_row("SELECT body FROM posts WHERE actor='room' AND task=?1 AND kind='decision' ORDER BY id DESC LIMIT 1",[text(goal,"id")],|r|r.get(0))?;
     assert!(notice.contains(" NO") && notice.contains("only use the summary"));
+    let views = std::cell::RefCell::new(Vec::new());
+    room.present(
+        &|v| {
+            views.borrow_mut().push(v);
+            Ok(())
+        },
+        V::Null,
+    )?;
+    let views = views.into_inner();
+    let state = views.iter().find(|v| v["type"] == "project_state").unwrap();
+    let card = state["data"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == goal["id"])
+        .unwrap();
+    let receipt_id: i64 = room.data.db.query_row(
+        "SELECT id FROM receipts WHERE token=?1",
+        [text(&lead, "key")],
+        |r| r.get(0),
+    )?;
+    assert_eq!(card["review_receipt"], receipt_id);
     Ok(())
 }
 

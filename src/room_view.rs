@@ -345,6 +345,33 @@ impl Room {
             if t["status"] == "review" && t["approved"].is_null() {
                 approvals.push(t["id"].clone());
             }
+            // Receipts in management have abbreviated previews. Match the
+            // full saved response and the room's own roll call, including
+            // project submissions created before this version.
+            if t["id"] == c["goal"]["id"]
+                && let Some(submission) = t["evidence"].as_str()
+                && let Some(receipt) = receipts.iter().find(|r| r["task"] == t["id"])
+                && receipt["phase"] == "project"
+            {
+                let (body, record): (String, Option<String>) = db.query_row(
+                    "SELECT json_extract(data,'$.reply.report.text'),
+                     (SELECT body FROM posts WHERE task=receipts.task AND actor='room'
+                       AND kind='decision' ORDER BY id DESC LIMIT 1)
+                     FROM receipts WHERE id=?1",
+                    [receipt["id"].as_i64().context("Receipt id missing")?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if submission == body.trim()
+                    || record.as_deref().is_some_and(|note| {
+                        submission
+                            .strip_prefix(note)
+                            .and_then(|s| s.strip_prefix("\n\n"))
+                            == Some(body.trim())
+                    })
+                {
+                    t["review_receipt"] = receipt["id"].clone();
+                }
+            }
             if t["recipient"].is_string() {
                 t["transfer"] = json!({"to":t["recipient"]});
             }

@@ -178,6 +178,9 @@ Brief and earlier reports in chronological order
     }
 
     fn validate(&self, frame: &V, receipt: &V) -> Result<()> {
+        if let Some(error) = receipt["error"].as_str() {
+            anyhow::bail!("{error}");
+        }
         ensure!(
             frame["seq"] == self.turns.len()
                 && receipt["provider"] == self.actor
@@ -705,6 +708,19 @@ mod tests {
         "report":{"tag":(["orange","silver","violet","pepper","indigo","lilac"][i]),"reply_to":prev,"answer":format!("Checked {i}"),"next":next,"ask":if next=="review"{""}else{"Check this claim"}}})
     }
     #[test]
+    fn worker_error_keeps_the_provider_diagnostic() -> Result<()> {
+        let (_tmp, _db, plan) = setup()?;
+        let frame = plan.frame()?;
+        let error = plan
+            .validate(&frame, &json!({"error":"Connection reset by peer"}))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Connection reset by peer"),
+            "{error}"
+        );
+        Ok(())
+    }
+    #[test]
     fn verify_prompt_variants_and_current_routing() -> Result<()> {
         for (version, rules) in [
             (3, None),
@@ -757,7 +773,9 @@ mod tests {
             3,
             &json!({"action":"update","task_id":first.id,"update":note}),
         )?;
-        let saved: String = db.db.query_row("SELECT body FROM history WHERE id=4", [], |r| r.get(0))?;
+        let saved: String = db
+            .db
+            .query_row("SELECT body FROM history WHERE id=4", [], |r| r.get(0))?;
         assert_eq!(saved, note.trim());
         assert!(saved.len() > 4096);
         let note = saved.as_str();

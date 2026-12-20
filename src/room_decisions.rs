@@ -38,7 +38,7 @@ pub(super) fn instruction(stage: u64) -> Result<&'static str> {
             "As lead, propose a precise decision using the revealed checks. Respond to each challenge by author. Resolve conflicting claims with evidence. Preserve open questions and dissent."
         }
         3 => {
-            "Assess the proposal independently. Start the text field with exactly YES, NO or ABSTAIN as a separate first word, then a space and your reasoning. Never treat the majority as evidence."
+            "Assess the proposal independently. Start your reply with exactly YES, NO or ABSTAIN as a separate first word, then a space and your reasoning. Never treat the majority as evidence."
         }
         _ => bail!("Unknown decision round"),
     })
@@ -237,7 +237,9 @@ fn ballot(action: &str, reply: &str) -> &'static str {
     let Some((vote, reason)) = reply.trim().split_once(char::is_whitespace) else {
         return "UNCLASSIFIED";
     };
-    if reason.trim().is_empty() || !(action == "answer" || action.eq_ignore_ascii_case(vote)) {
+    if reason.trim().is_empty()
+        || !(matches!(action, "answer" | "note") || action.eq_ignore_ascii_case(vote))
+    {
         return "UNCLASSIFIED";
     }
     match vote {
@@ -595,6 +597,8 @@ mod tests {
         let v = scheduler::claim(&mut room.data.db, seq)?.context("Expected a queued response")?;
         let prompt = text(&v, "prompt");
         assert!(!prompt.contains(&format!("SECRET{stage}")));
+        assert!(prompt.contains("Return your report directly"));
+        assert!(!prompt.contains("Return a JSON object"));
         if stage == 1 {
             assert!(prompt.contains("SECRET0"));
         }
@@ -673,6 +677,12 @@ mod tests {
         assert_eq!(ballot("answer", "no reason to object"), "UNCLASSIFIED");
         assert_eq!(ballot("no", "YES conflict"), "UNCLASSIFIED");
         assert_eq!(ballot("answer", "YES"), "UNCLASSIFIED");
+        assert_eq!(ballot("note", "YES The \"control\" held.\n# Checks"), "YES");
+        assert_eq!(ballot("note", "NO The control failed."), "NO");
+        assert_eq!(
+            ballot("note", "{\"text\":\"YES Invalid \"quote\"\"}"),
+            "UNCLASSIFIED"
+        );
         assert_eq!(ballot("answer", "ABSTAIN unclear"), "ABSTAIN");
         act(&mut room, "panel_save")?;
         assert!(state(&room.data.db, "general")?.is_null());

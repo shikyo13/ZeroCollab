@@ -1,14 +1,18 @@
 //! One worker owns storage or a room connection. No disk, socket or process
-//! access in the frame callback. A full queue applies backpressure.
+//! access in the frame callback. A sleeping window cannot stall the room.
 use crate::{transport::Room, workspace::Workspace};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use serde_json::{Value as V, json};
 use std::{
+    collections::VecDeque,
     io::ErrorKind,
     net::{SocketAddr, TcpStream},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 use tungstenite::{Message, WebSocket};
@@ -19,16 +23,100 @@ pub enum Source {
     Hosted { port: u16, token: String },
 }
 pub struct Session {
-    send: SyncSender<V>,
-    pub incoming: Receiver<V>,
+    send: Sender<V>,
+    pub incoming: Inbox,
+}
+
+// Exactly two endpoints. A full room snapshot supersedes the previous
+// view of that kind. Commands, acknowledgments, errors and deltas are FIFO.
+pub struct Inbox(Arc<Mutex<VecDeque<V>>>);
+impl Inbox {
+    fn pair() -> (Self, Self) {
+        let state = Arc::new(Mutex::new(VecDeque::new()));
+        (Self(state.clone()), Self(state))
+    }
+
+    fn publish(&self, v: V, room: bool) -> Result<()> {
+        ensure!(Arc::strong_count(&self.0) == 2, "Window closed");
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut replaced = None;
+        if room
+            && matches!(
+                v["type"].as_str(),
+                Some(
+                    "project_state"
+                        | "settings"
+                        | "runtime_state"
+                        | "management"
+                        | "scene"
+                        | "history"
+                )
+            )
+            && let Some(i) = q.iter().position(|prior| prior["type"] == v["type"])
+        {
+            replaced = q.remove(i);
+        }
+        q.push_back(v);
+        drop(q);
+        drop(replaced);
+        Ok(())
+    }
+
+    pub fn try_recv(&self) -> Result<V, mpsc::TryRecvError> {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.pop_front().ok_or_else(|| {
+            if Arc::strong_count(&self.0) == 1 {
+                mpsc::TryRecvError::Disconnected
+            } else {
+                mpsc::TryRecvError::Empty
+            }
+        })
+    }
+}
+
+#[test]
+fn sleeping_window_keeps_latest_views_and_every_receipt() -> Result<()> {
+    let (tx, rx) = Inbox::pair();
+    let views = [
+        "project_state",
+        "settings",
+        "runtime_state",
+        "management",
+        "scene",
+        "history",
+    ];
+    for rev in 1..=100 {
+        for name in views {
+            tx.publish(json!({"type":name, "rev":rev}), true)?;
+        }
+        tx.publish(json!({"type":"ack","rev":rev}), true)?;
+    }
+    assert_eq!(rx.0.lock().unwrap().len(), 106);
+    for rev in 1..100 {
+        assert_eq!(rx.try_recv()?, json!({"type":"ack","rev":rev}));
+    }
+    for name in views {
+        assert_eq!(rx.try_recv()?, json!({"type":name,"rev":100}));
+    }
+    assert_eq!(rx.try_recv()?, json!({"type":"ack","rev":100}));
+    for rev in 1..=80 {
+        tx.publish(json!({"type":"project_state","rev":rev}), false)?;
+    }
+    drop(tx);
+    for rev in 1..=80 {
+        assert_eq!(rx.try_recv()?["rev"], rev);
+    }
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    Ok(())
 }
 impl Session {
     pub fn start(source: Source, ctx: egui::Context) -> Self {
-        let (tx, rx) = mpsc::sync_channel(8);
-        let (out, incoming) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::channel();
+        let (out, incoming) = Inbox::pair();
+        let room = matches!(&source, Source::Room { .. });
         std::thread::spawn(move || {
             let publish = |v: V| -> Result<()> {
-                out.send(v).map_err(|_| anyhow::anyhow!("Window closed"))?;
+                out.publish(v, room)?;
                 ctx.request_repaint();
                 Ok(())
             };
@@ -47,7 +135,7 @@ impl Session {
     }
     pub fn submit(&self, v: V) -> Result<()> {
         self.send
-            .try_send(v)
+            .send(v)
             .map_err(|_| anyhow::anyhow!("Room queue unavailable. Your draft was kept."))
     }
 }

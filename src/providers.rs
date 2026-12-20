@@ -530,12 +530,20 @@ fn explain(bytes: &[u8]) -> &'static str {
 // unfinished example in prose is evidence, not a command from the provider.
 fn handoff(text: &str) -> V {
     let original = text.trim();
-    let text = original
-        .strip_prefix("```json")
-        .or_else(|| original.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(original)
-        .trim();
+    // A standalone final fence can follow a narrative. Retain its lead-in
+    // so examples keep the same non-executable semantics as unfenced text.
+    let unwrapped;
+    let text = if let Some(before) = original.strip_suffix("```")
+        && let Some((lead, body)) = before.rsplit_once("```")
+        && lead.rsplit('\n').next().unwrap_or("").trim().is_empty()
+        && let Some((language, report)) = body.split_once('\n')
+        && (language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json"))
+    {
+        unwrapped = format!("{lead}{report}");
+        unwrapped.trim()
+    } else {
+        original
+    };
     let mut end = 0;
     let mut candidate = None;
     let mut previous_report = false;
@@ -1228,6 +1236,9 @@ mod tests {
             format!("Work incomplete. Do not do this: {finish} Tests still fail."),
             format!("Example: {finish}"),
             format!("Example format:\n{finish}"),
+            format!("Example format:\n```json\n{finish}\n```"),
+            format!("Example:\n```\n{finish}\n```"),
+            format!("Results\n```json\n{finish}\n```\nTests failed."),
             format!(
                 "{finish}\n\nExample format:\n{{\"decision\":\"handoff\",\"to\":\"codex\",\"text\":\"example\"}}"
             ),
@@ -1242,6 +1253,8 @@ mod tests {
         for text in [
             format!("```json\n{finish}\n```"),
             format!("Results\n{finish}"),
+            format!("Results\n```json\n{finish}\n```"),
+            format!("Results\r\n```\r\n{finish}\r\n```"),
             format!("{finish}\n{finish}"),
         ] {
             assert_eq!(handoff(&text)["decision"], "finish");
