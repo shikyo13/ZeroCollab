@@ -13,12 +13,12 @@ import type { AttachedRepository, ProjectMember, ProjectSummary, RepositoryActio
 type TransitionAction = 'cancel' | 'interrupt';
 
 /** What the open form does: path actions take a folder, key actions name an attached repository. */
-type Pending = { action: 'replace' | 'add' } | { action: 'primary' | 'remove'; repo: AttachedRepository };
+type Pending = { action: 'replace' | 'add' } | { action: 'primary' | 'remove' | 'relocate'; repo: AttachedRepository };
 
-const BUSY_LABELS: Record<RepositoryAction, string> = { replace: 'Changing…', add: 'Adding…', primary: 'Switching…', remove: 'Removing…' };
+const BUSY_LABELS: Record<RepositoryAction, string> = { replace: 'Changing…', add: 'Adding…', primary: 'Switching…', remove: 'Removing…', relocate: 'Reconnecting…' };
 
 const TRANSITION_TITLES: Record<RepositoryAction, string> = {
-  replace: 'Changing repository', add: 'Adding repository', primary: 'Changing primary repository', remove: 'Removing repository',
+  replace: 'Changing repository', add: 'Adding repository', primary: 'Changing primary repository', remove: 'Removing repository', relocate: 'Reconnecting repository',
 };
 
 function agentName(state: RuntimeState | null, handle: string): string {
@@ -127,6 +127,7 @@ function RepositoryRow({ repo, team, actions }: { repo: AttachedRepository; team
   return <li className="pj-repo">
     <span className="pj-repo-head"><strong>{folderName(repo.path)}</strong>{repo.primary && <span className="bd-pill pj-active">Primary</span>}</span>
     <code className="pj-path pj-path-full">{repo.path}</code>
+    {repo.issue && <small className="bd-attention">{repo.issue}</small>}
     {branches.length > 0 && <ul className="pj-branches">{branches.map(m => <li key={m.id}><strong>{m.name}</strong> <code>{m.branch}</code></li>)}</ul>}
     {actions}
   </li>;
@@ -179,7 +180,7 @@ export function Repository({ project, team, onChanged }: { project: ProjectSumma
   const submit = async () => {
     if (!pending) return;
     const body = 'repo' in pending
-      ? { action: pending.action, key: pending.repo.key }
+      ? { action: pending.action, key: pending.repo.key, ...(pending.action === 'relocate' ? {path: path.trim()} : {}) }
       : { action: pending.action, path: path.trim(), create };
     // The server answers once the change is committed; progress arrives as runtime_state.
     if (await run(() => runtime(`/projects/${project.id}/repository`, { ...body, interrupt: running > 0 && interrupt }))) {
@@ -188,9 +189,10 @@ export function Repository({ project, team, onChanged }: { project: ProjectSumma
     }
   };
   const idle = !transition && !pending;
-  const rowActions = (repo: AttachedRepository) => multi && !repo.primary && idle && <div className="pj-actions">
-    <button className="bd-btn" onClick={() => open({ action: 'primary', repo })}>Make primary</button>
-    <button className="bd-btn bd-btn-quiet" onClick={() => open({ action: 'remove', repo })}>Remove</button>
+  const rowActions = (repo: AttachedRepository) => multi && idle && <div className="pj-actions">
+    {repo.issue && <button className="bd-btn" onClick={() => open({ action: 'relocate', repo })}>Locate repository</button>}
+    {!repo.primary && <><button className="bd-btn" onClick={() => open({ action: 'primary', repo })}>Make primary</button>
+    <button className="bd-btn bd-btn-quiet" onClick={() => open({ action: 'remove', repo })}>Remove</button></>}
   </div>;
 
   let form: ReactNode = null;
@@ -203,14 +205,17 @@ export function Repository({ project, team, onChanged }: { project: ProjectSumma
       add: 'Each agent gets a separate worktree in this repository as well; their working folder stays in the primary repository. Board, chats, team, goal and queued work are kept.',
       primary: `Each agent's working folder moves to its worktree of ${name}, with a fresh CLI session there.${primary ? ` ${folderName(primary.path)} stays attached as an additional repository.` : ''}`,
       remove: `${name} is detached from this project. Its worktrees stay on disk and are reused if you add it again.`,
+      relocate: `Choose the current root folder of ${name}. Git reconnects the existing agent worktrees, including their uncommitted files. Tasks keep their repository assignments.`,
     }[action];
     const label = {
       replace: create ? 'Create and use' : project.path ? 'Change repository' : 'Add repository',
       add: create ? 'Create and add' : 'Add repository',
       primary: `Make ${name} primary`,
       remove: `Remove ${name}`,
+      relocate: 'Reconnect repository',
     }[action];
     form = <form className="pj-repo-form" onSubmit={e => { e.preventDefault(); void submit(); }}>
+      {action === 'relocate' && <label>New repository folder<input required autoFocus disabled={busy} value={path} onChange={e => setPath(e.target.value)} placeholder="Absolute path of the moved repository" /></label>}
       {byPath && <>
         <label>Repository<select value={create ? 'create' : 'attach'} disabled={busy} onChange={e => setCreate(e.target.value === 'create')}><option value="attach">Attach existing repository</option><option value="create">Create a new repository</option></select></label>
         <label>Folder path<input required disabled={busy} value={path} onChange={e => setPath(e.target.value)} placeholder="Choose a local folder" /></label>
@@ -219,7 +224,7 @@ export function Repository({ project, team, onChanged }: { project: ProjectSumma
       {running > 0 && <DrainChoice running={running} interrupt={interrupt} setInterrupt={setInterrupt} />}
       <p className="bd-muted">{note}</p>
       <div className="pj-actions">
-        <button className="bd-btn bd-btn-primary" disabled={busy || !state || (byPath && !path.trim())}>{busy ? BUSY_LABELS[action] : label}</button>
+        <button className="bd-btn bd-btn-primary" disabled={busy || !state || ((byPath || action === 'relocate') && !path.trim())}>{busy ? BUSY_LABELS[action] : label}</button>
         <button type="button" className="bd-btn" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
       </div>
     </form>;

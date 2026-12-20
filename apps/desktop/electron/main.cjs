@@ -221,6 +221,28 @@ else {
     } else if (action === 'open' && selectedRoom) { launchRoom(); }
     return chooserState();
   });
+  const nativeApp = path.join(resources, process.platform === 'win32' ? 'zerocollab-native.exe' : 'zerocollab-native');
+  function openNativeBoard() {
+    if (launchState !== 'running' || !token || !origin || exiting) {
+      void dialog.showMessageBox(win, { message: 'Open a room before launching the native board.' });
+      return;
+    }
+    // The renderer, arguments, environment, and diagnostics never see the token.
+    let warned = false;
+    const failed = () => {
+      if (warned || exiting) return;
+      warned = true;
+      void dialog.showMessageBox(win, { message: 'Native board unavailable. The managed room is still running.' });
+    };
+    try {
+      const board = spawn(nativeApp, ['--room-pipe'], { cwd: resources, env: childEnvironment(),
+        windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+      board.on('error', failed);
+      board.stdin.on('error', failed);
+      board.on('exit', code => { if (code !== 0) failed(); });
+      board.stdin.end(JSON.stringify({ port: Number(new URL(origin).port), token }) + '\n');
+    } catch { failed(); }
+  }
   async function quitRoom() {
     if (exiting) return;
     const answer = await dialog.showMessageBox(win, { type: 'warning', title: 'Quit ZeroCollab?',
@@ -348,6 +370,9 @@ else {
     for (const name of ['resize', 'move', 'maximize', 'unmaximize']) win.on(name, saveWindow);
     win.on('closed', () => clearTimeout(windowSaveTimer));
     win.webContents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && (input.control || input.meta) && input.shift && !input.alt && input.key.toLowerCase() === 'b') {
+        event.preventDefault(); if (!input.isAutoRepeat) openNativeBoard(); return;
+      }
       if (input.type === 'keyDown' && (input.control || input.meta) && input.shift && !input.alt && input.key.toLowerCase() === 'u') {
         event.preventDefault(); void showUpdates(); return;
       }
@@ -367,6 +392,7 @@ else {
     tray = new Tray(icon);
     tray.setToolTip('ZeroCollab desktop room');
     tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Show ZeroCollab', click: () => { win.show(); win.focus(); } },
+      { label: 'Open native board (Ctrl+Shift+B)', click: openNativeBoard },
       { label: 'Desktop updates...', click: () => { void showUpdates(); } },
       { label: 'Quit ZeroCollab...', click: quitRoom }]));
     tray.on('double-click', () => { win.show(); win.focus(); });

@@ -40,6 +40,7 @@ class PendingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         run.name = 'a'
         run.focus_history, run.focus_seed = [], None
         run.created_at, run.first_output_at, run.progress = 0, None, {}
+        run.started_at, run.entry, run.file_changes = 0, {'requests': []}, 0
         run.manager_audit, run.stop_note, run.relay_problem = None, '', ''
         run.finish_message, run.publish_last = AsyncMock(), AsyncMock()
         run.steering.close = AsyncMock()
@@ -119,6 +120,7 @@ class PendingRecoveryTests(unittest.IsolatedAsyncioTestCase):
         run.name = 'a'
         run.focus_history, run.focus_seed = [], None
         run.created_at, run.first_output_at, run.progress = 0, None, {}
+        run.started_at, run.entry, run.file_changes = 0, {'requests': []}, 0
         run.manager_audit, run.stop_note, run.relay_problem = None, '', ''
         run.finish_message, run.publish_last = AsyncMock(), AsyncMock()
         run.steering.close = AsyncMock()
@@ -129,6 +131,30 @@ class PendingRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await r.run_turn('a', self.entry('general'))
         self.assertEqual(r.states['a']['state'], 'blocked')
         self.assertIs(r.queues['a'].get_nowait(), pending)
+
+    async def test_worker_exits_when_interrupted_turn_handles_its_cancellation(self):
+        r = self.runtime()
+        r.queues['a'].put_nowait(self.entry('general'))
+        started = asyncio.Event()
+
+        async def turn(name, entry):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return  # run_turn records the interruption and finalizes the turn
+
+        r.run_turn = turn
+        worker = asyncio.create_task(r.worker('a'))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            worker.cancel()
+            done, _ = await asyncio.wait({worker}, timeout=1)
+            self.assertIn(worker, done, 'shutdown is waiting for an empty queue')
+            self.assertNotIn('a', r.deploy_held)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_worker_retains_then_delivers_after_recovery(self):
         r = self.runtime()

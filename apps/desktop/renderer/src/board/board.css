@@ -349,7 +349,28 @@
 .bd-activity-state-active { color: var(--bd-success); }
 .bd-activity-state-review, .bd-activity-state-waiting { color: var(--bd-warn); }
 .bd-activity-state-planned, .bd-activity-state-later { color: var(--bd-text); }
-.bd-activity-counts { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--bd-muted); font-size: 13px; }
+.bd-activity-counts { display: flex; flex-wrap: wrap; gap: 2px 6px; border-bottom: 1px solid var(--bd-border); padding-bottom: 6px; }
+.bd-activity-counts button { padding: 6px 8px; font: inherit; font-size: 13px; border-radius: 5px; border: 0; background: transparent; color: var(--bd-muted); cursor: pointer; }
+.bd-activity-counts button:disabled { cursor: default; opacity: .62; }
+.bd-activity-counts button:not(:disabled):hover { background: var(--bd-hover, #ffffff09); color: var(--bd-text); }
+.bd-activity-counts button:focus-visible { outline: 2px solid var(--accent); }
+.bd-activity-counts b { margin-left: 3px; font-variant-numeric: tabular-nums; color: var(--bd-text); }
+.bd-row-owner i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.bd-entry.is-speaking { box-shadow: inset 3px 0 var(--agent-color); background: color-mix(in srgb, var(--agent-color) 6%, transparent); }
+.bd-entry.is-speaking .bd-activity-row { border-bottom-color: transparent; }
+.bd-row-live:not(:empty) { display: grid; gap: 6px; padding: 0 12px 10px 50px; border-bottom: 1px solid var(--bd-border); }
+.bd-row-live .fl-card-speech + .fl-card-speech { margin-top: 0; }
+.bd-activity-review .bd-row-state, .bd-activity-waiting .bd-row-state { color: var(--bd-warn); }
+.bd-activity-heading { scroll-margin-top: 8px; }
+@container (max-width: 700px) {
+  .bd-row-live:not(:empty) { padding-inline: 10px; }
+}
+@container (max-width: 540px) {
+  .bd-activity-row { grid-template-columns: 26px minmax(0,1fr) minmax(85px, 40%); row-gap: 2px; padding: 7px; }
+  .bd-row-title { grid-column: 2 / 4; }
+  .bd-row-owner { grid-column: 2; }
+  .bd-row-state { text-align: right; }
+}
 
 .bd-toolbar select[aria-label="Filter by owner"] { max-width: 110px; }
 .bd-toolbar select[aria-label="Filter by area"] { max-width: 95px; }

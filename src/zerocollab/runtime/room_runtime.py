@@ -20,6 +20,7 @@ from pathlib import Path
 import zerocollab.legacy.queue_file as file_queue
 
 from zerocollab.storage.durable import atomic_write
+from zerocollab.storage import linework
 
 import httpx
 from fastapi import Request
@@ -63,7 +64,13 @@ def room_tools_fingerprint():
     local tool definitions. Computed once per process; an install restarts the process, so a new release is seen."""
     global _ROOM_TOOLS_FINGERPRINT
     if _ROOM_TOOLS_FINGERPRINT is None:
-        source = (ROOT / 'src/zerocollab/api/room_mcp.py').read_bytes().replace(b'\r\n', b'\n')
+        from zerocollab.paths import room_mcp_executable
+        native = room_mcp_executable()
+        if native.is_file():
+            with native.open('rb') as executable:
+                source = hashlib.file_digest(executable, 'sha256').digest()
+        else:
+            source = (ROOT / 'src/zerocollab/api/room_mcp.py').read_bytes().replace(b'\r\n', b'\n')
         local = json.dumps(coordination_tools(), sort_keys=True).encode('utf-8')
         _ROOM_TOOLS_FINGERPRINT = hashlib.sha256(source + b'\n' + local).hexdigest()
     return _ROOM_TOOLS_FINGERPRINT
@@ -450,10 +457,11 @@ def scoped_path(root, raw):
     if os.name == "nt" and ":" in raw.replace(str(candidate.drive), "", 1):
         raise ValueError("Alternate data streams are excluded")
     resolved = (root / candidate).resolve()
-    if not resolved.is_relative_to(root.resolve()):
+    base = root.resolve()
+    if not resolved.is_relative_to(base):
         raise ValueError("Path is outside this agent's worktree")
     if any(part.lower() in PRIVATE_PARTS or part.lower().startswith(".env.")
-           for part in resolved.relative_to(root.resolve()).parts):
+           for part in resolved.relative_to(base).parts):
         raise ValueError("Resolved path points to excluded private settings")
     # resolve() follows existing junctions/symlinks, including parent directories.
     return resolved
@@ -487,7 +495,7 @@ def execute_file_tool(root, name, params):
     if name == "read_file":
         if path.stat().st_size > 262144:
             raise ValueError("File exceeds 256 KiB limit")
-        lines = path.read_text("utf-8").splitlines()
+        lines = linework.read(path).splitlines()
         start = max(0, int(params.get("start_line", 1)) - 1)
         end = min(len(lines), int(params.get("end_line", start + 200)))
         return "\n".join(f"{i+1}: {lines[i]}" for i in range(start, end))[:16000]
@@ -495,21 +503,25 @@ def execute_file_tool(root, name, params):
         content = params.get("content", "")
         if not isinstance(content, str) or len(content.encode()) > 262144:
             raise ValueError("Content exceeds 256 KiB limit")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Revalidate after directory creation and before the actual write.
-        scoped_path(root, str(path))
+        if not path.parent.is_dir():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Revalidate if we created directories before reading the old contents.
+            if scoped_path(root, str(path)) != path:
+                raise ValueError('Destination changed during directory creation')
         # Bytes, not write_text: on Windows text mode turns every LF into CRLF. A file that already
         # uses CRLF keeps it; new files and LF files get exactly the newlines supplied.
-        if path.is_file() and file_uses_crlf(path.read_bytes().decode("utf-8")):
+        expected = linework.revision(path)
+        if path.is_file() and path.stat().st_size <= 262144 and file_uses_crlf(linework.read(path)):
             content = content.replace("\r\n", "\n").replace("\n", "\r\n")
-        path.write_bytes(content.encode("utf-8"))
+        linework.write(root, path, content, scoped_path, expected)
         return f"Wrote {path.relative_to(root)} ({len(content)} characters)"
     if name == "edit_file":
         if path.stat().st_size > 262144:
             raise ValueError("File exceeds 256 KiB limit")
         # Exact bytes: everything outside the edited spans, including newline style and the final
         # newline, is written back unchanged. Edit text follows the file's style when it is all CRLF.
-        original = path.read_bytes().decode("utf-8")
+        expected = linework.revision(path)
+        original = linework.read(path)
         crlf = file_uses_crlf(original)
         native = (lambda s: s.replace("\r\n", "\n").replace("\n", "\r\n")) if crlf else (lambda s: s)
         replacements = []
@@ -535,10 +547,12 @@ def execute_file_tool(root, name, params):
         if len(updated.encode()) > 262144:
             raise ValueError("Edited file exceeds 256 KiB limit")
         scoped_path(root, str(path))
-        path.write_bytes(updated.encode("utf-8"))
+        linework.write(root, path, updated, scoped_path, expected)
         return f"Edited {path.relative_to(root)}"
     if not path.is_dir():
         raise ValueError("Search path must be a directory")
+    if engine := linework.program():
+        return linework.search(engine, root.resolve(), path, name, params, PRIVATE_PARTS, scoped_path)
     output = []
     pattern = params.get("pattern", "")
     matcher = re.compile(re.escape(pattern) if params.get("literal", True) else pattern,
@@ -692,6 +706,12 @@ class Run:
             "Tool actions remain subject to provider permissions.\n\n"
             + (ROOT / 'COLLABORATION.md').read_text('utf-8').strip()
         )
+        if not self.manager_audit and manager.states[name].get('provider') in ROOM_TOOL_PROVIDERS and linework.program():
+            self.instructions += (
+                "\nFor authorized project files, default to Linework (lw) for search and file operations. "
+                "Use lw find --budget 12000, lw files, lw outline, lw show, lw lines for ranges and "
+                "lw wait for changes. Preview scoped replacements with lw replace --dry-run before applying. "
+                "Respect provider permissions. Use native tools if lw is unavailable or lacks the operation.")
         profile = self.profile = manager.profiles.items.get(name, {})
         self.instructions += (f"\n\nYour project identity is {profile.get('name', name)} "
                               f"(@{profile.get('handle', name)}). Your permanent internal ID is {name}; "
@@ -715,7 +735,10 @@ class Run:
         # The room tools' definitions are part of what a resumed session carries, so a change to them (an install
         # adding a parameter or a tool) starts a fresh session once, as an instruction change does (qa 9a3ae6e6).
         self.instruction_hash = hashlib.sha256((self.instructions + '\n' + room_tools_fingerprint()).encode('utf-8')).hexdigest()
-        self.previous_session = {} if self.manager_audit else manager.project_room.previous_session(self)
+        # Decide before building the prompt. An in-memory Codex turn needs full room context.
+        self.temporary_codex = (manager.states[name].get('provider') == 'codex'
+                                and manager.cfg.get('runtime', {}).get('test_room') is True)
+        self.previous_session = {} if self.manager_audit or self.temporary_codex else manager.project_room.previous_session(self)
         audit_record = getattr(getattr(manager, 'manager_wakes', None), 'record', {})
         if self.manager_audit:
             self.automatic_tool_approvals = False
@@ -1016,6 +1039,7 @@ class RoomRuntime:
         self.deployment = None
         self.project_state_due = False  # a coalesced board snapshot is scheduled (project_state_soon)
         self.repository_transition = None
+        self.repository_issues = {}
         self.repository_job = None
         # Host-wide user Stop latch (release_control.ManualStopState), built in start() when the room has a
         # deployment root; None means no automatic reopen.
@@ -1172,24 +1196,33 @@ class RoomRuntime:
                 self.profiles.items[name]['paused'] = state.get('paused', False)
         if self.profiles.path:
             self.profiles.save()
+        worktrees = {n: self.desktop_saved_worktrees.get(n, s['worktree']) if s.get('desktop_unavailable')
+                     else s['worktree'] for n, s in self.states.items()}
+        if self.repository_issues:
+            saved = load_workspace(self.data / 'workspace.json')
+            if saved.get('project_id') == self.identity or (not saved.get('project_id') and saved.get('project') == str(self.project)):
+                worktrees.update(saved.get('worktrees', {}))
         save_workspace(self.data / "workspace.json", {"project": str(self.project) if self.project else None,
               "project_id": self.identity, "paused": self.paused,
               "paused_agents": [n for n, s in self.states.items() if s.get("paused")],
               "stopped_notice": self.paused and self.stopped_noticed,
-              "worktrees": {n: self.desktop_saved_worktrees.get(n, s["worktree"]) if s.get('desktop_unavailable')
-                            else s["worktree"] for n, s in self.states.items()},
+              "worktrees": worktrees,
               **({"manual_stop_applied": self.manual_stop_applied} if self.manual_stop_applied else {})})
 
     def setup_project(self, project, identity=None):
         """Activate a project. identity keeps a project's board, team and chats when its
         repository is added later; without one, the repository path selects the project."""
-        if project:
+        if project and not identity:
             project = project_registry.repository_root(project)
+        elif project:
+            project = Path(project).resolve()
         if identity is None:
             identity = project_registry.identity_for(self, project)
         self.project = project
         self.identity = identity
         self.project_room.use_project(identity)
+        from zerocollab.storage import repository_recovery
+        self.repository_issues = repository_recovery.issues(self, project_registry.repositories(self)) if project else {}
         self.manager_wakes.loaded = None
         self.manager_wakes.restore()
         self.goals.load()
@@ -1242,6 +1275,9 @@ class RoomRuntime:
         return f'"{title}" (#{channel})' if title and title != channel else f'#{channel}'
 
     def workspace_for(self, name):
+        if self.repository_issues:
+            return dict(worktree='', branch='', workspace_kind='unavailable', state='blocked',
+                        detail='Repository work is on hold. Reconnect the repository in Projects.')
         if self.deployment and self.deployment.rehearsal:
             path = self.data / 'rehearsal-workspaces' / self.identity / name
             path.mkdir(parents=True, exist_ok=True)
@@ -1255,11 +1291,14 @@ class RoomRuntime:
         return self.repository_workspaces(project_registry.repositories(self), name)
 
     def repository_workspaces(self, selected, name):
-        workspaces = {r['key']: {**self.repository_workspace(Path(r['path']), name), **r} for r in selected}
+        workspaces = {}
+        for repo in selected:
+            workspace = self.repository_workspace(Path(repo['path']), name, repo['key'])
+            workspaces[repo['key']] = {**workspace, **repo}
         primary = next(value for value in workspaces.values() if value['primary'])
         return {**{k: primary[k] for k in ('worktree', 'branch', 'workspace_kind')}, 'repositories': workspaces}
 
-    def repository_workspace(self, project, name):
+    def repository_workspace(self, project, name, key=None):
         """Retain old worktrees and reuse one only after checking its Git repository."""
         project = Path(project).resolve()
         identity = self.identity
@@ -1267,10 +1306,13 @@ class RoomRuntime:
             return (path / git(path, 'rev-parse', '--git-common-dir')).resolve()
         source = common(project)
         legacy = self.data / 'worktrees' / identity / name
-        key = project_registry.repository_key(project)
+        key = key or project_registry.repository_key(project)
         path = self.data / 'worktrees' / identity / key / name
-        if (legacy / '.git').exists() and project_registry._same_path(common(legacy), source):
-            path = legacy
+        if (legacy / '.git').exists():
+            # A legacy worktree can belong to a different, since detached repository.
+            with contextlib.suppress(RuntimeError):
+                if project_registry._same_path(common(legacy), source):
+                    path = legacy
         if (path / '.git').exists() and not project_registry._same_path(common(path), source):
             raise ValueError(f'Worktree belongs to a different repository: {path}')
         if not (path / '.git').exists():
@@ -1305,14 +1347,16 @@ class RoomRuntime:
             raise ValueError('A repository change is already in progress')
         if not isinstance(create, bool) or not isinstance(interrupt, bool):
             raise ValueError('create and interrupt must be true or false')
-        if action not in ('replace', 'add', 'primary', 'remove'):
-            raise ValueError('Choose replace, add, primary or remove')
-        if action in ('primary', 'remove'):
+        if action not in ('replace', 'add', 'primary', 'remove', 'relocate'):
+            raise ValueError('Choose replace, add, primary, remove or relocate')
+        if action in ('primary', 'remove', 'relocate'):
             selected = next((r for r in project_registry.repositories(self) if r['key'] == key), None)
             if not selected or create:
                 raise ValueError('Choose an attached repository key')
-            path = selected['path']
-        self.repository_transition = {'path': str(path or ''), 'phase': 'preparing', 'interrupt': interrupt, 'action': action}
+            if action != 'relocate':
+                path = selected['path']
+        self.repository_transition = {'path': str(path or ''), 'phase': 'preparing', 'interrupt': interrupt,
+                                      'action': action, 'key': key}
         # This job outlives a disconnected HTTP caller, so it owns a separate deploy count.
         if self.deployment:
             self.deployment.track_continuation()
@@ -1344,29 +1388,49 @@ class RoomRuntime:
                 await self.publish_status()
                 if create:
                     path = await asyncio.to_thread(project_registry.create_repository, path)
-                selected = project_registry.repository_plan(self, path, action)
+                if action == 'relocate':
+                    from zerocollab.storage import repository_recovery
+                    current = project_registry.repositories(self)
+                    target = next(r for r in current if r['key'] == transition['key'])
+                    if any(r['key'] != target['key'] and project_registry._same_path(r['path'], path) for r in current):
+                        raise ValueError('That folder is already attached to this project')
+                    await asyncio.to_thread(repository_recovery.check_links, self, target, path, reconnect=True)
+                    selected = [{**r, 'path': str(path)} if r['key'] == target['key'] else r for r in current]
+                else:
+                    selected = project_registry.repository_plan(self, path, action)
                 if action == 'remove':
-                    self.project_room.check_repository_removal(project_registry.repository_key(path))
-                names = list(self.states)
+                    self.project_room.check_repository_removal(transition['key'])
+                recovering = bool(getattr(self, 'repository_issues', {}))
+                if recovering:
+                    from zerocollab.storage import repository_recovery
+                    issues = await asyncio.to_thread(repository_recovery.issues, self, selected)
+                    if action == 'relocate' and transition['key'] in issues:
+                        raise ValueError(issues[transition['key']])
+                else:
+                    issues = {}
+                names = [n for n, state in self.states.items() if not state.get('desktop_unavailable')]
                 def prepare():
                     return {name: self.repository_workspaces(selected, name) for name in names}
-                workspaces = await asyncio.to_thread(prepare)
+                workspaces = {} if issues else await asyncio.to_thread(prepare)
                 if transition.get('cancel'):
                     raise ValueError('Repository change cancelled; current repository kept')
                 project_registry.check_unowned(self, path, self.identity)
                 if action == 'remove':
-                    self.project_room.check_repository_removal(project_registry.repository_key(path))
+                    self.project_room.check_repository_removal(transition['key'])
                 # One durable project record is the commit point. No await between it
                 # and publication, and startup uses this record if workspace.json lags.
                 primary = Path(next(r['path'] for r in selected if r['primary']))
                 project_registry.commit_repository(self, primary, workspaces, selected)
                 self.project = primary
+                self.repository_issues = issues
                 for name, workspace in workspaces.items():
                     self.states[name].update(workspace)
                 try:
                     self.save_project()
                 except OSError:
                     LOGGER.exception('Repository committed; workspace summary will recover from project record')
+                if recovering and not issues:
+                    await self.refresh()
             return project_registry.summarize(self, project_registry.active_folder(self))
         finally:
             self.repository_transition = None
@@ -1537,6 +1601,11 @@ class RoomRuntime:
             if path in old_sandboxes and (path / 'README.md').is_file() and (path / 'README.md').read_text('utf-8').strip() == '# Shared project sandbox\n\nA disposable project for trying the AI room.':
                 # Retire the automatic demo selection, preserving its files and worktrees.
                 project = None
+        if project and identity is None:
+            # Older workspace.json files used the path hash and did not save an identity.
+            previous = project_registry.identity_for(self, project)
+            if (self.data / 'projects' / previous).is_dir():
+                identity = previous
         project_registry.migrate_sessions(self)
         self.setup_project(project, identity)
         for name in saved.get('paused_agents', []):
@@ -1571,10 +1640,13 @@ class RoomRuntime:
             # Desktop serves the saved Stopped room before slow CLI connection checks.
             # The host owns the refresh task and keeps turn admission held until it ends.
             for state in self.states.values():
-                if not state.get('desktop_unavailable'):
+                if not state.get('desktop_unavailable') and not self.repository_issues:
                     state.update(state='blocked', detail='Checking provider connection...')
 
     async def refresh(self):
+        if getattr(self, 'repository_issues', {}):
+            await self.publish_status()
+            return
         if self.deployment and (self.deployment.rehearsal or self.deployment.reload()['writes'] == 'blocked'):
             self.deploy_refresh_pending = not self.deployment.rehearsal
             for state in self.states.values():
@@ -1739,6 +1811,7 @@ class RoomRuntime:
         return (not getattr(getattr(self, 'handover', None), 'held', False)
                 and not getattr(self, 'handover_fault', None)
                 and not getattr(self, 'repository_transition', None)
+                and not getattr(self, 'repository_issues', {})
                 and not getattr(self, 'manual_stop_pending', False)
                 and (not self.deployment or self.deployment.admission_open())
                 and not getattr(self, 'deploy_refresh_pending', False)
@@ -1966,7 +2039,9 @@ class RoomRuntime:
         return budget
 
     async def worker(self, name):
-        while True:
+        # run_turn may consume cancellation to record an interrupted turn.
+        # Only worker cancellation ends this loop, never a single stopped turn.
+        while not asyncio.current_task().cancelling():
             # Keep pending work in the queue after provider failure. Refresh can
             # recover the provider; explicit Stop still drains the queue.
             while self.states[name]['state'] in ('blocked', 'login_required'):
@@ -2959,8 +3034,13 @@ class RoomRuntime:
                             if name not in FILE_TOOLS:
                                 raise ValueError("Tool is disabled")
                             root, file_params = file_tool_target(run.worktree, self.states[run.name].get('repositories', {}), params)
-                            if await run.approval(name, params, f"Bonsai file action · applies only to {root}"):
-                                result = execute_file_tool(root, name, file_params)
+                            if await run.approval(name, params, f"Project file action · applies only to {root}"):
+                                # Disk scans must not stall steering, live updates or other providers.
+                                # Writes stay ordered with project changes and Stop.
+                                if name in ('read_file', 'grep_search', 'file_glob_search'):
+                                    result = await asyncio.to_thread(execute_file_tool, root, name, file_params)
+                                else:
+                                    result = execute_file_tool(root, name, file_params)
                                 await run.tool_event(name, {"result": result[:4000]}, "completed")
                                 executed.append(name)
                     except (ValueError, OSError) as exc:
@@ -3923,6 +4003,20 @@ def install(host):
     async def tasks(request: Request):
         try:
             body = runtime.profiles.recipient_arguments(await request.json())
+            # The native board binds actions to the displayed workspace and row.
+            # A queued click must never land on the next project, even if ids match.
+            if 'native_view' in body:
+                view = body.pop('native_view')
+                if (not isinstance(view, dict) or not view.get('project_id')
+                        or view['project_id'] != runtime.identity
+                        or view.get('stream_id') != runtime.board_push.stream_id
+                        or view.get('rev') != runtime.board_push.rev):
+                    raise ValueError('The board changed. Refresh before submitting.')
+                if body.get('action') != 'create':
+                    current = next((row for row in runtime.project_room.state['tasks']
+                                    if row['id'] == body.get('task_id')), None)
+                    if not current or current.get('updated') != view.get('updated'):
+                        raise ValueError('The task changed. Open its latest revision.')
             start = body.pop('start', False)
             channel = body.pop('channel', '') or runtime.default_channel()
             if start and not runtime.owns_channel(channel):

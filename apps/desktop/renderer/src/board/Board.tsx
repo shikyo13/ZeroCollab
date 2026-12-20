@@ -11,7 +11,7 @@ import { BoardToolbar } from './BoardToolbar';
 import { CoordinationView, isOpenFollowup, isOpenReview } from './Coordination';
 import { Lane } from './Lane';
 import { ActivitySections } from './ActivitySections';
-import { ACTIVITY_GROUPS, taskActivity } from './activity';
+import { indexBoard, taskActivity } from './activity';
 import { buildLanes, visibleTasks, type TaskFilters } from './lanes';
 import { NewTaskForm } from './NewTaskForm';
 import { LimitsPanel, MemoryPanel, SpecPanel } from './ProjectPanels';
@@ -105,34 +105,36 @@ export default function Board() {
   useReconcileRuns(runs);
   const placement = useMemo(() => placeFollow(follow, project?.tasks ?? []), [follow, project]);
 
+  const index = useMemo(() => project ? indexBoard(project) : undefined, [project]);
   const facts = useMemo(() => {
     const map = new Map<string, TaskFacts>();
-    if (!project) return map;
-    const byId = new Map(project.tasks.map(t => [t.id, t]));
+    if (!project || !index || groupBy === 'activity') return map;
+    const byId = index.tasks;
     const active = new Set(runs.map(r => r.agent));
     for (const task of project.tasks) {
       map.set(task.id, {
         stale: isStale(task, now, project.stale_seconds),
         blockedBy: (task.depends_on ?? []).map(id => byId.get(id)).filter((t): t is Task => !!t && t.status !== 'done'),
-        openReviews: (project.reviews ?? []).filter(r => r.task_id === task.id && isOpenReview(r)),
-        openFollowups: (project.followups ?? []).filter(f => f.task_id === task.id && isOpenFollowup(f)),
+        openReviews: (index.taskReviews.get(task.id) ?? []).filter(isOpenReview),
+        openFollowups: (index.taskFollowups.get(task.id) ?? []).filter(isOpenFollowup),
         ownerActive: !!task.owner && active.has(task.owner),
         changed: changed.has(task.id),
-        wait: waitInfo(task, project),
+        wait: waitInfo(task, project, index),
         previewColor: follow.following && previewItems.some(item => item.task === task.id) ? agents[task.owner]?.color || 'var(--accent)' : undefined,
       });
     }
     return map;
-  }, [project, now, runs, changed, previewItems, follow.following, agents]);
+  }, [project, index, groupBy, now, runs, changed, previewItems, follow.following, agents]);
 
   const lanes = useMemo(
-    () => (project ? buildLanes(project.tasks, filters, groupBy, sortBy, agents) : []),
+    () => (project && groupBy !== 'activity' ? buildLanes(project.tasks, filters, groupBy, sortBy, agents) : []),
     [project, filters, groupBy, sortBy, agents],
   );
 
-  const activity = useMemo(() => new Map((project?.tasks ?? []).map(task =>
-    [task.id, taskActivity(task, project!, agents)])), [project, agents]);
-  const filteredTasks = useMemo(() => visibleTasks(project?.tasks ?? [], filters, sortBy), [project, filters, sortBy]);
+  const filteredTasks = useMemo(() => groupBy === 'activity'
+    ? visibleTasks(project?.tasks ?? [], filters, sortBy) : [], [project, filters, sortBy, groupBy]);
+  const activity = useMemo(() => new Map(filteredTasks.map(task =>
+    [task.id, taskActivity(task, project!, agents, index)])), [project, agents, filteredTasks, index]);
 
   if (!project) {
     return (
@@ -142,7 +144,7 @@ export default function Board() {
     );
   }
 
-  const selectedTask = selected ? project.tasks.find(t => t.id === selected) : undefined;
+  const selectedTask = selected ? index?.tasks.get(selected) : undefined;
   const active = project.tasks.filter(t => t.status !== 'done').length;
   const unfinished = (groupBy === 'activity' ? filteredTasks : project.tasks).filter(t => t.status !== 'done').length;
   const openCoordination =
@@ -221,9 +223,6 @@ export default function Board() {
             creating={creating}
             onToggleCreate={() => setCreating(v => !v)}
           />
-          {groupBy === 'activity' && <ul className="bd-activity-counts" aria-label="Activity group counts">
-            {ACTIVITY_GROUPS.map(([key, title]) => <li key={key}>{title}: {filteredTasks.filter(task => activity.get(task.id)?.group === key).length}</li>)}
-          </ul>}
           {creating && (
             <section className="bd-panel" aria-label="New task">
               <NewTaskForm
@@ -251,7 +250,7 @@ export default function Board() {
               </button>
             </div>
           )}
-          {project.tasks.length > 0 && !lanes.length && (
+          {project.tasks.length > 0 && !(groupBy === 'activity' ? filteredTasks.length : lanes.length) && (
             <div className="bd-panel bd-empty-state">
               <p>No tasks match these filters.</p>
               <button type="button" className="bd-btn" onClick={() => setFilters(NO_FILTERS)}>
@@ -263,7 +262,7 @@ export default function Board() {
           <div ref={mediaRef} className={`bd-media-layout${previewCount && follow.following ? ' has-previews' : ''}${mediaWidth < 1180 ? ' is-media-sheet' : ''}`}>
           <div className="bd-media-board">
           {project.tasks.length > 0 && (groupBy === 'activity'
-            ? <ActivitySections tasks={filteredTasks} activity={activity} showAllDone={showAllDone} onToggleDone={() => setShowAllDone(v => !v)} facts={facts} agents={agents} now={now}
+            ? <ActivitySections tasks={filteredTasks} activity={activity} showAllDone={showAllDone} onToggleDone={() => setShowAllDone(v => !v)} agents={agents}
                 filterKey={filters.query || filters.owner || filters.label ? JSON.stringify(filters) : ''}
                 selected={selected} onOpen={id => setSelected(cur => cur === id ? null : id)}
                 follows={follow.following ? placement.cards : undefined} />

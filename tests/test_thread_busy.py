@@ -24,28 +24,65 @@ class FakeAppServer:
         if 'id' not in msg:
             return
         self.methods.append(msg['method'])
+        self.params[msg['method']] = msg['params']
         if msg['method'] == self.busy_on:
             reply = {'id': msg['id'], 'error': {'code': -32600, 'message': BUSY}}
+        elif msg['method'] == 'project/create':
+            reply = {'id': msg['id'], 'result': {'project': {'id': 'zc'}}}
         else:
             reply = {'id': msg['id'], 'result': {'thread': {'id': 'new'}, 'turn': {'id': 't1'}}}
         self.stdout.feed_data((json.dumps(reply) + '\n').encode())
 
 
 class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
-    async def codex(self, busy_on, previous):
-        server = FakeAppServer(busy_on)
+    async def codex(self, busy_on, previous, temporary=False):
+        server = self.server = FakeAppServer(busy_on)
+        server.params = {}
 
         async def spawn(run, *args, **kwargs):
             run.process = server
             return server
         run = SimpleNamespace(previous_session=previous, automatic_tool_approvals=True, worktree='.', instructions='',
                               settings={'model': '', 'effort': ''}, manager=SimpleNamespace(cfg={'agents': {'a': {}}}),
-                              name='a', report_permissions=AsyncMock(), report_settings=AsyncMock())
+                              name='a', channel='math', temporary_codex=temporary,
+                              report_permissions=AsyncMock(), report_settings=AsyncMock())
+        run.manager.channel_title = lambda channel: '#math'
+        run.manager.project = None
+        run.manager.activity_note = AsyncMock()
         with patch.object(native, 'spawn', spawn), patch.object(native, 'room_server', return_value={'command': 'x', 'args': []}), \
              patch.object(native, 'local_setup', return_value=None), patch.object(native, 'room_environment', return_value={}), \
              patch.object(native, 'relay_setup', return_value=({}, [])), patch.object(native, 'command', return_value=['codex']):
             await native.codex(run, 'prompt')
         return server
+
+    async def test_new_room_thread_gets_a_project_and_title_before_the_first_prompt(self):
+        keys = set()
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await self.codex('turn/start', {})
+            params = self.server.params
+            keys.add(params['project/create']['idempotencyKey'])
+            self.assertEqual(params['project/create']['name'], 'ZeroCollab')
+            self.assertEqual(params['project/create']['roots'], [])
+            self.assertEqual(params['thread/start']['projectId'], 'zc')
+            self.assertFalse(params['thread/start']['ephemeral'])
+            self.assertEqual(params['thread/start']['cwd'], '.')
+            self.assertEqual(params['thread/name/set'], {'threadId': 'new', 'name': 'ZeroCollab · #math · @a'})
+            self.assertLess(self.server.methods.index('thread/name/set'), self.server.methods.index('turn/start'))
+        self.assertEqual(len(keys), 1)
+
+    async def test_test_room_has_no_persisted_thread_and_resume_keeps_its_title(self):
+        for temporary in (True, False):
+            with self.assertRaises(RuntimeError):
+                await self.codex('turn/start', {} if temporary else {'id': 'old'}, temporary)
+            params = self.server.params
+            self.assertNotIn('project/create', params)
+            self.assertNotIn('thread/name/set', params)
+            if temporary:
+                self.assertTrue(params['thread/start']['ephemeral'])
+                self.assertNotIn('projectId', params['thread/start'])
+            else:
+                self.assertEqual(params['thread/resume']['threadId'], 'old')
 
     async def test_resume_refused_by_another_writer_raises_thread_busy(self):
         for busy_on in ('thread/resume', 'turn/start'):
@@ -86,6 +123,7 @@ class RoomRecoveryTests(unittest.IsolatedAsyncioTestCase):
         run.name = 'a'
         run.focus_history, run.focus_seed, run.receipts = [], None, set()
         run.created_at, run.first_output_at, run.progress = 0, None, {}
+        run.started_at, run.entry, run.file_changes = 0, {'requests': []}, 0
         run.finish_message, run.publish_last = AsyncMock(), AsyncMock()
         run.steering.close = AsyncMock()
         prompts = []

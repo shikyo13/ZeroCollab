@@ -70,7 +70,7 @@ class DecisionFlow:
         changed = False
         for d in self.items:
             if d['stage'] in OPEN and not d.get('interrupted'):
-                self.pause(d, 'Interrupted by a restart or project change.')
+                self.pause(d, 'Interrupted by a restart or project change.', recovery=True)
                 changed = True
         if changed:
             self.save()
@@ -127,10 +127,11 @@ class DecisionFlow:
         return bool(d and not d.get('interrupted') and token == self.token(d))
 
     def here(self, d, stage=None):
-        """Contributions for the open stage at the current revision and epoch."""
+        """Keep saved answers through a technical restart, without revalidating any old turn token."""
         stage = stage or d['stage']
-        return [c for c in d['contributions'] if c['stage'] == stage
-                and c['revision'] == d['revision'] and c['epoch'] == d['epoch']]
+        retained = set(d.get('retained_ids', ()))
+        return [c for c in d['contributions'] if c['stage'] == stage and c['revision'] == d['revision']
+                and (c['epoch'] == d['epoch'] or c['id'] in retained)]
 
     def proposal(self, d):
         return next((c for c in reversed(d['contributions'])
@@ -152,8 +153,8 @@ class DecisionFlow:
         current = self.proposal(d)
         if not current:
             return []
-        return [c for c in d['contributions'] if c['kind'] == 'verdict' and c.get('proposal_id') == current['id']
-                and c['epoch'] == d['epoch']]
+        return [c for c in self.here(d, 'verdicts')
+                if c['kind'] == 'verdict' and c.get('proposal_id') == current['id']]
 
     def outcome(self, d):
         votes = {c['author']: c['verdict'] for c in self.verdicts(d)}
@@ -339,6 +340,25 @@ class DecisionFlow:
                 body += '\n' + '\n'.join(lines)
         return head + body + '\nQuestion preview: ' + d['question'][:500]
 
+    def queue_reason(self, name, channel):
+        # Only expose a known recovery action. Provider errors and private prompts
+        # do not belong in a shared decision record.
+        state = self.runtime.states.get(name)
+        if state is None:
+            return 'Participant unavailable. Check the project team before retrying.'
+        if getattr(self.runtime, 'paused', False):
+            return 'Resume the room, then retry.'
+        if hasattr(self.runtime, 'owns_channel') and not self.runtime.owns_channel(channel):
+            return 'This discussion chat is unavailable in the current project.'
+        if isinstance(state, dict):
+            if state.get('paused'):
+                return 'Resume this agent, then retry.'
+            if state.get('state') == 'login_required':
+                return 'Sign in under Team > Providers and refresh connections, then retry.'
+            if state.get('state') == 'blocked':
+                return 'Check this agent’s blocker under Team, then retry.'
+        return 'Request was not queued. Check team availability and retry.'
+
     def queue(self, d, names=None):
         names = self.owed(d) if names is None else names
         turns = d.setdefault('turns', {})
@@ -347,7 +367,7 @@ class DecisionFlow:
                 name, d['channel'], prompt=self.prompt(d, name), chain=d['chain'],
                 routing={'human': False, 'decision': self.token(d)})
             turns[name] = {'state': 'queued' if queued else 'no_response', 'time': time.time(),
-                           **({} if queued else {'detail': 'Could not be queued: the agent is stopped, blocked or busy.'})}
+                           **({} if queued else {'detail': self.queue_reason(name, d['channel'])})}
         self.arm(d)
 
     def enter(self, d, stage):
@@ -557,10 +577,15 @@ class DecisionFlow:
         if d['stage'] in OPEN and not d.get('interrupted') and not self.owed(d):
             self.advance(d)
 
-    def pause(self, d, reason, message_id=None):
-        # Submissions already made in the open stage stay visible but no longer count: Continue
-        # re-queues everyone at the new epoch with the new direction in context.
-        d.setdefault('superseded', []).extend(c['id'] for c in self.here(d) if c['kind'] != 'missing')
+    def pause(self, d, reason, message_id=None, *, recovery=False):
+        # Never replay a completed position, critique or vote just because the process restarted.
+        # Retain its original ID and epoch for attribution. A changed question invalidates it.
+        ids = [c['id'] for c in self.here(d) if c['kind'] != 'missing']
+        if recovery:
+            d['retained_ids'] = ids
+        else:
+            d.pop('retained_ids', None)
+            d.setdefault('superseded', []).extend(ids)
         d['epoch'] += 1
         d['interrupted'] = reason
         if message_id is not None:
@@ -703,7 +728,7 @@ class DecisionFlow:
         d = self.dedicated(channel)  # an in-place decision is reopened by its lead, never by every message
         if not d:
             return False
-        if d['stage'] in OPEN and not d.get('interrupted'):
+        if d['stage'] in OPEN and (not d.get('interrupted') or 'retained_ids' in d):
             self.pause(d, 'New direction from you.', message_id)
             self.save()
             self.publish_soon(d)
@@ -871,6 +896,7 @@ class DecisionFlow:
         d['round'] = d.get('round', 1) + 1
         d['revision'] += 1
         d['epoch'] += 1
+        d.pop('retained_ids', None)
         d.update(interrupted='', return_question='', turns={})
         self.runtime.host.store.add('system', f'Team decision {d["id"]}: round {d["round"]} started by {actor}. {reason}',
                                     channel=d['channel'], metadata={'no_route': True, 'decision': d['id']})
@@ -912,10 +938,17 @@ class DecisionFlow:
             d.update(stage='stopped', turns={})
             self.arm(d)
         elif action == 'continue':
-            d.update(interrupted='', turns={}, chain=self.runtime.project_room.new_chain(d['channel']))
+            if self.runtime.paused:
+                raise ValueError('Resume the room before continuing a discussion')
+            room = self.runtime.project_room
+            # Keep the existing stage budget on recovery. New human direction starts a new chain.
+            if 'retained_ids' not in d or d.get('chain') not in room.chains:
+                d['chain'] = room.new_chain(d['channel'])
+            d.update(interrupted='', turns={})
             if stage == 'positions':
                 # Chat from the paused round stays hidden too, until positions close.
-                d.setdefault('position_chains', []).append(d['chain'])
+                if d['chain'] not in d.setdefault('position_chains', []):
+                    d['position_chains'].append(d['chain'])
                 d.setdefault('chain_rounds', {})[d['chain']] = d.get('round', 1)
             self.queue(d)
         elif action == 'retry':

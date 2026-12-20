@@ -100,13 +100,91 @@ function updateSendButton() {
     if (!input) return;
     const hasContent = input.value.trim().length > 0 || pendingAttachments.length > 0;
     const uploading = [...composerUploads.values()].some(job => job.channel === activeChannel && job.state === 'uploading');
-    document.getElementById('send').disabled = uploading;
-    group?.setAttribute('aria-busy', String(uploading));
-    group?.classList.toggle('inactive', !hasContent);
+    const send = composerSends.get(activeChannel);
+    const waiting = send?.state === 'waiting';
+    const button = document.getElementById('send');
+    button.disabled = uploading || waiting;
+    button.textContent = waiting ? 'Sending…' : send?.state === 'uncertain' ? 'Retry previous send' : 'Send';
+    document.getElementById('composer-delivery').textContent = send?.notice || '';
+    group?.setAttribute('aria-busy', String(uploading || waiting));
+    group?.classList.toggle('inactive', !hasContent && send?.state !== 'uncertain');
 }
+
+// Keep the submitted payload until the room acknowledges it, including across reconnects.
+const composerSends = new Map();
+
+function transmitDraft(send) {
+    const channel = send.payload.channel;
+    const sent = sendServerEvent(send.payload);
+    clearTimeout(send.timer);
+    if (sent) {
+        send.state = 'waiting';
+        send.notice = 'Waiting for the room to accept your message.';
+        send.timer = setTimeout(() => markSendUncertain(send), CONFIG.connectionTimeoutMs);
+    } else if (send.state !== 'uncertain') {
+        send.state = 'offline';
+        send.notice = 'Could not send. Your draft is here. Retry when connected.';
+    }
+    composerSends.set(channel, send);
+    updateSendButton();
+}
+
+function markSendUncertain(send) {
+    if (send.state !== 'waiting') return;
+    clearTimeout(send.timer);
+    send.state = 'uncertain';
+    send.notice = 'Delivery is unconfirmed. Retry the previous send to check it safely.';
+    if (activeChannel === send.payload.channel) updateSendButton();
+}
+
+Hub.on('chat_connection', ({state}) => {
+    if (state !== 'connected') {
+        for (const send of composerSends.values()) markSendUncertain(send);
+    }
+});
+
+Hub.on('message_result', event => {
+    const send = [...composerSends.values()].find(item => item.payload?.request_id === event.request_id);
+    if (!send) return;
+    clearTimeout(send.timer);
+    const channel = send.payload.channel;
+    const active = channel === activeChannel;
+    if (event.status === 'rejected') {
+        send.state = 'rejected';
+        send.notice = (event.text || 'The room rejected the message.') + ' Your draft is here. Retry when ready.';
+    } else if (event.status === 'accepted') {
+        const input = document.getElementById('input');
+        const draft = active ? {text: input.value, attachments: pendingAttachments, reply: replyingTo} : sessionDrafts.get(channel);
+        // Clearing only the unchanged snapshot also protects replies, images and edits in another chat.
+        const links = composerLinks.get(channel);
+        const matches = draft && draft.text === send.text && draft.reply === send.reply && links === send.links &&
+            draft.attachments.length === send.attachments.length &&
+            draft.attachments.every((item, i) => item === send.attachments[i]);
+        composerSends.delete(channel);
+        if (matches) {
+            composerLinks.delete(channel);
+            sessionDrafts.delete(channel);
+            if (active) {
+                resetComposerInput(input);
+                restartVoiceAfterEdit();
+                clearAttachments();
+                cancelReply();
+            }
+        } else {
+            composerSends.set(channel, {state: 'edited', notice: 'Previous message accepted. Your edited draft is here.'});
+        }
+    }
+    if (active) updateSendButton();
+});
 
 function sendMessage() {
     if (window.chatSessionReadonly?.(activeChannel)) return;
+    const previous = composerSends.get(activeChannel);
+    if (previous?.state === 'waiting') return;
+    if (previous?.state === 'uncertain') {
+        transmitDraft(previous);
+        return;
+    }
     if ([...composerUploads.values()].some(job => job.channel === activeChannel && job.state === 'uploading')) return;
     const input = document.getElementById('input');
     let text = input.value.trim();
@@ -164,14 +242,11 @@ function sendMessage() {
         payload.reply_to = replyingTo.id;
     }
 
-    sendServerEvent(payload);
-    composerLinks.delete(activeChannel);
-
-    resetComposerInput(input);
-    restartVoiceAfterEdit();
-    clearAttachments();
-    cancelReply();
-    updateSendButton();
+    const signature = JSON.stringify(payload);
+    payload.request_id = previous?.signature === signature ? previous.payload.request_id :
+        Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    transmitDraft({payload, signature, text: input.value, attachments: [...pendingAttachments], reply: replyingTo,
+        links: composerLinks.get(activeChannel)});
     input.focus();
 }
 

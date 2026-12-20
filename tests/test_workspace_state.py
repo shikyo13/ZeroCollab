@@ -82,7 +82,7 @@ class RepositoryChangeTests(unittest.IsolatedAsyncioTestCase):
         r.profile_lock = asyncio.Lock()
         r.save_project, r.publish_soon = Mock(), Mock()
         r.publish_status = AsyncMock()
-        r.repository_workspace = Mock(side_effect=lambda p, n: {'worktree': str(p / n), 'branch': 'new', 'workspace_kind': 'repository'})
+        r.repository_workspace = Mock(side_effect=lambda p, n, key: {'worktree': str(p / n), 'branch': 'new', 'workspace_kind': 'repository'})
         self.r = r
         self.target = self.root / 'new'
         self.enterContext(patch('zerocollab.storage.project_registry.repository_root', side_effect=lambda p: Path(p)))
@@ -127,7 +127,7 @@ class RepositoryChangeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_during_prepare_keeps_admission_until_worker_finishes(self):
         entered, release = threading.Event(), threading.Event()
-        def prepare(path, name):
+        def prepare(path, name, key):
             entered.set()
             release.wait(3)
             return {'worktree': str(path / name), 'branch': 'new', 'workspace_kind': 'repository'}
@@ -318,6 +318,62 @@ class RepositoryChangeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RepositoryWorktreeTests(unittest.TestCase):
+    def test_reconnect_two_moved_repositories_keeps_the_reserved_dirty_worktrees(self):
+        from zerocollab.storage import repository_recovery
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            r = RoomRuntime.__new__(RoomRuntime)
+            r.data, r.identity = root / 'data', 'aaaaaaaa'
+            folder = r.data / 'projects' / r.identity
+            folder.mkdir(parents=True)
+            repos = []
+            trees = {}
+            for name in ('app', 'library', 'unrelated'):
+                path = root / name
+                path.mkdir()
+                git(path, 'init')
+                git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'initial')
+                if name == 'unrelated':
+                    continue
+                key = project_registry.repository_key(path)
+                repos.append({'key': key, 'path': str(path), 'primary': name == 'app'})
+                tree = Path(r.repository_workspace(path, 'developer')['worktree'])
+                (tree / 'only-copy.txt').write_text(name)
+                trees[key] = tree
+            r.project = Path(repos[0]['path'])
+            project_registry._save_record(folder, {'path': str(r.project), 'repositories': repos})
+            r.project_room = ProjectRoom(r)
+            r.project_room.use_project(r.identity)
+            task = {'repository_key': repos[0]['key']}
+            for repo in repos:
+                path = Path(repo['path'])
+                path.rename(root / ('moved-' + path.name))
+            self.assertEqual(set(repository_recovery.issues(r, repos)), set(trees))
+            r.repository_issues = repository_recovery.issues(r, repos)
+            r.deployment = None
+            self.assertFalse(r.turn_admission_open())
+            with self.assertRaisesRegex(ValueError, 'does not own'):
+                repository_recovery.check_links(r, repos[0], root / 'unrelated', reconnect=True)
+            r.states = {}
+            for index, repo in enumerate(repos):
+                candidate = root / ('moved-' + Path(repo['path']).name)
+                repository_recovery.check_links(r, repo, candidate, reconnect=True)
+                repos[index] = {**repo, 'path': str(candidate)}
+                r.repository_issues = repository_recovery.issues(r, repos)
+                self.assertEqual(r.turn_admission_open(), index == 1)
+            primary = Path(repos[0]['path'])
+            workspaces = {'developer': r.repository_workspaces(repos, 'developer')}
+            project_registry.commit_repository(r, primary, workspaces, repos)
+            r.project = primary
+            self.assertEqual(project_registry.repositories(r), repos)
+            self.assertEqual(r.project_room.primary_repository_key(), task['repository_key'])
+            self.assertEqual(r.project_room.task_repository_key(task), task['repository_key'])
+            for repo in repos:
+                key = repo['key']
+                self.assertEqual(Path(workspaces['developer']['repositories'][key]['worktree']), trees[key])
+                self.assertIn('?? only-copy.txt', git(trees[key], 'status', '--short'))
+                self.assertEqual((trees[key] / 'only-copy.txt').read_text(), Path(repo['path']).name.removeprefix('moved-'))
+
     def test_repository_identity_preserves_legacy_and_uncommitted_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

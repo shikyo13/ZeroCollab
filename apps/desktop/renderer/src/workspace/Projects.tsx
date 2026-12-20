@@ -84,7 +84,7 @@ function SwitchButton({ project, onSwitched, label = 'Switch to this project' }:
   const { run, busy, error } = useAction();
   useEffect(() => setConfirming(false), [project.id]);
   if (project.archived) return <p className="bd-attention">Restore this archived project before switching to it.</p>;
-  if (!project.available && !project.conversation) return <p className="bd-attention">{project.path ? 'This repository folder no longer exists, so it cannot be attached.' : 'The repository path for this project could not be recovered. Attach the repository by its path below.'}</p>;
+  if (!project.available && !project.path) return <p className="bd-attention">The original repository path could not be recovered. Saved conversations and the board are available here.</p>;
   const busyRoom = roomIsBusy(state);
   const go = async () => { if (await run(() => switchProject(project.id, state))) onSwitched(); };
   return <div className="pj-switch">
@@ -94,7 +94,7 @@ function SwitchButton({ project, onSwitched, label = 'Switch to this project' }:
         <button className="bd-btn bd-btn-primary" disabled={busy} onClick={() => void go()}>{busy ? 'Switching…' : 'Stop agents and switch'}</button>
         <button className="bd-btn bd-btn-quiet" disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
       </>
-      : <button className="bd-btn bd-btn-primary" disabled={busy} onClick={() => busyRoom ? setConfirming(true) : void go()}>{busy ? 'Switching…' : label}</button>}
+      : <button className="bd-btn bd-btn-primary" disabled={busy} onClick={() => busyRoom ? setConfirming(true) : void go()}>{busy ? 'Switching…' : !project.available ? 'Open for repair' : label}</button>}
     <ErrorText message={error} />
   </div>;
 }
@@ -146,7 +146,7 @@ function Detail({ id, onRenamed, navigate, browseHistory }: { id: string; onRena
           <button className="bd-btn" onClick={() => navigate('team')}>Open team</button>
           <button className="bd-btn" onClick={() => navigate('chat')}>Open chat</button>
         </div>
-        : <SwitchButton project={detail} onSwitched={() => { onRenamed(); navigate('board'); }} />}
+        : <SwitchButton project={detail} onSwitched={() => { onRenamed(); if (detail.available) navigate('board'); else void load(); }} />}
       {detail.goal && <p className="pj-goal"><strong>Goal · {detail.goal.status}</strong> {detail.goal.text} <span className="bd-muted">lead @{detail.goal.owner}</span></p>}
     </div>
 

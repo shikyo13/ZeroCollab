@@ -222,8 +222,8 @@ def switch_target(runtime, identity):
     if record(folder).get('archived'):
         raise ValueError('This project is archived; restore it before opening it')
     path = path_of(runtime, folder)
-    if not _available(folder, record(folder), path):
-        raise ValueError("This project's repository folder no longer exists or could not be recovered")
+    if not path and not _available(folder, record(folder), path):
+        raise ValueError("This project's original repository path could not be recovered")
     return path
 
 
@@ -447,18 +447,20 @@ def repositories(runtime, folder=None):
         return []
     value = record(folder)
     primary = path_of(runtime, folder)
-    paths = [primary] if primary else []
-    paths += [item['path'] for item in value.get('repositories', []) if item.get('path')]
-    result = {}
-    for path in paths:
-        key = repository_key(path)
-        result.setdefault(key, {'key': key, 'path': path, 'primary': _same_path(path, primary)})
-    return list(result.values())
+    rows = [{'key': item.get('key') or repository_key(item['path']), 'path': item['path'],
+             'primary': _same_path(item['path'], primary)}
+            for item in value.get('repositories', []) if item.get('path')]
+    if primary and not any(r['primary'] for r in rows):
+        rows.insert(0, {'key': repository_key(primary), 'path': primary, 'primary': True})
+    return sorted(rows, key=lambda row: not row['primary'])
 
 
 def repository_plan(runtime, path, action):
     current = repositories(runtime)
-    key = repository_key(path)
+    key = next((r['key'] for r in current if _same_path(r['path'], path)), None)
+    if not key:
+        history = record(active_folder(runtime)).get('repository_history', [])
+        key = next((r['key'] for r in reversed(history) if r.get('key') and _same_path(r['path'], path)), None) or repository_key(path)
     if action == 'remove':
         target = next((r for r in current if r['key'] == key), None)
         if not target or target['primary']:
@@ -468,7 +470,7 @@ def repository_plan(runtime, path, action):
         current = [r for r in current if not r['primary'] or r['key'] == key]
     if not any(r['key'] == key for r in current):
         current.append({'key': key, 'path': str(path), 'primary': False})
-    primary = key if action in ('replace', 'primary') or not runtime.project else repository_key(runtime.project)
+    primary = key if action in ('replace', 'primary') or not runtime.project else next(r['key'] for r in current if r['primary'])
     return [{**r, 'primary': r['key'] == primary} for r in current]
 
 
@@ -481,23 +483,29 @@ def commit_repository(runtime, path, workspaces, selected=None):
     selected = selected or [{'key': repository_key(path), 'path': str(path), 'primary': True}]
     # Bind reservations made before first attachment at the same durable commit
     # as the repository selection, without a second coordination.json write.
-    value.setdefault('initial_repository_key', repository_key(runtime.project or path))
-    for old in repositories(runtime):
+    current = repositories(runtime)
+    initial = next((r['key'] for r in current if r['primary']), selected[0]['key'])
+    value.setdefault('initial_repository_key', initial)
+    for old in current:
         item = next((item for item in history if _same_path(item.get('path'), old['path']) and item.get('detached') is None), None)
         if item is None:
-            item = {'path': old['path'], 'attached': None, 'detached': None}
+            item = {'key': old['key'], 'path': old['path'], 'attached': None, 'detached': None}
             history.append(item)
         roots = {n: (s.get('repositories', {}).get(old['key']) or (s if old['primary'] else {})).get('worktree')
                  for n, s in runtime.states.items()}
-        item['worktrees'] = {n: root for n, root in roots.items() if root}
-    keys = {r['key'] for r in selected}
+        item.setdefault('worktrees', {}).update({n: root for n, root in roots.items() if root})
+    paths = {r['key']: r['path'] for r in selected}
     for item in history:
-        item['key'] = repository_key(item['path'])
-        if item.get('detached') is None and item['key'] not in keys:
+        item.setdefault('key', repository_key(item['path']))
+        if item.get('detached') is None and item['path'] != paths.get(item['key']):
             item['detached'] = now
     for repo in selected:
         if not any(item['key'] == repo['key'] and item.get('detached') is None for item in history):
             roots = {n: (s.get('repositories', {}).get(repo['key']) or s)['worktree'] for n, s in workspaces.items()}
+            for previous in reversed(history):
+                if previous['key'] == repo['key']:
+                    roots = {**previous.get('worktrees', {}), **roots}
+                    break
             history.append({'key': repo['key'], 'path': repo['path'], 'attached': now,
                             'detached': None, 'by': 'user', 'worktrees': roots})
     value.update(path=str(path), repository_history=history, repositories=selected)
@@ -642,7 +650,13 @@ def summarize(runtime, folder):
     updated = max(times, default=0) or max((p.stat().st_mtime for p in folder.iterdir()), default=0)
     chats = [{'id': s['id'], 'title': s.get('title') or s['id'], 'readonly': False} for s in open_sessions(folder)]
     ids = [c['id'] for c in chats]
-    available = _available(folder, value, path)
+    repos = repositories(runtime, folder)
+    issues = getattr(runtime, 'repository_issues', {}) if active else {}
+    for repo in repos:
+        issue = issues.get(repo['key']) or ('' if (Path(repo['path']) / '.git').exists() else 'Repository folder is unavailable.')
+        if issue:
+            repo['issue'] = issue
+    available = _available(folder, value, path) and not any(r.get('issue') for r in repos)
     return {'id': identity, 'name': _name(folder, value, path), 'path': path, 'active': active,
             'conversation': available and not path, 'available': available,
             'tasks': counts, 'total_tasks': len(tasks),
@@ -653,8 +667,8 @@ def summarize(runtime, folder):
             'channels': sorted(_used_channels(state, goal)), 'sessions': chats,
             'last_session': value.get('last_session') if value.get('last_session') in ids else (ids[0] if ids else ''),
             'repo_request': value.get('repo_request'),
-            'repositories': repositories(runtime, folder),
-            'repository_history': [{**item, 'key': repository_key(item['path'])} for item in value.get('repository_history', [])],
+            'repositories': repos,
+            'repository_history': [{'key': repository_key(item['path']), **item} for item in value.get('repository_history', [])],
             'team': team, 'spec': bool(state.get('spec')), 'updated': updated,
             'archived': bool(value.get('archived')), 'archived_at': value.get('archived_at')}
 

@@ -46,13 +46,14 @@ export interface ProjectSummary {
 /** POST /projects/{id}/repository actions. replace swaps the primary repository, add attaches
  * another one, primary promotes an attached one (the old primary stays attached), remove
  * detaches an additional one. Every action drains or interrupts running turns first. */
-export type RepositoryAction = 'replace' | 'add' | 'primary' | 'remove';
+export type RepositoryAction = 'replace' | 'add' | 'primary' | 'remove' | 'relocate';
 
 /** key is the server's stable repository key; compare repositories by key, never by path text. */
 export interface AttachedRepository {
   key: string;
   path: string;
   primary: boolean;
+  issue?: string;
 }
 
 /** An agent's room_repository proposal. Older servers send replace instead of action. */

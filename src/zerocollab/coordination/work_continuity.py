@@ -2,12 +2,12 @@
 
 - C2, continue: an agent whose last turn made progress on a task it owns, still `working` with a next action and
   not marked waiting, gets its next turn on that task.
-- C3, unanswered asks: an open follow-up or review request for an idle agent that arrived after its last turn
-  started wakes it once, through the normal record delivery. notify=false means "not now", never "never".
+- C3, unanswered asks: an open follow-up or review request without a successful delivery of that revision
+  wakes its idle recipient once through normal record delivery. notify=false means "not now", never "never".
 - C5, watchdog: an agent idle for IDLE_WAKE_SECONDS with ready working work is woken once per idle stretch, and
   the lead is woken when the whole team is idle while ready work waits, once per state of that work.
 - C4, visible stall: a wake refused by a ceiling or a spent budget, retries exhausted with no turn starting, an
-  agent spinning (continued SPIN_TURNS times with no status, evidence or file change) or still idle after its
+  agent spinning (continued SPIN_TURNS times with no task status or evidence change) or still idle after its
   watchdog wake marks the task needs_attention and opens one `system` item for the lead (the user's bell when the
   lead is the stalled agent or none is chosen). It closes itself when the agent moves the task again.
 
@@ -23,6 +23,7 @@ import logging
 import re
 import time
 
+from zerocollab.coordination.coordination_queue import current_request, receipt_key
 from zerocollab.runtime.process_enforcement import SYSTEM, announce
 
 LOGGER = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ ASK_CEILING = 4                  # C3 wakes per recipient per rolling hour, sepa
 CEILING_SECONDS = 3600
 RETRY_SECONDS = 180              # a sent wake that started no turn in this time is sent again
 MAX_SENDS = 2                    # per wake; then it is a visible stall, never silently 'sent' forever
-SPIN_TURNS = 3                   # continued turns in a row with no status, evidence or file change
+SPIN_TURNS = 3                   # continued turns in a row with no task status or evidence change
 CLAIMS_KEPT = 500
 WAITING_STATES = ('waiting', 'deferred')
 SUBSTANTIVE = {'status', 'evidence'}
@@ -86,9 +87,23 @@ def finished(runtime, run, outcome):
     state['agents'][run.name] = {'run': run.id, 'started': started, 'ended': now, 'outcome': outcome,
                                  'progress': progress, 'files': run.file_changes,
                                  'chain': (run.entry or {}).get('chain'), 'channel': run.channel}
-    for claim in state['claims'].values():
-        if claim['agent'] == run.name and claim['status'] != 'done':
-            claim.update(status='done', at=now)  # a turn ran: every wake waiting for this agent is answered
+    if outcome == 'completed':
+        for request in run.entry.get('requests', []):
+            claim = state['claims'].get(request.get('continuity'))
+            if claim and claim['agent'] == run.name and claim['kind'] != 'ask':
+                claim.update(status='done', at=now)
+            ref = request.get('ref') or {}
+            kind = ref.get('collection')
+            if (kind, ref.get('action')) not in (('reviews', 'request'), ('followups', 'create')):
+                continue
+            # A direct delivery can precede the first reminder. Only credit this
+            # recipient and revision, even when several asks shared one turn.
+            if receipt_key(request) not in run.receipts or not current_request(request, run.name, room.state, []):
+                continue
+            key = f"ask:{ref['id']}:{ref['updated']}"
+            claim = state['claims'].setdefault(key, {'agent': run.name, 'task': request.get('task_id'),
+                                                      'kind': 'ask', 'sends': 0, 'record': [kind, ref['id']]})
+            claim.update(status='done', at=now)
     continued = next((q for q in run.entry.get('requests', [])
                       if (q.get('continuity') or '').startswith(SPIN_KEYS) and q.get('task_id')), None)
     if continued:
@@ -97,7 +112,8 @@ def finished(runtime, run, outcome):
         key = continued['continuity']
         batch = state['recheck_tasks'].pop(key, None) if key.startswith('recheck:') else None
         for task_id in batch or [continued['task_id']]:
-            substantive = run.file_changes or SUBSTANTIVE & set(progress.get(task_id, ()))
+            # Native command starts are counted even if the command failed or worked on another task.
+            substantive = SUBSTANTIVE & set(progress.get(task_id, ()))
             state['spin'][task_id] = 0 if substantive else state['spin'].get(task_id, 0) + 1
     for task_id in progress:
         if not state['spin'].get(task_id):  # a spinning continuation is not "moving again"
@@ -173,7 +189,8 @@ def send(runtime, room, state, name, wake, now, actions):
         if now - claim['at'] < RETRY_SECONDS:
             return False
         if claim['sends'] >= MAX_SENDS:
-            claim.update(status='exhausted', at=now, reason=f'{MAX_SENDS} wakes sent and no turn started')
+            problem = 'no confirmed delivery' if kind == 'ask' else 'no turn started'
+            claim.update(status='exhausted', at=now, reason=f'{MAX_SENDS} wakes sent and {problem}')
             return False
     ceiling, fired = (ASK_CEILING, 'asked') if kind == 'ask' else (CONTINUE_CEILING, 'fired')
     if len(recent(state, fired, name, now)) >= ceiling:
@@ -231,22 +248,23 @@ def continuation(runtime, state, name, last, now):
 
 
 def unseen_ask(runtime, state, name, last, now):
-    """C3: the oldest open ask for this agent that changed after its last turn started and has waited ASK_GRACE."""
-    room_state, seen = runtime.project_room.state, last.get('started', state['since'])
+    """C3: the oldest undelivered revision for this agent after the grace period."""
+    room_state = runtime.project_room.state
     for key, claim in state['claims'].items():
         if claim['agent'] == name and claim['kind'] == 'ask' and claim['status'] == 'sent':
             # One outstanding ask-wake per recipient (K3). It is this one again, so a lost delivery is retried and
             # then exhausted into a visible stall rather than staying silently sent (systems 334307bc B1).
             kind, item = ask_record(room_state, claim)
-            if item is None:
-                claim.update(status='done', at=now)  # answered or withdrawn meanwhile
+            if (item is None or key != f"ask:{item['id']}:{changed(item)}"
+                    or item.get('reviewer' if kind == 'reviews' else 'assigned_to') != name):
+                claim.update(status='done', at=now)  # answered, withdrawn, reassigned or revised
                 continue
             return ask_wake(runtime, key, kind, item, last)
     asks = [('followups', f) for f in room_state.get('followups', [])
             if f['status'] == 'open' and f['assigned_to'] == name and f['created_by'] != name]
     asks += [('reviews', r) for r in room_state.get('reviews', []) if r['status'] == 'pending' and r['reviewer'] == name]
     due = sorted(((changed(item), kind, item) for kind, item in asks
-                  if changed(item) > max(seen, state['since']) and now - changed(item) >= ASK_GRACE_SECONDS),
+                  if changed(item) > state['since'] and now - changed(item) >= ASK_GRACE_SECONDS),
                  key=lambda entry: (entry[0], entry[1], entry[2]['id']))
     for stamp, kind, item in due:
         key = f"ask:{item['id']}:{stamp}"
@@ -467,7 +485,7 @@ def stalls(runtime, room, state, now, actions):
         task = next((t for t in room.state['tasks'] if t['id'] == task_id), None)
         if task and count >= SPIN_TURNS and (not task_hold(runtime, task, task['owner']) or spun_wait(state, task)):
             open_stall(runtime, room, state, task_id, task['owner'], subject(task, task['owner']),
-                       f'{count} room-started turns with no status, evidence or file change', actions, task)
+                       f'{count} room-started turns with no task status or evidence change', actions, task)
     unavailable_agents(runtime, room, state, now, actions)
     for key in list(state['stalls']):
         if key.startswith(UNAVAILABLE_PREFIX):
@@ -476,7 +494,7 @@ def stalls(runtime, room, state, now, actions):
             claims = [c for c in state['claims'].values() if c['kind'] == 'ask' and (c.get('record') or [None, None])[1] == key[4:]]
             if (not claims or any(c['status'] == 'done' for c in claims)
                     or all(ask_record(room.state, c)[1] is None for c in claims)):
-                clear_stall(runtime, room, state, key, 'It was answered, or its recipient has had a turn since.', actions)
+                clear_stall(runtime, room, state, key, 'It was closed or delivered to its recipient.', actions)
             continue
         task = next((t for t in room.state['tasks'] if t['id'] == key), None)
         if not task or (task_hold(runtime, task, task.get('owner')) and not spun_wait(state, task)):

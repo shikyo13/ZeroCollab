@@ -1,6 +1,8 @@
 """Saved history must stay distinguishable from live chat and presence updates."""
 import asyncio
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,13 +34,18 @@ class HistoryDeliveryTests(unittest.TestCase):
                             'ws_clients': set(), 'runtime': None}.items():
             self.stack.enter_context(patch.object(app, name, value))
 
-    def read_connection(self, interrupt=False):
+    def read_connection(self, interrupt=False, events=()):
         frames = []
+        incoming = iter(events)
         class Socket:
             query_params = {'token': 'test'}
             interrupted = False
             async def accept(self): pass
-            async def receive_text(self): raise WebSocketDisconnect()
+            async def receive_text(self):
+                event = next(incoming, None)
+                if event is None:
+                    raise WebSocketDisconnect()
+                return json.dumps(event)
             async def send_text(socket, raw):
                 event = json.loads(raw)
                 frames.append(event)
@@ -70,6 +77,52 @@ class HistoryDeliveryTests(unittest.TestCase):
         frames = self.read_connection()
         self.assertFalse(any(f['type'] == 'history' for f in frames))
         self.assertEqual(sum(f['type'] == 'history_complete' for f in frames), 1)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed for the shipped chat composer')
+    def test_composer_retains_the_original_draft_until_confirmed(self):
+        subprocess.run(['node', str(Path(__file__).with_name('composer_delivery.cjs'))],
+                       check=True, capture_output=True, text=True, timeout=15)
+
+    def test_chat_acceptance_survives_reconnect_without_repeating_callbacks(self):
+        observed = []
+        self.messages.on_message(observed.append)
+        message = {'type': 'message', 'channel': 'work', 'request_id': 'first-send', 'text': 'review it',
+                   'reply_to': 0, 'attachments': [{'url': '/uploads/a.png'}]}
+        for _ in range(2):
+            frames = self.read_connection(events=[message])
+            self.assertIn({'type': 'message_result', 'request_id': 'first-send', 'status': 'accepted'}, frames)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]['reply_to'], 0)
+        self.assertEqual(observed[0]['attachments'], message['attachments'])
+
+    def test_rejection_is_correlated_and_the_draft_can_be_retried(self):
+        message = {'type': 'message', 'channel': 'work', 'request_id': 'stale-chat', 'text': 'draft'}
+        with patch.object(app, '_channel_refusal', return_value='Read-only chat'):
+            frames = self.read_connection(events=[message])
+        self.assertIn({'type': 'message_result', 'request_id': 'stale-chat', 'status': 'rejected',
+                       'text': 'Read-only chat'}, frames)
+        self.assertEqual(self.messages.get_recent(), [])
+        self.read_connection(events=[message])
+        self.assertEqual([m['text'] for m in self.messages.get_recent()], ['draft'])
+
+    def test_replayed_clear_and_message_after_restart_preserve_newer_history(self):
+        first = {'type': 'message', 'channel': 'work', 'text': 'first', 'request_id': 'before-clear'}
+        clear = {**first, 'text': '/clear', 'request_id': 'clear-once'}
+        other = {**first, 'channel': 'general', 'text': 'separate chat', 'request_id': 'other'}
+        new = {**first, 'text': 'later addition', 'request_id': 'later'}
+        self.read_connection(events=[first, other, clear, new])
+        with patch.object(app, 'store', MessageStore(str(self.messages._path))) as reopened:
+            frames = self.read_connection(events=[first, clear])
+            self.assertFalse(any(f['type'] == 'clear' for f in frames))
+            self.assertEqual([f['status'] for f in frames if f['type'] == 'message_result'], ['accepted'] * 2)
+            self.assertEqual([m['text'] for m in reopened.get_recent()], ['separate chat', 'later addition'])
+
+    def test_legacy_message_and_clear_keep_original_frames(self):
+        message = {'type': 'message', 'channel': 'work', 'text': 'legacy'}
+        frames = self.read_connection(events=[message, {**message, 'text': '/clear'}])
+        self.assertIn({'type': 'clear', 'channel': 'work'}, frames)
+        self.assertFalse(any(f['type'] == 'message_result' for f in frames))
+        self.assertEqual(self.messages.get_recent(), [])
 
     def test_history_setting_is_applied_per_channel_without_deleting_messages(self):
         self.settings['history_limit'] = '3'

@@ -254,9 +254,9 @@ class Recording:
             self.check_cancelled()
             code = await self.wait_encoder(min(MAX_ENCODE_SECONDS, self.max_seconds*ENCODE_SECONDS_PER_CAPTURE_SECOND+ENCODE_TIMEOUT_HEADROOM_SECONDS))
             self.check_cancelled()
-            self.frames = await joined(asyncio.to_thread(encoded_frames, self.folder))
+            self.frames = await joined(asyncio.to_thread(encoded_frames, self.folder, code))
             self.check_cancelled()
-            if code or self.frames != expected or not partial.is_file() or partial.stat().st_size < MIN_CONTAINER_BYTES:
+            if self.frames != expected or not partial.is_file() or partial.stat().st_size < MIN_CONTAINER_BYTES:
                 raise ValueError(f'Recording encoder failed (code {code}, {self.frames}/{expected} frames)')
             self.events = [event for event in self.events if event['frame'] < self.frames]
             partial.replace(self.folder / 'clip.webm')

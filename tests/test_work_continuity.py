@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import zerocollab.coordination.project_room as project_room
 import zerocollab.storage.roomdb as roomdb
 import zerocollab.coordination.work_continuity as wc
+from zerocollab.coordination.coordination_queue import receipt_key
 from zerocollab.coordination.project_room import ProjectRoom
 from zerocollab.coordination.ready_wakes import ReadyWakes
 
@@ -62,12 +63,13 @@ class Continuity(unittest.TestCase):
     def task(self):
         return next(t for t in self.room.state['tasks'] if t['id'] == self.task_id)
 
-    def turn(self, name='worker', progress=None, files=0, outcome='completed', continuity='', took=1):
+    def turn(self, name='worker', progress=None, files=0, outcome='completed', continuity='', took=1, requests=None):
         """A finished turn, as run_turn's end reports it. Run.started_at is the monotonic clock, as in room_runtime."""
-        requests = ([{'chain': self.chain, 'continuity': continuity, 'task_id': self.task_id}] if continuity
+        requests = requests or ([{'chain': self.chain, 'continuity': continuity, 'task_id': self.task_id}] if continuity
                     else [{'chain': self.chain}])  # as enqueue's routing records a room-started turn
         run = SimpleNamespace(name=name, id=f'run{len(self.calls)}{time.time_ns()}', started_at=time.monotonic() - took,
                               progress=progress if progress is not None else {self.task_id: {'checkin'}},
+                              receipts={receipt_key(q) for q in requests if q.get('ref')},
                               file_changes=files, entry={'chain': self.chain, 'requests': requests}, channel='general')
         wc.finished(self.r, run, outcome)
 
@@ -220,6 +222,34 @@ class Restart(Continuity):
         self.r.project_room = self.room = restored
         return restored
 
+    def test_failed_or_unrelated_turn_keeps_specific_review_owed_after_restart(self):
+        review = self.room.records.review('worker', 'request', task_id=self.task_id, reviewer='peer',
+                                          revision='r1', text='check the bound')['item']
+        self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 1), ['woke'])
+        entry = self.drain('peer')
+        self.turn('peer', progress={}, outcome='failed', requests=entry['requests'])
+        self.turn('peer', progress={}, took=0)
+        self.restart()
+        self.r.paused = True
+        due = wc.ASK_GRACE_SECONDS + wc.RETRY_SECONDS + 2
+        self.assertIsNone(self.tick(due))
+        self.r.paused = False
+        self.assertEqual(self.tick(due + 1), ['woke'])
+        self.assertEqual([d[1] for d in self.delivered], [review['id']] * 2)
+        self.turn('peer', progress={}, requests=self.drain('peer')['requests'])
+        self.assertEqual(self.tick(due + 2 * wc.RETRY_SECONDS), [])
+
+    def test_two_reviews_are_distinct_even_when_first_turn_started_after_both_requests(self):
+        requests = [self.room.records.review('worker', 'request', task_id=self.task_id, reviewer='peer',
+                                             revision='r1', text='check this')['item']]
+        other = self.room.task('lead', 'create', title='Second experiment', owner='lead')['id']
+        requests.append(self.room.records.review('lead', 'request', task_id=other, reviewer='peer',
+                                                  revision='r2', text='also check this')['item'])
+        self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 1), ['woke'])
+        self.turn('peer', progress={}, took=0, requests=self.drain('peer')['requests'])
+        self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 2), ['woke'])
+        self.assertCountEqual([d[1] for d in self.delivered], [x['id'] for x in requests])
+
     def test_a_due_wake_after_a_restart_is_sent_on_the_same_conversation(self):
         self.turn()
         self.room.save()
@@ -276,9 +306,9 @@ class Asks(Continuity):
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS - 5), [])
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 1), ['woke'])
         self.assertEqual(self.delivered[0][:2], ('peer', item['id']))
-        self.drain('peer')
+        entry = self.drain('peer')
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 2), [])  # one outstanding ask-wake per recipient
-        self.turn(name='peer', progress={})  # it ran and chose not to answer: that revision is consumed
+        self.turn(name='peer', progress={}, requests=entry['requests'])  # received this exact revision
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + wc.RETRY_SECONDS), [])
         self.assertEqual(len(self.delivered), 1)
 
@@ -293,17 +323,16 @@ class Asks(Continuity):
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 1), ['woke'])
         self.assertEqual(self.refs[-1]['id'], review['id'])
         self.assertTrue(current_request({'ref': self.refs[-1]}, 'peer', self.room.state, []))
-        self.drain('peer')
-        self.turn(name='peer', progress={}, took=0)
-        self.room.state['continuity']['agents']['peer']['started'] = 0  # both asks still unseen
+        self.turn(name='peer', progress={}, took=0, requests=self.drain('peer')['requests'])
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 2), ['woke'])
         self.assertEqual(self.refs[-1]['collection'], 'followups')
         self.assertTrue(current_request({'ref': self.refs[-1]}, 'peer', self.room.state, []))
 
     def test_an_ask_its_recipient_saw_in_a_turn_is_not_woken(self):
         # 0.12.51 live check: the stored start was monotonic, so every open ask looked unseen and was woken.
-        self.room.records.followup('lead', 'create', assigned_to='peer', task_id=self.task_id, text='seen already')
-        self.turn(name='peer', progress={}, took=0)  # its turn started after the ask and left it open
+        item = self.room.records.followup('lead', 'create', assigned_to='peer', task_id=self.task_id, text='seen already')['item']
+        ref = {'collection': 'followups', 'id': item['id'], 'updated': item['updated'], 'action': 'create'}
+        self.turn(name='peer', progress={}, took=0, requests=[{'ref': ref}])
         self.assertGreater(self.room.state['continuity']['agents']['peer']['started'], 1e9)  # wall time
         self.assertEqual(self.tick(wc.ASK_GRACE_SECONDS + 1), [])
         self.assertEqual(self.delivered, [])
@@ -336,11 +365,16 @@ class Watchdog(Continuity):
         self.assertEqual(self.calls, [])  # no further watchdog wake
         self.assertEqual(self.tick(2 * wc.IDLE_WAKE_SECONDS), [])
 
+    def test_unrelated_tool_activity_does_not_reset_stall(self):
+        for n in range(wc.SPIN_TURNS):
+            self.turn(files=1, progress={}, continuity=f'continue:r{n}:{self.task_id}')
+        self.assertEqual(self.tick(wc.CONTINUE_GRACE_SECONDS), ['opened'])
+
     def test_spinning_continuations_surface(self):
         for n in range(wc.SPIN_TURNS):
             self.turn(continuity=f'continue:r{n}:{self.task_id}')
         self.assertEqual(self.tick(wc.CONTINUE_GRACE_SECONDS), ['opened'])
-        self.assertIn('no status, evidence or file change', self.room.state['followups'][-1]['text'])
+        self.assertIn('no task status or evidence change', self.room.state['followups'][-1]['text'])
         self.assertEqual(self.calls, [])  # not continued again
 
 
@@ -421,8 +455,9 @@ class Waits(Continuity):
         reviewed = self.room.task('lead', 'create', title='In review', owner='worker')['id']
         for task_id in (self.task_id, second, reviewed):
             self.room.task('worker', 'update', task_id=task_id, next_action_state='deferred', next_action='>>>>> later')
-        self.room.records.review('worker', 'request', task_id=reviewed, reviewer='peer', revision='r', text='look')
-        self.turn(name='peer', progress={}, took=0)  # the reviewer has seen it, so C3 has nothing to wake
+        item = self.room.records.review('worker', 'request', task_id=reviewed, reviewer='peer', revision='r', text='look')['item']
+        ref = {'collection': 'reviews', 'id': item['id'], 'updated': item['updated'], 'action': 'request'}
+        self.turn(name='peer', progress={}, took=0, requests=[{'ref': ref}])
         self.assertEqual(self.tick(wc.RECHECK_SECONDS - 60), [])
         self.assertEqual(self.tick(wc.RECHECK_SECONDS + 1), ['woke'])
         prompt = self.calls[-1]['prompt']

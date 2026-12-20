@@ -85,6 +85,58 @@ class BoundaryChecks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recording.phase, 'failed')
             self.assertFalse(list(Path(folder).iterdir()))
 
+    async def test_stop_during_preparation_never_starts_capture(self):
+        for stage in ('probe', 'screenshot'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as folder:
+                browser = CaptureBrowser(Path(folder), ['unused'])
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def prepare(name):
+                    if name == stage:
+                        entered.set()
+                        await release.wait()
+
+                async def probe(config):
+                    await prepare('probe')
+                    return ['unused']
+
+                async def screenshot(page):
+                    await prepare('screenshot')
+                    return b'prepared'
+
+                with patch.object(motion_client, 'probe', side_effect=probe), \
+                     patch.object(browser, 'screenshot', side_effect=screenshot), \
+                     patch.object(browser, 'start_stream') as start_stream:
+                    recording = RecordingCoordinator(browser, browser.page, .2, 30)
+                    await asyncio.wait_for(entered.wait(), 2)
+                    recording.begin_stop()
+                    recording.begin_stop()
+                    release.set()
+                    await asyncio.wait_for(recording.task, 2)
+
+                start_stream.assert_not_awaited()
+                self.assertIsNone(recording.take)
+                status = recording.status(paths=True)
+                self.assertEqual(status['phase'], 'failed')
+                self.assertIn('stopped before capture', status['error'])
+                self.assertNotIn('path', status)
+                self.assertFalse(list(Path(folder).iterdir()))
+
+    @unittest.skipUnless(os.environ.get('ZEROCOLLAB_TEST_FFMPEG'), 'set explicit encoder for native recording boundary')
+    async def test_partial_frame_hold_and_external_failure_receipt(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            argv = [sys.executable, '-m', 'zerocollab_motion', '--ffmpeg', os.environ['ZEROCOLLAB_TEST_FFMPEG']]
+            sample = folder / '00000000.jpg'
+            Image.new('RGB', (32, 32), '#225588').save(sample)
+            args = motion_client.encode_args(argv, folder, [(0, sample.name)], 1, 60)
+            result = await asyncio.to_thread(subprocess.run, args, capture_output=True, timeout=60)
+            self.assertEqual(motion_client.encoded_frames(folder, result.returncode), 1)
+            sample.unlink()
+            result = await asyncio.to_thread(subprocess.run, args, capture_output=True, timeout=60)
+            with self.assertRaisesRegex(ValueError, 'Recording sample is missing'):
+                motion_client.encoded_frames(folder, result.returncode)
+
     @unittest.skipUnless(os.environ.get('ZEROCOLLAB_TEST_FFMPEG'), 'set explicit encoder for native recording boundary')
     async def test_capture_delegates_encoding_and_commits_playable_artifact(self):
         with tempfile.TemporaryDirectory() as folder:

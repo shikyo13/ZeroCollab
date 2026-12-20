@@ -875,6 +875,55 @@ def _on_registry_change():
 # gets {"type": "pong", "id": <same>} on the same socket.
 _PING_ID = _re.compile(r'[A-Za-z0-9_-]{1,64}')
 
+
+async def _message_result(websocket, request_id, error=""):
+    if request_id:
+        frame = {"type": "message_result", "request_id": request_id,
+                 "status": "rejected" if error else "accepted"}
+        if error:
+            frame["text"] = error
+    elif error:
+        frame = {"type": "error", "text": error}
+    else:
+        return  # Existing clients receive only the usual chat / clear broadcast.
+    await websocket.send_text(json.dumps(frame))
+
+
+async def _receive_chat_message(websocket, event, request_id):
+    channel = event.get("channel", "general")
+    text = event.get("text", "")
+    attachments = event.get("attachments", [])
+    if not isinstance(text, str) or not isinstance(channel, str) or not isinstance(attachments, list):
+        await _message_result(websocket, request_id, "Invalid chat message.")
+        return
+    text = text.strip()
+    if not text and not attachments:
+        if request_id:
+            await _message_result(websocket, request_id, "The message is empty.")
+        return
+    key = f"{channel}:{request_id}" if request_id else None
+    refusal = _stale_project(event) or _channel_refusal(channel)
+    if refusal:
+        await _message_result(websocket, request_id, refusal)
+        return
+    try:
+        if text.startswith("/") and text.split(maxsplit=1)[0].lower() == "/clear":
+            if store.clear(channel=channel, client_request=key):
+                await broadcast_clear(channel=channel)
+        else:
+            sender = event.get("sender") or room_settings.get("username", "user")
+            reply_to = event.get("reply_to")
+            store.add(sender, text, attachments=attachments, channel=channel,
+                      reply_to=int(reply_to) if reply_to is not None else None, client_request=key)
+    except (ValueError, TypeError):
+        await _message_result(websocket, request_id, "Invalid chat message or reply.")
+        return
+    except OSError:
+        await _message_result(websocket, request_id, "The room could not save this message. Please retry.")
+        return
+    await _message_result(websocket, request_id)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     # --- Security: validate session token on WebSocket connect ---
@@ -965,40 +1014,23 @@ async def websocket_endpoint(websocket: WebSocket):
                 # for this socket; nothing is stored, broadcast or woken.
                 continue
 
+            request_id = None
+            if event.get("type") == "message" and "request_id" in event:
+                request_id = event["request_id"]
+                if not isinstance(request_id, str) or not _PING_ID.fullmatch(request_id):
+                    await _message_result(websocket, None, "Invalid chat request identifier.")
+                    continue
+                # A lost acknowledgement may be retried after a project or deployment change.
+                if store.accepted_request(f"{event.get('channel', 'general')}:{request_id}"):
+                    await _message_result(websocket, request_id)
+                    continue
             gate = getattr(_runtime(), 'deployment', None)
             if gate and not gate.enter_mutation():
-                await websocket.send_text(json.dumps({'type': 'error', 'text': 'Deploying: the room is temporarily read-only.'}))
+                await _message_result(websocket, request_id, 'Deploying: the room is temporarily read-only.')
                 continue
             try:
                 if event.get("type") == "message":
-                    text = event.get("text", "").strip()
-                    attachments = event.get("attachments", [])
-                    sender = event.get("sender") or room_settings.get("username", "user")
-                    channel = event.get("channel", "general")
-
-                    if not text and not attachments:
-                        continue
-                    refusal = _stale_project(event) or _channel_refusal(channel)
-                    if refusal:
-                        await websocket.send_text(json.dumps({"type": "error", "text": refusal}))
-                        continue
-
-                    # Command handling
-                    if text.startswith("/"):
-                        cmd_parts = text.split()
-                        cmd = cmd_parts[0].lower()
-                        if cmd == "/clear":
-                            store.clear(channel=channel)
-                            await broadcast_clear(channel=channel)
-                            continue
-
-                    # Store message — the on_message callback handles broadcast + triggers
-                    reply_to = event.get("reply_to")
-                    if reply_to is not None:
-                        reply_to = int(reply_to)
-
-                    store.add(sender, text, attachments=attachments, reply_to=reply_to,
-                              channel=channel)
+                    await _receive_chat_message(websocket, event, request_id)
 
                 elif event.get("type") == "delete":
                     ids = event.get("ids", [])

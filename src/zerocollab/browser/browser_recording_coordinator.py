@@ -51,9 +51,17 @@ class RecordingCoordinator:
             raise ValueError('Browser closed during recording')
 
     def begin_stop(self, reason='requested'):
+        if self.finished:
+            return self.status()
         self.reason = self.reason or reason
         self.closing = self.closing or reason in CLOSING_REASONS
-        if self.closing:
+        if self.take is None:
+            # No frames belong to this take yet. Cancel and join the in-flight probe or
+            # screenshot rather than starting a screencast after the caller stopped it.
+            self.job['phase'] = 'draining'
+            if self.reason == 'requested':
+                self.error = 'Recording stopped before capture began'
+        if self.closing or self.take is None:
             self.signal_cancel()
         if self.take:
             self.take.begin_stop(self.reason)
@@ -61,6 +69,8 @@ class RecordingCoordinator:
         return self.status()
 
     def signal_cancel(self):
+        if self.cancelled:
+            return
         self.cancelled = True
         self.stopped.set()
         if self.take:
@@ -111,7 +121,7 @@ class RecordingCoordinator:
             if self.take.phase != 'done':
                 raise ValueError(self.take.error or 'Recording failed')
         except (Exception, asyncio.CancelledError) as exc:
-            self.error = (str(exc) or type(exc).__name__)[:MAX_ERROR_CHARS]
+            self.error = self.error or (str(exc) or type(exc).__name__)[:MAX_ERROR_CHARS]
             if self.take and self.take.phase not in ('done', 'failed'):
                 self.take.cancelled = True
                 self.take.begin_stop(self.reason or 'cancelled')

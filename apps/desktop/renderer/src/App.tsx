@@ -44,6 +44,10 @@ export default function App() {
       <LegacySlot node={legacy.approvals} className="workspace-approvals" />
       <WorkControls navigate={navigate} />
       <SessionNotice />
+      {projects.active && !projects.active.available && <div className="pj-notice" role="status">
+        <span><strong>Repository work is on hold.</strong> Reconnect the unavailable folder in Projects. You can still open chats and the board.</span>
+        <button className="bd-btn" onClick={() => openProject(projects.active!.id)}>Review repositories</button>
+      </div>}
       <DeploymentNotice feed={deployments} onOpen={() => openServer('updates')} />
       <SidePanel fileView={(request, active, close) => <FileView request={request} active={active} onClose={close} />}><main id="workspace-content" className="workspace-content" tabIndex={-1}>
         <section className="workspace-projects" hidden={view !== 'projects'} aria-label="Projects"><Projects {...projects} focus={focus} setFocus={setFocus} navigate={navigate}

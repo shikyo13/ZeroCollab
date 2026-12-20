@@ -84,7 +84,17 @@ def mount_desktop(app, static_dir, *, session_token):
         # Read index.html fresh each request so changes take effect without restart.
         html = versioned_assets((static_dir / "index.html").read_text("utf-8"), build_id)
         # X-ZeroCollab-Room lets Start-Room recognise the room now that the page carries no token marker.
-        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-ZeroCollab-Room": "1"})
+        headers = {"Cache-Control": "no-store", "X-ZeroCollab-Room": "1"}
+        if request.headers.get('x-zerocollab-native') == '1':
+            # Match the desktop's same-room network boundary in the Rust WebView.
+            port = request.scope['server'][1]
+            headers['Content-Security-Policy'] = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                f"connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data: blob:; "
+                "media-src 'self' blob:; worker-src 'self' blob:; font-src 'self' data:; "
+                "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
+            headers['Referrer-Policy'] = 'no-referrer'
+        return HTMLResponse(html, headers=headers)
 
     app.mount("/static", revalidated_static_files()(directory=str(static_dir)), name="static")
     return build_id

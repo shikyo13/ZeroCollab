@@ -27,8 +27,9 @@ function matches(task: Task, { query, owner, label }: TaskFilters): boolean {
   if (owner === '-' ? task.owner : owner && task.owner !== owner) return false;
   if (label === '-' ? task.labels?.length : label && !task.labels?.includes(label)) return false;
   const q = query.trim().toLowerCase();
+  if (!q) return true;
   const haystack = `${task.title} ${task.details} ${task.id} ${task.paths.join(' ')} ${task.owner} ${(task.labels ?? []).join(' ')}`;
-  return !q || haystack.toLowerCase().includes(q);
+  return haystack.toLowerCase().includes(q);
 }
 
 export function visibleTasks(tasks: Task[], filters: TaskFilters, sortBy: SortBy): Task[] {

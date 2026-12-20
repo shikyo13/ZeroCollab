@@ -206,6 +206,17 @@ class RunAuthorityChecks(unittest.IsolatedAsyncioTestCase):
         await run.finish_message()
         self.assertTrue(self.messages[-1]['metadata']['no_route'])
 
+    async def test_test_room_rebuilds_codex_context_without_resuming_a_saved_id(self):
+        manager = self.make_run(audit=False).manager
+        manager.cfg['runtime']['test_room'] = True
+        manager.states['lead']['provider'] = 'codex'
+        fresh = Run(manager, 'lead', {'channel': 'ordinary', 'chain': 'chain', 'requests': [{}]})
+        self.assertTrue(fresh.temporary_codex)
+        self.assertEqual(fresh.previous_session, {})
+        manager.states['lead']['provider'] = 'claude'
+        other = Run(manager, 'lead', fresh.entry)
+        self.assertEqual(other.previous_session, {'id': 'old'})
+
     async def test_ordinary_permissions_and_session_unchanged(self):
         run = self.make_run(audit=False)
         self.assertTrue(run.automatic_tool_approvals)

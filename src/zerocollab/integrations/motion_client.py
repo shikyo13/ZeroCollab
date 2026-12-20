@@ -48,5 +48,13 @@ def encode_args(argv, folder, samples, duration_ms, fps):
     return [*argv, 'record-encode', '--request', str(request)]
 
 
-def encoded_frames(folder):
-    return int(json.loads((folder / 'record-result.json').read_text('utf-8'))['frames'])
+def encoded_frames(folder, exit_code):
+    receipt = folder / 'record-result.json'
+    if exit_code:
+        try:
+            detail = json.loads(receipt.read_text('utf-8')).get('error', '')
+        except (OSError, ValueError, AttributeError):
+            detail = ''
+        message = f'Recording encoder exited with code {exit_code}'
+        raise ValueError(message + (f': {detail[:500]}' if isinstance(detail, str) and detail else ''))
+    return int(json.loads(receipt.read_text('utf-8'))['frames'])

@@ -1,6 +1,9 @@
 """JSONL message persistence for the chat room with observer callbacks."""
 
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
+from itertools import islice
+from operator import itemgetter
 import json
 import os
 import time
@@ -11,16 +14,21 @@ from pathlib import Path
 from zerocollab.storage.durable import atomic_write
 
 
+_message_id = itemgetter("id")
+
+
 class MessageStore:
     def __init__(self, path: str):
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._messages: list[dict] = []
+        self._accepted_requests: set[str] = set()
         self._next_id: int = 0  # monotonically increasing, survives deletions
         self._lock = threading.RLock()
         self._callbacks: list = []  # called on each new message
         self._delete_callbacks: list = []  # called on message deletion
         self.upload_dir = self._path.parent.parent / "uploads"  # Default fallback
+        self._ordered_ids = True
         self._load()
         counter = self._path.with_suffix(self._path.suffix + ".next-id")
         if counter.exists():
@@ -37,9 +45,18 @@ class MessageStore:
                     continue
                 try:
                     msg = json.loads(line)
+                    if "_accepted_request" in msg:
+                        self._accepted_requests.add(msg["_accepted_request"])
+                        continue
+                    if msg.get("client_request"):
+                        self._accepted_requests.add(msg["client_request"])
                     # Preserve persisted ID; fall back to line number for legacy data
                     if "id" not in msg:
                         msg["id"] = i
+                    # Historic imports may have duplicate or out-of-order IDs. Preserve
+                    # their file order and use the original scan in that case.
+                    if msg["id"] <= max_id:
+                        self._ordered_ids = False
                     if msg["id"] > max_id:
                         max_id = msg["id"]
                     self._messages.append(msg)
@@ -51,6 +68,10 @@ class MessageStore:
         """Register a callback(msg) called whenever a message is added."""
         self._callbacks.append(callback)
 
+    def accepted_request(self, key: str) -> bool:
+        with self._lock:
+            return key in self._accepted_requests
+
     def add(self, sender: str, text: str, msg_type: str = "chat",
             attachments: list | None = None, reply_to: int | None = None,
             channel: str = "general",
@@ -58,8 +79,10 @@ class MessageStore:
             uid: str | None = None,
             timestamp: float | None = None,
             time_str: str | None = None,
-            _bulk: bool = False) -> dict:
+            _bulk: bool = False, client_request: str | None = None) -> dict | None:
         with self._lock:
+            if client_request and client_request in self._accepted_requests:
+                return None
             ts = timestamp if timestamp is not None else time.time()
             msg = {
                 "id": self._next_id,
@@ -76,13 +99,27 @@ class MessageStore:
                 msg["reply_to"] = reply_to
             if metadata:
                 msg["metadata"] = metadata
+            if client_request:
+                msg["client_request"] = client_request
             self._next_id += 1
             if not _bulk:
                 with open(self._path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(msg, ensure_ascii=False) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+                    start = f.tell()
+                    try:
+                        f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                    except OSError:
+                        # A failed flush can leave a complete line on disk while the
+                        # caller still owns its draft. Undo that append before retry.
+                        f.seek(start)
+                        f.truncate()
+                        raise
+            if self._messages and self._messages[-1]["id"] >= msg["id"]:
+                self._ordered_ids = False
             self._messages.append(msg)
+            if client_request:
+                self._accepted_requests.add(client_request)
 
         # Fire callbacks outside the lock (skip during bulk import)
         if not _bulk:
@@ -130,7 +167,7 @@ class MessageStore:
         """Set reply_to on an existing message (used by import to rebuild links)."""
         self.update_message(msg_id, {"reply_to": reply_to})
 
-    def _rewrite(self, messages=None):
+    def _rewrite(self, messages=None, clear_request=None):
         """Commit a replacement log, then publish its in-memory view.
 
         Persist the high-water mark first: if log replacement fails, skipping
@@ -142,32 +179,87 @@ class MessageStore:
         atomic_write(counter, lambda stream: stream.write(str(self._next_id)))
 
         def write_messages(stream):
+            remaining_requests = self._accepted_requests.copy()
+            if clear_request:
+                remaining_requests.add(clear_request)
             for message in candidate:
+                remaining_requests.discard(message.get("client_request"))
                 stream.write(json.dumps(message, ensure_ascii=False) + "\n")
+            # A retry after a delete or /clear must not resurrect the message or clear
+            # later additions. Keep these private receipts in the same atomic commit.
+            for request in remaining_requests:
+                stream.write(json.dumps({"_accepted_request": request}) + "\n")
 
         atomic_write(self._path, write_messages)
         self._messages = candidate
+        # Rewrites can include imports or edits to identifiers. Check only after
+        # the write succeeds, under the same lock that publishes the new list.
+        self._ordered_ids = all(candidate[i - 1]["id"] < candidate[i]["id"]
+                                for i in range(1, len(candidate)))
+        if clear_request:
+            self._accepted_requests.add(clear_request)
 
     def get_by_id(self, msg_id: int) -> dict | None:
         with self._lock:
-            for m in self._messages:
-                if m["id"] == msg_id:
-                    return m
-            return None
+            messages = self._messages
+            if not self._ordered_ids or not isinstance(msg_id, int):
+                return next((m for m in messages if m["id"] == msg_id), None)
+            i = bisect_left(messages, msg_id, key=_message_id)
+            return messages[i] if i < len(messages) and messages[i]["id"] == msg_id else None
 
     def get_recent(self, count: int = 50, channel: str | None = None) -> list[dict]:
         with self._lock:
-            msgs = self._messages
-            if channel:
-                msgs = [m for m in msgs if m.get("channel", "general") == channel]
-            return list(msgs[-count:])
+            if not channel:
+                return self._messages[-count:]
+            if count <= 0:  # Keep the original slice semantics for older callers.
+                return [m for m in self._messages if m.get("channel", "general") == channel][-count:]
+            recent = (m for m in reversed(self._messages) if m.get("channel", "general") == channel)
+            result = list(islice(recent, count))
+            result.reverse()
+            return result
 
     def get_since(self, since_id: int = 0, channel: str | None = None) -> list[dict]:
         with self._lock:
-            msgs = [m for m in self._messages if m["id"] > since_id]
-            if channel:
-                msgs = [m for m in msgs if m.get("channel", "general") == channel]
-            return msgs
+            messages = self._messages
+            if self._ordered_ids:
+                start = bisect_right(messages, since_id, key=_message_id)
+                if not channel:
+                    return messages[start:]
+                return [messages[i] for i in range(start, len(messages))
+                        if messages[i].get("channel", "general") == channel]
+            return [m for m in messages if m["id"] > since_id
+                    and (not channel or m.get("channel", "general") == channel)]
+
+    def chat_page(self, count, channel=None, after=None, allowed=None):
+        """First look/resync returns the tail. An incremental cursor returns its oldest unseen page."""
+        if count < 1:
+            raise ValueError("Message count must be positive")
+        with self._lock:
+            rows = self._messages
+            if after is None:
+                indices = range(len(rows) - 1, -1, -1)
+            elif self._ordered_ids:
+                indices = range(bisect_right(rows, after, key=_message_id), len(rows))
+            else:
+                indices = sorted((i for i, row in enumerate(rows) if row["id"] > after),
+                                 key=lambda i: rows[i]["id"])
+            page, visible = [], {}
+            for i in indices:
+                row = rows[i]
+                name = row.get("channel", "general")
+                if channel and channel != name:
+                    continue
+                if allowed:
+                    if name not in visible:
+                        visible[name] = allowed(name)
+                    if not visible[name]:
+                        continue
+                page.append(row)
+                if len(page) == count:
+                    break
+            if after is None:
+                page.reverse()
+            return page
 
     def search(self, query: str, channel_allowed=None, limit: int = 20) -> list[dict]:
         """Newest first: messages whose text or an attachment's name contains query, ignoring case. All messages
@@ -219,12 +311,15 @@ class MessageStore:
                     return dict(updated)
             return None
 
-    def clear(self, channel: str | None = None):
+    def clear(self, channel: str | None = None, client_request: str | None = None):
         """Clear all messages, or only messages in the specified channel."""
         with self._lock:
+            if client_request and client_request in self._accepted_requests:
+                return False
             candidate = [m for m in self._messages
                          if channel and m.get("channel", "general") != channel]
-            self._rewrite(candidate)
+            self._rewrite(candidate, clear_request=client_request)
+            return True
 
     def rename_channel(self, old_name: str, new_name: str):
         """Migrate all messages from old_name to new_name."""

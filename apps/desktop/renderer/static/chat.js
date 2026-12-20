@@ -313,8 +313,12 @@ function handleServerEvent(event) {
 // Send a client event if the socket is open; returns whether it was sent.
 function sendServerEvent(payload) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    ws.send(JSON.stringify(payload));
-    return true;
+    try {
+        ws.send(JSON.stringify(payload));
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 function onAgentRenamed(event) {
