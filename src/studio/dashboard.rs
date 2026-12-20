@@ -593,7 +593,7 @@ impl Studio {
             let y = py(v);
             egui::Shape::dashed_line(
                 &[pos2(left, y), pos2(right, y)],
-                egui::Stroke::new(1., p.line),
+                egui::Stroke::new(1.0_f32, p.line),
                 3.,
                 4.,
             )

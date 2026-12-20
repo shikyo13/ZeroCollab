@@ -376,7 +376,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             decisions::control(db, c, op, b)?
         }
         "annotate" => materials::annotate(db, b)?,
-        "import_legacy" => legacy::import(db, text(b, "path"))?,
+        "import_legacy" => legacy::import(db, c, text(b, "path"))?,
         "pin" => {
             let key = b["id"].as_i64().context("Pick a project entry")?;
             if b["enabled"] == true {
@@ -454,6 +454,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 profile(engine)
             };
             member["effort"] = b["effort"].clone();
+            member["env_account"] = json!(b["env_account"] == true);
             if !text(b, "model").is_empty() {
                 member["model"] = b["model"].clone();
             }

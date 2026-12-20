@@ -38,6 +38,9 @@ pub(super) fn journal(db: &Connection, b: &V) -> Result<V> {
             "SELECT p.id,p.task,p.actor,p.kind,p.body,p.created,c.title extra FROM posts p JOIN channels c ON c.id=p.channel"
         }
         "Changes" => "SELECT id,task,actor,kind,body,created,'' extra FROM history",
+        "Imported" => {
+            "SELECT id,'' task,'archive' actor,section kind,doc body,(SELECT min(created) FROM history WHERE kind='imported') created,'' extra FROM imported"
+        }
         "Records" => {
             "SELECT id,task,actor,kind,body,created,coalesce(result,'')||' '||coalesce(ref,'') extra FROM records"
         }

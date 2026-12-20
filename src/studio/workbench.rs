@@ -20,6 +20,7 @@ pub(super) struct Desk {
     port: String,
     local_model: String,
     effort: String,
+    env_account: bool,
     editing: String,
     role: String,
     drafts: [String; 4],
@@ -58,6 +59,7 @@ impl Desk {
                 self.port.clear();
                 self.local_model.clear();
                 self.effort.clear();
+                self.env_account = false;
                 self.editing.clear();
                 self.engine = 0;
             }
@@ -536,6 +538,7 @@ impl Studio {
                 self.desk.engine=providers.iter().position(|name|*name==field(row,"engine")).unwrap_or_default();
                 self.desk.local_model=field(row,"model").to_owned();
                 self.desk.effort=field(row,"effort").to_owned();
+                self.desk.env_account=row["env_account"]==true;
                 self.desk.role=field(row,"role").to_owned();
                 self.desk.port=row["port"].as_u64().map(|n|n.to_string()).unwrap_or_default();
             }
@@ -548,7 +551,7 @@ impl Studio {
     }
     ui.horizontal_wrapped(|ui|{
         for (i,k) in ["Codex","Claude","Gemini","Local"].into_iter().enumerate(){
-            if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();self.desk.effort.clear();}
+            if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();self.desk.effort.clear();self.desk.env_account=false;}
         }
     });
     let engine=providers[self.desk.engine];
@@ -566,12 +569,19 @@ impl Studio {
             ui.add(TextEdit::singleline(&mut self.desk.effort).hint_text(hint).desired_width(92.)).labelled_by(effort.id);
         }
     });
+    if engine!="local"{
+        ui.horizontal_wrapped(|ui|{
+            ui.label("Account on this PC");
+            ui.selectable_value(&mut self.desk.env_account,false,"Signed in");
+            ui.selectable_value(&mut self.desk.env_account,true,"Use CLI environment").on_hover_text("Allows API keys from the environment. API charges may apply.");
+        });
+    }
     let role=ui.label("Role");
     ui.add(TextEdit::multiline(&mut self.desk.role).desired_width(f32::INFINITY).desired_rows(2)).labelled_by(role.id);
     ui.horizontal_wrapped(|ui|{
         if primary(ui,p,if exists{"Save profile"}else{"Add teammate"},!self.desk.handle.trim().is_empty()){
             let key=self.desk.handle.trim().to_string();
-            self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim()}));
+            self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim(),"env_account":self.desk.env_account}));
         }
         if ui.button("Cancel").clicked(){self.desk.saved("role");}
     });
@@ -583,7 +593,9 @@ impl Studio {
         let mut back = false;
         let mut recent = false;
         let mut jump = None;
-        let views = ["Recent", "Attempts", "Tools", "Chat", "Changes", "Records"];
+        let views = [
+            "Recent", "Attempts", "Tools", "Chat", "Changes", "Records", "Imported",
+        ];
         ui.horizontal_wrapped(|ui| {
             for name in views {
                 let on = if name == "Recent" {
@@ -655,6 +667,9 @@ impl Studio {
             };
             section("Request", &d["prompt"]);
             section("Response", &r["response"]);
+            section("Connected servers", &r["mcp_servers"]);
+            section("Offered tools", &r["available_tools"]);
+            section("Denials", &r["denials"]);
             section("Run record", &d["receipt"]);
             ui.separator();
             for e in items(d, "events") {

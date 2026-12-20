@@ -793,7 +793,7 @@ fn import_is_read_only_atomic_and_never_restarts_a_legacy_job() {
         .iter()
         .find(|t| t["id"] == "a")
         .unwrap();
-    assert_eq!(t["status"], "blocked");
+    assert_eq!(t["status"], "working");
     assert_eq!(t["depends_on"], json!(["b"]));
     send(&mut room, json!({"action":"resume"})).unwrap();
     assert!(claim(&mut room.data.db, 0).unwrap().is_none());
@@ -1656,7 +1656,7 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
     let (dir, mut room) = home();
     let old = dir.path().join("Archive");
     std::fs::create_dir(&old)?;
-    std::fs::write(old.join("coordination.json"),json!({"tasks":[{"id":"a","title":"Experiment","owner":"opus","status":"working","labels":[],"paths":[],"depends_on":[]}],"notes":[{"text":"Unexpected failure","by":"user","time":101}],"reviews":[{"id":"r","text":"Recheck strict group"}]}).to_string())?;
+    std::fs::write(old.join("coordination.json"),json!({"tasks":[{"id":"a","title":"Experiment","owner":"opus","status":"working","labels":[],"paths":[],"depends_on":["x"]}],"archived_tasks":1,"notes":[{"kind":"decision","status":"superseded","text":"Unexpected failure","by":"user","time":101}],"reviews":[{"id":"r","text":"Recheck strict group"}]}).to_string())?;
     let mut decisions = Vec::new();
     for i in 0..74 {
         decisions.push(json!({"id":i,"votes":["NO"],"text":format!("Root cause {i}")}));
@@ -1664,7 +1664,8 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
     std::fs::write(old.join("decisions.json"), json!(decisions).to_string())?;
     std::fs::write(
         old.join("tasks-archive.jsonl"),
-        json!({"id":"x","title":"Older experiment"}).to_string(),
+        json!({"id":"x","title":"Older experiment","status":"done","paths":["old-repo:label"]})
+            .to_string(),
     )?;
     std::fs::write(
         old.join("zerocollab_log.jsonl"),
@@ -1684,8 +1685,33 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
         room.data
             .db
             .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
-        77
+        76
     );
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM archived_cards WHERE task='x'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM edge WHERE task='a' AND dependency='x'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM records WHERE kind='decision' AND state='superseded'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM history WHERE kind='imported_scope' AND instr(body,'old-repo:label')>0",[],|r|r.get::<_,i64>(0))?,1);
     let conversation = dir.path().join("research.jsonl");
     let entries = [
         json!({"type":"session_meta","payload":{"account":"PRIVATE"}}),
@@ -1862,5 +1888,122 @@ fn separate_project_checkouts_keep_dirty_work_and_peer_access() -> Result<()> {
         "Owner's changes"
     );
     assert_eq!(git.line(&["rev-parse", "HEAD"], None)?, head);
+    Ok(())
+}
+
+#[test]
+#[ignore = "supply ZC_IMPORT_SAMPLES pointing to earlier project folders"]
+fn compare_archived_projects() -> Result<()> {
+    let source = PathBuf::from(std::env::var_os("ZC_IMPORT_SAMPLES").context("ZC_IMPORT_SAMPLES")?);
+    let mut failures = 0;
+    for sample in fs::read_dir(source)? {
+        let sample = sample?.path();
+        if !sample.is_dir() {
+            continue;
+        }
+        let (dir, mut room) = home();
+        let copied = dir.path().join("Import");
+        fs::create_dir(&copied)?;
+        for file in [
+            "room.db",
+            "coordination.json",
+            "tasks-archive.jsonl",
+            "decisions.json",
+            "agents.json",
+            "team-builder.json",
+            "project.json",
+        ] {
+            let source = sample.join(file);
+            if source.is_file() {
+                fs::copy(source, copied.join(file))?;
+            }
+        }
+        let path = copied.join("room.db");
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        if path.is_file() {
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut q = db.prepare("SELECT section,count(*) FROM rec GROUP BY section")?;
+            for r in q.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })? {
+                let (k, n) = r?;
+                counts.insert(k, n);
+            }
+        } else if copied.join("coordination.json").is_file() {
+            let doc: V = serde_json::from_slice(&fs::read(copied.join("coordination.json"))?)?;
+            for (key, value) in doc.as_object().unwrap() {
+                counts.insert(
+                    key.clone(),
+                    value.as_array().map_or(
+                        usize::from(!value.as_str().unwrap_or_default().is_empty()),
+                        Vec::len,
+                    ),
+                );
+            }
+        } else {
+            continue;
+        }
+        let archive = copied.join("tasks-archive.jsonl");
+        let archived = if archive.is_file() {
+            fs::read_to_string(archive)?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        } else {
+            0
+        };
+        let decisions = copied.join("decisions.json");
+        let team = if decisions.is_file() {
+            serde_json::from_slice::<V>(&fs::read(decisions)?)?
+                .as_array()
+                .unwrap()
+                .len()
+        } else {
+            0
+        };
+        let n = |k: &str| counts.get(k).copied().unwrap_or_default();
+        let empty =
+            n("tasks") + archived + n("spec") + n("notes") + n("reviews") + n("followups") + team
+                == 0;
+        let result = control(&mut room, "import_legacy", json!({"path":copied}));
+        let db = &room.data.db;
+        let num = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0).map(|n| n as usize));
+        if let Err(error) = result {
+            println!("{:?} empty={empty} {error:#}", sample.file_name().unwrap());
+            failures += usize::from(!empty || num("SELECT count(*) FROM work")? != 0);
+            continue;
+        }
+        let actual = [
+            num("SELECT count(*) FROM work")?,
+            num("SELECT count(*) FROM archived_cards")?,
+            num("SELECT count(*) FROM records WHERE kind='review'")?,
+            num("SELECT count(*) FROM records WHERE kind='followup'")?,
+            num("SELECT count(*) FROM records WHERE ref='Imported · notes'")?,
+            num("SELECT count(*) FROM records WHERE ref='Imported · decisions'")?,
+        ];
+        let expected = [
+            n("tasks") + archived,
+            archived,
+            n("reviews"),
+            n("followups"),
+            n("notes"),
+            team,
+        ];
+        println!(
+            "{:?} expected {expected:?}, observed {actual:?}, links {}, original revisions {}, live jobs {}",
+            sample.file_name().unwrap(),
+            num("SELECT count(*) FROM edge")?,
+            num("SELECT count(*) FROM history")?,
+            num("SELECT count(*) FROM jobs")?
+        );
+        failures += usize::from(
+            empty
+                || actual != expected
+                || num("SELECT count(*) FROM jobs")? != 0
+                || num("SELECT count(*) FROM pragma_foreign_key_check")? != 0,
+        );
+        room.present(&|_| Ok(()), V::Null)?;
+    }
+    ensure!(failures == 0, "{failures} imports lost data or failed");
     Ok(())
 }

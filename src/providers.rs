@@ -303,7 +303,7 @@ pub(crate) fn effort<'a>(who: &str, model: &str, requested: &'a str) -> &'a str 
         "server"
     } else if !requested.is_empty() {
         requested
-    } else if who == "gemini" && model.ends_with("-xhigh") {
+    } else if who == "codex" || who == "gemini" && model.ends_with("-xhigh") {
         "xhigh"
     } else if who == "gemini" && model.ends_with("-medium") {
         "medium"
@@ -328,6 +328,56 @@ pub(crate) fn inherit_tools(cmd: &mut Command) {
     ] {
         cmd.env_remove(name);
     }
+}
+
+// Subscription clients must not silently change billing when the desktop
+// inherits development keys. Preserve the rest of the tool environment.
+fn account(cmd: &mut Command, who: &str, use_env: bool) {
+    if use_env {
+        return;
+    }
+    let keys: &[&str] = match who {
+        "opus" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+        "gemini" => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+        ],
+        _ => &[],
+    };
+    for key in keys {
+        cmd.env_remove(key);
+    }
+}
+fn matches_claude(requested: &str, actual: &str) -> bool {
+    let request = requested.trim_end_matches("[1m]");
+    let actual = actual.trim_end_matches("[1m]");
+    let name = match request {
+        "opus" => "claude-opus",
+        "sonnet" => "claude-sonnet",
+        "haiku" => "claude-haiku",
+        value => value,
+    };
+    actual == name
+        || actual
+            .strip_prefix(name)
+            .and_then(|s| s.strip_prefix('-'))
+            .is_some_and(|tail| {
+                !tail.is_empty()
+                    && if matches!(request, "opus" | "sonnet" | "haiku") {
+                        tail.starts_with(|c: char| c.is_ascii_digit())
+                    } else {
+                        tail.len() == 8 && tail.bytes().all(|x| x.is_ascii_digit())
+                    }
+            })
 }
 
 // Use the operator's signed-in profile, toolchain and MCP configuration.
@@ -408,6 +458,7 @@ fn command(
 fn explain(bytes: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     if [
+        "invalid api key",
         "not logged in",
         "not authenticated",
         "unauthenticated",
@@ -432,6 +483,8 @@ fn explain(bytes: &[u8]) -> &'static str {
     .any(|t| s.contains(t))
     {
         "Provider usage limit reached"
+    } else if s.contains("error_max_turns") {
+        "Provider reported a turn limit. Check its launch settings"
     } else if s.contains("unknown model")
         || s.contains("model not found")
         || s.contains("not supported for")
@@ -494,6 +547,9 @@ fn parse_stream(
     let mut reported_effort = V::Null;
     let mut available = V::Null;
     let mut mode = V::Null;
+    let mut auth_source = V::Null;
+    let mut hook_count = 0usize;
+    let mut servers = V::Null;
     let mut denials = V::Null;
     let mut actual = String::new();
     let mut usage = V::Null;
@@ -591,7 +647,27 @@ fn parse_stream(
                     session = field(&v, "session_id")?.into();
                     available = v["tools"].clone();
                     mode = v["permissionMode"].clone();
+                    auth_source = evidence("Account", &v["apiKeySource"]);
+                    servers = json!(
+                        v["mcp_servers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|m| json!({"name":m["name"],"status":m["status"]}))
+                            .collect::<Vec<_>>()
+                    );
                     actual = field(&v, "model")?.into();
+                }
+                "system"
+                    if v["subtype"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("hook_")) =>
+                {
+                    let event = json!({"type":v["subtype"],"hook":v["hook_name"],"event":v["hook_event"],"outcome":v["outcome"],"exit_code":v["exit_code"]});
+                    if v["subtype"] == "hook_started" {
+                        hook_count += 1;
+                    }
+                    progress("Hook", &event);
                 }
                 "assistant" => {
                     for item in v["message"]["content"].as_array().into_iter().flatten() {
@@ -696,7 +772,7 @@ fn parse_stream(
     } else {
         ensure!(
             actual.eq_ignore_ascii_case(requested)
-                || (who == "opus" && actual.starts_with(&format!("{requested}-")))
+                || (who == "opus" && matches_claude(requested, &actual))
                 || (who == "gemini"
                     && requested.strip_suffix("-xhigh") == Some(actual.as_str())
                     && reported_effort
@@ -715,7 +791,7 @@ fn parse_stream(
     });
     Ok(
         json!({"provider":who,"model":requested,"reported_model":actual,"report":report,"usage":counters,"tools":tools,
-        "reported_effort":reported_effort,"available_tools":available,"permission_mode":mode,"denials":denials,"response":text,
+        "auth_source":auth_source,"hooks":hook_count,"mcp_servers":servers,"reported_effort":reported_effort,"available_tools":available,"permission_mode":mode,"denials":denials,"response":text,
         "session":session,"trailer":trailer,"session_hash":format!("{:x}",Sha256::digest(&session)),"stream_hash":format!("{:x}",hash.finalize())}),
     )
 }
@@ -726,7 +802,15 @@ pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
     let folder = env::var_os("ZEROCOLLAB_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(env::current_dir()?);
-    on_this_pc(frame, stop, Some(&folder), Duration::MAX, |_, _| {})
+    let mut request = frame.clone();
+    // The worker uses its own account and filesystem.
+    for name in ["journal", "env_account"] {
+        request
+            .as_object_mut()
+            .context("Missing request")?
+            .remove(name);
+    }
+    on_this_pc(&request, stop, Some(&folder), Duration::MAX, |_, _| {})
 }
 
 pub(crate) fn on_this_pc(
@@ -771,6 +855,7 @@ pub(crate) fn on_this_pc(
         .as_str()
         .filter(|id| !id.is_empty() && !id.starts_with('-'));
     let (mut cmd, body) = command(executable(who)?, who, requested, level, message, resume)?;
+    account(&mut cmd, who, frame["env_account"] == true);
     if let Some(room) = frame["journal"].as_str() {
         cmd.env("ZEROCOLLAB_JOURNAL", room);
     }
@@ -794,6 +879,11 @@ pub(crate) fn on_this_pc(
         Err(error) => bail!("{who} reply ({status}): {error:#}. {}", explain(&errors)),
         Ok(_) => bail!("{who} exited {status}. {}", explain(&errors)),
     };
+    parsed["account_mode"] = json!(if frame["env_account"] == true {
+        "CLI environment"
+    } else {
+        "Signed-in CLI"
+    });
     parsed["resumed_from"] = json!(resume);
     parsed["effort"] = json!(level);
     parsed["key"] = json!(key);
@@ -1027,6 +1117,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn subscription_billing_aliases_and_hook_provenance() -> Result<()> {
+        let mut cmd = Command::new("claude");
+        cmd.env("ANTHROPIC_API_KEY", "test")
+            .env("LINEWORK_HOME", "test");
+        account(&mut cmd, "opus", false);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none())
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "LINEWORK_HOME" && v.is_some())
+        );
+        let mut other = Command::new("claude");
+        other.env("ANTHROPIC_API_KEY", "test");
+        account(&mut other, "opus", true);
+        assert!(
+            other
+                .get_envs()
+                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_some())
+        );
+        let data = stream(&[
+            json!({"type":"system","subtype":"hook_started","hook_event":"SessionStart","hook_name":"prime","stdout":"absent"}),
+            json!({"type":"system","subtype":"init","apiKeySource":"none","session_id":"S","model":"claude-opus-5-5","mcp_servers":[{"name":"linework","status":"connected"}]}),
+            json!({"type":"result","is_error":false,"session_id":"S","result":"ok","subtype":"success"}),
+        ]);
+        let result = parse_stream("opus", "opus", &data[..], |_, v| {
+            assert!(!v.to_string().contains("absent"))
+        })?;
+        assert_eq!(result["reported_model"], "claude-opus-5-5");
+        assert_eq!(result["auth_source"], "none");
+        assert_eq!(result["hooks"], 1);
+        assert_eq!(result["mcp_servers"][0]["name"], "linework");
+        assert!(parse_stream("opus", "sonnet", &data[..], |_, _| {}).is_err());
+        assert!(!matches_claude("claude-opus-5-5", "claude-opus-5-5-1"));
+        assert!(matches_claude(
+            "claude-opus-5-5",
+            "claude-opus-5-5-20261220"
+        ));
+        Ok(())
+    }
     #[test]
     fn a_public_handoff_survives_an_opus_timing_hook() -> Result<()> {
         let report = json!({"decision":"finish","text":"Reproduced the finding"});

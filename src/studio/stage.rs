@@ -38,7 +38,7 @@ fn arc(g: &Painter, a: Pos2, b: Pos2, depth: f32, c: C, phase: f32) {
     }
     g.add(Shape::line(
         (0..=42).map(|k| curve(k as f32 / 42.)).collect(),
-        Stroke::new(1.5, c.gamma_multiply(0.68)),
+        Stroke::new(1.5_f32, c.gamma_multiply(0.68)),
     ));
     let dir = (last - curve(0.95)).normalized();
     let side = vec2(dir.y, -dir.x);
@@ -74,7 +74,7 @@ fn bubble(g: &Painter, rect: Rect, content: &str, title: &str, c: C, p: Paint, s
     let tip = pos2(x, bottom + 9.);
     let a = pos2(x - 9., bottom - 0.7);
     let b = pos2(x + 9., bottom - 0.7);
-    let edge = Stroke::new(1., c.gamma_multiply(0.65));
+    let edge = Stroke::new(1.0_f32, c.gamma_multiply(0.65));
     g.rect(rect, 11., p.rail, edge, StrokeKind::Inside);
     g.add(Shape::convex_polygon(vec![a, tip, b], p.rail, Stroke::NONE));
     g.add(Shape::line(vec![a, tip, b], edge));
@@ -212,7 +212,7 @@ impl Studio {
                         frame,
                         12.,
                         grid,
-                        Stroke::new(1., p.line),
+                        Stroke::new(1.0_f32, p.line),
                         StrokeKind::Inside,
                     );
                     for x in (16..(width - 6.) as usize).step_by(26) {
@@ -363,7 +363,7 @@ impl Studio {
                             pos,
                             35.,
                             Stroke::new(
-                                if focused { 2.8 } else { 1.5 },
+                                if focused { 2.8_f32 } else { 1.5 },
                                 if running || focused { accent } else { p.line },
                             ),
                         );
@@ -372,7 +372,7 @@ impl Studio {
                             g.circle_stroke(
                                 pos,
                                 36. + phase * 10.,
-                                Stroke::new(1.6, accent.gamma_multiply(0.6 * (1. - phase))),
+                                Stroke::new(1.6_f32, accent.gamma_multiply(0.6 * (1. - phase))),
                             );
                         }
                         let clip = if low {
@@ -506,7 +506,7 @@ impl Studio {
                         ui.painter().line_segment([start, end], (1.5, p.quiet));
                         ui.painter().add(Shape::line(
                             vec![end - vec2(5., -4.), end, end - vec2(5., 4.)],
-                            Stroke::new(1.5, p.quiet),
+                            Stroke::new(1.5_f32, p.quiet),
                         ));
                         ui.label(T::new(b).color(color(b, p, &self.crew)).strong());
                         ui.colored_label(p.quiet, field(v, "kind").replace('_', " "));

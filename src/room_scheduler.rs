@@ -610,6 +610,9 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
         if engine == "local" {
             frame["port"] = who["port"].clone();
         }
+        if who["env_account"] == true {
+            frame["env_account"] = json!(true);
+        }
         frame["effort"] = json!(providers::effort(
             engine,
             text(&frame, "model"),
