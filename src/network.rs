@@ -133,10 +133,10 @@ impl Peer {
         let _ = self.0.flush();
     }
 }
-fn serve<F, G>(address: SocketAddr, announce: F, invoke: G) -> Result<()>
+pub(crate) fn serve<F, G>(address: SocketAddr, announce: F, invoke: G) -> Result<()>
 where
     F: FnOnce(String),
-    G: Fn(&V, &AtomicBool) -> Result<V> + Sync,
+    G: Fn(&V, &AtomicBool, Option<&std::path::Path>) -> Result<V> + Sync,
 {
     ensure!(
         private(address) && (address.port() == 0 || address.port() >= 1024),
@@ -201,41 +201,29 @@ where
                     .is_some_and(|p| p.starts_with("ZeroCollab team\nNative room.")),
             "Invalid or out of order turn"
         );
-        // Only one in-flight call. EOF, cancellation or unsolicited input while busy
-        // must cancel the CLI rather than let a disconnected project keep spending.
         tls.sock.set_nonblocking(true)?;
-        let result = std::thread::scope(|scope| -> Result<V> {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let flag = &stop;
-            let invoke = &invoke;
-            let work = scope.spawn(move || {
-                let _ = tx.send(invoke(&req, flag));
-            });
-            let answer = loop {
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(answer) => break answer,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("Worker stopped"),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        let result = dispatch(&req, &stop, &invoke, |callback| {
+            if let Some(value) = callback {
+                tls.sock.set_nonblocking(false)?;
+                packet(&mut tls, &serde_json::to_vec(value)?)?;
+                let answer =
+                    serde_json::from_slice(&receive(&mut tls, MAX_FRAME, &stop, Duration::MAX)?)?;
+                tls.sock.set_nonblocking(true)?;
+                return Ok(answer);
+            }
+            match tls.sock.peek(&mut [0]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(V::Null)
                 }
-                match tls.sock.peek(&mut [0]) {
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::TimedOut
-                                | io::ErrorKind::WouldBlock
-                                | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        continue;
-                    }
-                    _ => {
-                        stop.store(true, Ordering::Release);
-                        break Err(anyhow::anyhow!("Session ended during provider turn"));
-                    }
-                }
-            };
-            work.join().map_err(|_| anyhow::anyhow!("Worker stopped"))?;
-            answer
+                _ => bail!("Session ended during provider turn"),
+            }
         });
         tls.sock.set_nonblocking(false)?;
         let response = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -254,7 +242,7 @@ pub fn host(address: &str) -> Result<()> {
             println!("{code}");
             let _ = std::io::stdout().flush();
         },
-        providers::invoke,
+        providers::paired,
     )
 }
 
@@ -271,7 +259,7 @@ mod tests {
                 serve(
                     "127.0.0.1:0".parse().unwrap(),
                     |v| tx.send(v).unwrap(),
-                    |v, _| {
+                    |v, _, _| {
                         if v["seq"] == 0 {
                             bail!("Quota exhausted")
                         } else {

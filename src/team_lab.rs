@@ -13,7 +13,7 @@ impl Plan {
             && self
                 .packet
                 .as_ref()
-                .is_some_and(|v| matches!(v["v"].as_u64(), Some(3 | 4)))
+                .is_some_and(|v| matches!(v["v"].as_u64(), Some(3..=5)))
             && self
                 .turns
                 .iter()
@@ -122,7 +122,7 @@ impl Plan {
         if self
             .packet
             .as_ref()
-            .is_some_and(|v| matches!(v["v"].as_u64(), Some(3 | 4)))
+            .is_some_and(|v| matches!(v["v"].as_u64(), Some(3..=5)))
         {
             packet["compiler_rules"] = json!(
                 "Use fixed arrays or Vec::new() followed by resize. Do not use vec macros or boolean negation with an exclamation mark. Skip comments. Spell comparisons directly. The exact reviewer is specified by next."

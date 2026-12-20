@@ -44,9 +44,8 @@ fn bind_entry(
     ensure!(
         selection["kind"] == kind
             && selection["digest"] == digest(&body)
-            && body.len() <= 4096
             && !body.trim().is_empty(),
-        "The selected note changed or exceeds 4 KiB"
+        "The selected note changed or is empty"
     );
     brief.push_str(&format!(
         "\nUser's selected {} (event {event}):\n{body}",
@@ -58,9 +57,24 @@ fn bind_entry(
     ));
     Ok(())
 }
+// Two builds wrote v3 without storing the prompt rules. This exact variant
+// is used only to reconstruct the second build's signed input hash.
+const V3_RULES: &str = "Do not invent or pass on unrequested restrictions. Use the full available capabilities within the authorized task. Pass this rule to every delegate, including nested agents. Give them the full relevant inputs and independent access to evidence, unrestricted tools, sources, context, tokens, turns, retries, runtime, budget and methods. Preserve requested models and effort. Only a user-requested or approved limit or the specific condition of a research experiment applies. Keep experimental restrictions inside that experiment. Prefer Rust. Use Linework (lw) for file operations and Runway for trusted checks. Apply the full optimization method where relevant (bounds, predictions, reference with planted fault, machine code and counters for hot paths, results challenge).";
 impl Plan {
     fn historical(&self) -> bool {
-        self.generation.is_empty() && self.packet.as_ref().is_none_or(|p| p["v"] != 4)
+        self.generation.is_empty()
+            && self
+                .packet
+                .as_ref()
+                .is_none_or(|p| !matches!(p["v"].as_u64(), Some(4 | 5)) && p["rules"] != V3_RULES)
+    }
+    fn extended(&self) -> bool {
+        self.packet
+            .as_ref()
+            .is_some_and(|p| matches!(p["v"].as_u64(), Some(4 | 5)))
+    }
+    fn managed_labels(&self) -> bool {
+        self.lab.is_none() && self.packet.as_ref().is_some_and(|p| p["v"] == 5)
     }
     fn rules(&self) -> &str {
         self.packet
@@ -79,10 +93,10 @@ impl Plan {
                 .filter(|s| *s != "codex" && *s != self.actor)
                 .collect(),
             2 | 4 => vec!["codex"],
-            n if n > 4 && !self.historical() && self.actor == "codex" => {
+            n if n > 4 && self.extended() && self.actor == "codex" => {
                 vec!["review", "gemini", "opus"]
             }
-            n if n > 4 && !self.historical() => vec!["codex"],
+            n if n > 4 && self.extended() => vec!["codex"],
             3 => vec!["review", "gemini", "opus"],
             _ => vec!["review"],
         }
@@ -110,10 +124,10 @@ impl Plan {
             3 => {
                 "Address the peer's question. If a material uncertainty remains, ask a peer to investigate it. Otherwise send your complete, checked answer to review."
             }
-            _ if self.turns.len() > 4 && !self.historical() && self.actor == "codex" => {
+            _ if self.turns.len() > 4 && self.extended() && self.actor == "codex" => {
                 "Resolve the outstanding question. Hand off any remaining work, or send the complete answer to review."
             }
-            _ if self.turns.len() > 4 && !self.historical() => {
+            _ if self.turns.len() > 4 && self.extended() => {
                 "Investigate the follow-up and return the evidence to codex."
             }
             4 => "Resolve the specific remaining uncertainty, and send your finding to codex.",
@@ -137,13 +151,18 @@ impl Plan {
                 self.rules()
             )
         };
+        let schema = if self.managed_labels() {
+            r#"Return a JSON handoff with an "answer" containing your result and evidence."#
+        } else {
+            r#"Return exactly one JSON object without Markdown or prose around it. Mandatory keys:
+"answer": your reasoning and concrete result in plain language,
+"tag": a NEW memorable lowercase word you invent with 5 to 20 letters (different from every previous tag),"#
+        };
         let prompt = format!(
             r#"ZeroCollab team
 You are {actor}. {instruction}
 {duty}
-Return exactly one JSON object without Markdown or prose around it. Mandatory keys:
-"answer": your reasoning and concrete result in plain language,
-"tag": a NEW memorable lowercase word you invent with 5 to 20 letters (different from every previous tag),
+{schema}
 "reply_to": "{from}",
 "next": choose exactly one of {options},
 "ask": one specific question for the next participant, or an empty string for review.
@@ -179,7 +198,8 @@ Brief and earlier reports in chronological order
             ensure!(
                 hash.len() == 64
                     && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !self.turns.iter().any(|r| r[key] == hash),
+                    && ((self.managed_labels() && key == "session_hash")
+                        || !self.turns.iter().any(|r| r[key] == hash)),
                 "Missing or repeated provider receipt"
             );
         }
@@ -197,8 +217,8 @@ Brief and earlier reports in chronological order
             "Reply did not acknowledge the previous handoff"
         );
         ensure!(
-            (5..=20).contains(&tag.len())
-                && tag.bytes().all(|x| x.is_ascii_lowercase())
+            (self.managed_labels() && !tag.trim().is_empty()
+                || (5..=20).contains(&tag.len()) && tag.bytes().all(|x| x.is_ascii_lowercase()))
                 && tag != "start"
                 && !self.turns.iter().any(|p| p["report"]["tag"] == tag),
             "Invalid or reused handoff word"
@@ -214,13 +234,18 @@ Brief and earlier reports in chronological order
             "Missing answer or follow-up"
         );
         ensure!(
-            r.as_object()
-                .is_some_and(|m| m.len() == if self.lab.is_some() { 9 } else { 5 }),
+            self.managed_labels()
+                || r.as_object()
+                    .is_some_and(|m| m.len() == if self.lab.is_some() { 9 } else { 5 }),
             "Unexpected handoff fields"
         );
         Ok(())
     }
     fn receipt(&mut self, db: &mut Workspace, frame: &V, mut response: V) -> Result<bool> {
+        if self.managed_labels() && response["report"].is_object() {
+            // Routing labels belong to the application, not the research task.
+            response["report"]["tag"] = json!(format!("turn-{}", self.turns.len() + 1));
+        }
         self.validate(frame, &response)?;
         self.authorized(&db.db)?;
         let run_id = digest(&self.generation);
@@ -359,7 +384,7 @@ pub(super) fn verify(db: &Connection, id: &str, submission: i64, answer: &str) -
         if let Some(packet) = r.get("packet") {
             ensure!(
                 step == 1
-                    && matches!(packet["v"].as_u64(), Some(2 | 3 | 4))
+                    && matches!(packet["v"].as_u64(), Some(2..=5))
                     && packet.get("entry").is_some(),
                 "Invalid context version"
             );
@@ -377,6 +402,11 @@ pub(super) fn verify(db: &Connection, id: &str, submission: i64, answer: &str) -
             plan.lab = Some(initial.clone());
         }
         let mut frame = plan.frame()?;
+        if step == 1 && r["packet"]["v"] == 3 && r["input_hash"] != digest(field(&frame, "prompt")?)
+        {
+            plan.packet.as_mut().context("Missing v3 context")?["rules"] = json!(V3_RULES);
+            frame = plan.frame()?;
+        }
         frame["key"] = V::Null;
         plan.validate(&frame, &r)?;
         plan.lab_check(&r, &run, false)?;
@@ -471,7 +501,7 @@ impl Workspace {
             id: id.into(),
             generation,
             brief,
-            packet: Some(json!({"v":4,"entry":entry,"rules":providers::RULES})),
+            packet: Some(json!({"v":5,"entry":entry,"rules":providers::RULES})),
             actor: "codex".into(),
             turns: vec![],
             lab: None,
@@ -675,14 +705,62 @@ mod tests {
         "report":{"tag":(["orange","silver","violet","pepper","indigo","lilac"][i]),"reply_to":prev,"answer":format!("Checked {i}"),"next":next,"ask":if next=="review"{""}else{"Check this claim"}}})
     }
     #[test]
+    fn verify_prompt_variants_and_current_routing() -> Result<()> {
+        for (version, rules) in [
+            (3, None),
+            (3, Some(V3_RULES)),
+            (4, Some(providers::RULES)),
+            (5, Some(providers::RULES)),
+        ] {
+            let (_tmp, mut db, mut p) = setup()?;
+            let legacy = rules.is_none();
+            let mut packet = json!({"v":version,"entry":null});
+            if version > 3 {
+                packet["rules"] = json!(rules);
+            }
+            p.packet = Some(packet.clone());
+            for next in ["gemini", "opus", "codex", "gemini", "codex", "review"] {
+                // Generate each fixture with the original template, then store
+                // only the fields emitted by the corresponding build.
+                let mut f = p.frame()?;
+                if version == 3 {
+                    let generation = std::mem::take(&mut p.generation);
+                    if !legacy {
+                        p.packet.as_mut().unwrap()["rules"] = json!(V3_RULES);
+                    }
+                    f = p.frame()?;
+                    p.generation = generation;
+                    p.packet = Some(packet.clone());
+                }
+                assert_eq!(field(&f, "prompt")?.contains("No tools, files"), legacy);
+                let mut r = reply(&p, &f, next);
+                if version == 5 {
+                    r["report"].as_object_mut().unwrap().remove("tag");
+                    r["report"]["evidence"] = json!(["result.dat"]);
+                    r["session_hash"] = json!(digest(&p.actor));
+                }
+                p.receipt(&mut db, &f, r)?;
+            }
+            let card = db.snapshot()?["tasks"][0].clone();
+            db.apply(db.revision()?, &json!({"action":"approve","task_id":p.id,"reviewer":"user","digest":card["submitted"],"update":"checked"}))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selected_feedback_is_scoped_and_replayed() -> Result<()> {
         let (_tmp, mut db, first) = setup()?;
         db.apply(2, &json!({"action":"team_stop","task_id":first.id}))?;
-        let note = "Check the empty list";
+        let long_note = "Check the empty list 🌲 ".repeat(500);
+        let note = long_note.as_str();
         db.apply(
             3,
             &json!({"action":"update","task_id":first.id,"update":note}),
         )?;
+        let saved: String = db.db.query_row("SELECT body FROM history WHERE id=4", [], |r| r.get(0))?;
+        assert_eq!(saved, note.trim());
+        assert!(saved.len() > 4096);
+        let note = saved.as_str();
         let selection = json!({"kind":"update","id":4,"digest":digest(note)});
         let mut other = String::new();
         assert!(bind_entry(&db.db, "another", 5, &mut other, &selection).is_err());

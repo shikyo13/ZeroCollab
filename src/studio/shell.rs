@@ -327,9 +327,11 @@ impl Studio {
                                     let m = &self.runtime["agents"][key]["controls"]["selected"];
                                     if res
                                         .on_hover_text(format!(
-                                            "@{key}  ·  {}  {}",
+                                            "@{key}  ·  {}  {}\n{}   {}",
                                             field(m, "model"),
-                                            field(m, "effort")
+                                            field(m, "effort"),
+                                            field(&self.runtime["agents"][key], "state"),
+                                            field(&self.runtime["agents"][key], "detail")
                                         ))
                                         .clicked()
                                     {

@@ -30,7 +30,6 @@ fn sharable(e: &V) -> bool {
     e["actor"] == "user"
         && matches!(field(e, "kind"), "revise" | "update")
         && !body.trim().is_empty()
-        && body.len() <= 4096
 }
 impl Studio {
     pub(super) fn attach_note(&mut self, ui: &mut Ui, p: Paint) -> V {
@@ -262,48 +261,109 @@ impl Studio {
     }
     pub(super) fn handoffs(&mut self, ui: &mut Ui, p: Paint, run: &V) {
         let turns = items(run, "turns");
-        ScrollArea::vertical().id_salt(("handoffs",field(run,"run"))).auto_shrink([false,false]).show(ui,|ui|{
-            if let Some(ix)=run["packet"]["entry"]["id"].as_i64(){
-                Frame::new().fill(alpha(p.focus,16)).corner_radius(10.).inner_margin(13).show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.label(title(format!("Shared with the team    /    Note #{ix}"),14.).color(p.focus));
-                    if let Some(v)=self.trail.iter().find(|v|v["id"]==ix&&entry_link(v)==run["packet"]["entry"]){ui.label(field(v,"body"));}
-                    else{ui.small("Open the matching task entry to check its contents.");}
-                });
-            }
-            if !run["packet"].is_null(){ui.small("Each turn receives the current revision, test authors, the incoming question and up to four shared failures. Private cases stay in the lab.");}
-            for (i,t) in turns.iter().enumerate(){
-                let who=field(t,"actor");let next=field(t,"next");
-                let c=p.crew(id(who));
-                let selected=self.turn==Some(i);
-                Frame::new().fill(p.surface()).stroke((1.,if selected{c}else{p.line})).corner_radius(13.).inner_margin(15).show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui|{
-                        ui.small(format!("{:02}",i+1));emblem(ui,p,&self.crew,who,35.);
-                        ui.label(title(sentence(who),16.).color(c));
-                        let (r,_)=ui.allocate_exact_size(Vec2::splat(20.),egui::Sense::hover());icon(ui.painter(),r.center(),"Next",p.quiet,17.);
-                        if next!="review"{emblem(ui,p,&self.crew,next,35.);}
-                        ui.label(title(if next=="review"{"Your review".to_string()}else{sentence(next)},16.).color(p.crew(id(next))));
-                        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                            if ui.button(format!("Inspect T{}",i+1)).clicked(){self.turn=Some(i);self.tab=0;}
+        ScrollArea::vertical()
+            .id_salt(("handoffs", field(run, "run")))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(ix) = run["packet"]["entry"]["id"].as_i64() {
+                    Frame::new()
+                        .fill(alpha(p.focus, 16))
+                        .corner_radius(10.)
+                        .inner_margin(13)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                title(format!("Shared with the team    /    Note #{ix}"), 14.)
+                                    .color(p.focus),
+                            );
+                            if let Some(v) = self
+                                .trail
+                                .iter()
+                                .find(|v| v["id"] == ix && entry_link(v) == run["packet"]["entry"])
+                            {
+                                ui.label(field(v, "body"));
+                            } else {
+                                ui.small("Open the matching task entry to check its contents.");
+                            }
                         });
-                    });
-                    if !field(t,"ask").is_empty(){ui.label(T::new(field(t,"ask")).size(15.));}
-                    let summary=&t["summary"];
-                    ui.horizontal_wrapped(|ui|{
-                        if let Some((n,bad))=stats(summary){
-                            ui.label(title(format!("{} / {n} passed",n-bad),14.).color(if bad==0{p.high()}else{p.stages[2]}));
-                        }
-                        ui.small(format!("{} new cases   ·   {}   ·   {}",items(t,"tests").len(),dashboard::action_name(t),duration(t["ms"].as_u64().unwrap_or(0))));
-                    });
-                    ui.push_id(i,|ui|{
-                        let label=if next=="review"{"Final assessment"}else if turns.get(i+1).is_some(){"Read response"}else{"Awaiting response"};
-                        if next=="review"||turns.get(i+1).is_some(){
-                            ui.collapsing(label,|ui|{ui.label(field(if next=="review"{t}else{&turns[i+1]},"answer"));});
-                        }
-                    });
-                });
-            }
-        });
+                }
+                for (i, t) in turns.iter().enumerate() {
+                    let who = field(t, "actor");
+                    let next = field(t, "next");
+                    let c = p.crew(id(who));
+                    let selected = self.turn == Some(i);
+                    Frame::new()
+                        .fill(p.surface())
+                        .stroke((1., if selected { c } else { p.line }))
+                        .corner_radius(13.)
+                        .inner_margin(15)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(format!("{:02}", i + 1));
+                                emblem(ui, p, &self.crew, who, 35.);
+                                ui.label(title(sentence(who), 16.).color(c));
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.), egui::Sense::hover());
+                                icon(ui.painter(), r.center(), "Next", p.quiet, 17.);
+                                if next != "review" {
+                                    emblem(ui, p, &self.crew, next, 35.);
+                                }
+                                ui.label(
+                                    title(
+                                        if next == "review" {
+                                            "Your review".to_string()
+                                        } else {
+                                            sentence(next)
+                                        },
+                                        16.,
+                                    )
+                                    .color(p.crew(id(next))),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button(format!("Inspect T{}", i + 1)).clicked() {
+                                        self.turn = Some(i);
+                                        self.tab = 0;
+                                    }
+                                });
+                            });
+                            if !field(t, "ask").is_empty() {
+                                ui.label(T::new(field(t, "ask")).size(15.));
+                            }
+                            let summary = &t["summary"];
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some((n, bad)) = stats(summary) {
+                                    ui.label(
+                                        title(format!("{} / {n} passed", n - bad), 14.)
+                                            .color(if bad == 0 { p.high() } else { p.stages[2] }),
+                                    );
+                                }
+                                ui.small(format!(
+                                    "{} new cases   ·   {}   ·   {}",
+                                    items(t, "tests").len(),
+                                    dashboard::action_name(t),
+                                    duration(t["ms"].as_u64().unwrap_or(0))
+                                ));
+                            });
+                            ui.push_id(i, |ui| {
+                                let label = if next == "review" {
+                                    "Final assessment"
+                                } else if turns.get(i + 1).is_some() {
+                                    "Read response"
+                                } else {
+                                    "Awaiting response"
+                                };
+                                if next == "review" || turns.get(i + 1).is_some() {
+                                    ui.collapsing(label, |ui| {
+                                        ui.label(field(
+                                            if next == "review" { t } else { &turns[i + 1] },
+                                            "answer",
+                                        ));
+                                    });
+                                }
+                            });
+                        });
+                }
+            });
     }
 }

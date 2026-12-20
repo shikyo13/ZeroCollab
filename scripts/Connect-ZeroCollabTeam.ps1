@@ -5,7 +5,8 @@
 param(
     [Parameter(Mandatory)][System.Management.Automation.Runspaces.PSSession] $Session,
     [ValidatePattern('^[0-9a-f]{32}$')][string] $PairCode,
-    [switch] $Room
+    [switch] $Room,
+    [string] $Workspace = $(if ($env:ZEROCOLLAB_WORKSPACE) { $env:ZEROCOLLAB_WORKSPACE } else { (Get-Location).ProviderPath })
 )
 $ErrorActionPreference='Stop'
 if (-not $Session.VMId -or $Session.State -ne 'Opened') {throw 'An open PowerShell Direct session to a trusted VM is required.'}
@@ -35,7 +36,10 @@ try {
     Remove-Variable -Name PairCode -Scope Local
     $process.StartInfo.FileName=$program
     $process.StartInfo.Arguments=if($Room){'--room-stdio'}else{'--stdio'}
-    $process.StartInfo.WorkingDirectory=$PSScriptRoot
+    $workspacePath = Get-Item -LiteralPath $Workspace -ErrorAction Stop
+    if (!$workspacePath.PSIsContainer -or $workspacePath.PSProvider.Name -ne 'FileSystem') {throw 'Choose a workspace folder'}
+    $process.StartInfo.WorkingDirectory=$workspacePath.FullName
+    $process.StartInfo.EnvironmentVariables['ZEROCOLLAB_WORKSPACE']=$workspacePath.FullName
     $process.StartInfo.UseShellExecute=$false
     $process.StartInfo.CreateNoWindow=$true
     $process.StartInfo.RedirectStandardInput=$true
@@ -49,7 +53,7 @@ try {
             $data=$conn.Pending.GetAwaiter().GetResult()
             if ($null -ne $data) { $conn.Pending=$conn.Reader.ReadLineAsync(); $data }
         }
-        if ($line -ceq 'COMMITTED' -and ($Room -or $i -eq 5 -or $i -eq 7)) {
+        if ($line -ceq 'COMMITTED') {
             Invoke-Command -Session $Session -ScriptBlock { $global:ZeroCollabWorkerLink.Writer.WriteLine('ACK') }
             if ($Room) { 'Room finished dispatching. Check the saved work and outstanding requests.' }
             else { 'Workspace committed the submission for human review.' }

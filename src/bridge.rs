@@ -27,6 +27,77 @@ fn decode(s: &[u8]) -> Result<V> {
     )?)
 }
 
+/// A provider worker can call back into the running turn over the existing
+/// authenticated transport. Only the room process knows the owner's DB path.
+fn dispatch(
+    frame: &V,
+    stop: &AtomicBool,
+    invoke: &(impl Fn(&V, &AtomicBool, Option<&std::path::Path>) -> Result<V> + Sync),
+    mut exchange: impl FnMut(Option<&V>) -> Result<V>,
+) -> Result<V> {
+    let dir = (frame["room_tools"] == 1)
+        .then(tempfile::tempdir)
+        .transpose()?;
+    let path = dir.as_ref().map(|d| d.path().join("turn.zc-relay"));
+    let relay = path.as_ref().map(rusqlite::Connection::open).transpose()?;
+    if let Some(db) = &relay {
+        db.execute_batch("CREATE TABLE calls(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,args TEXT,reply TEXT); CREATE INDEX pending_calls ON calls(id) WHERE reply IS NULL")?;
+    }
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let relay_path = path.as_deref();
+        scope.spawn(move || {
+            let _ = tx.send(invoke(frame, stop, relay_path));
+        });
+        let result = (|| -> Result<Result<V>> {
+            loop {
+                let done = match rx.recv_timeout(Duration::from_millis(if relay.is_some() {
+                    25
+                } else {
+                    250
+                })) {
+                    Ok(answer) => Some(answer),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => bail!("Worker stopped"),
+                };
+                ensure!(!stop.load(Ordering::Acquire), "Session ended during turn");
+                if let Some(db) = &relay {
+                    use rusqlite::OptionalExtension;
+                    loop {
+                        let next:Option<(i64,String,String)>=db.prepare_cached("SELECT id,name,args FROM calls WHERE reply IS NULL ORDER BY id LIMIT 1")?.query_row([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+                        let Some((id, name, args)) = next else { break };
+                        let call = json!({"callback":name,"id":id,"args":serde_json::from_str::<V>(&args)?});
+                        let answer = exchange(Some(&call))?;
+                        ensure!(answer["callback_id"] == id, "Out of order room reply");
+                        if name.is_empty() {
+                            db.execute("DELETE FROM calls WHERE id=?1", [id])?;
+                        } else {
+                            db.execute(
+                                "UPDATE calls SET reply=?2 WHERE id=?1",
+                                rusqlite::params![id, answer.to_string()],
+                            )?;
+                        }
+                    }
+                }
+                if let Some(answer) = done {
+                    return Ok(answer);
+                }
+                exchange(None)?;
+            }
+        })();
+        if result.is_err() {
+            stop.store(true, Ordering::Release);
+            if let Some(db) = relay {
+                let _ = db.execute(
+                    "UPDATE calls SET reply=?1 WHERE reply IS NULL",
+                    [json!({"error":"Disconnected"}).to_string()],
+                );
+            }
+        }
+        result?
+    })
+}
+
 pub fn worker() -> Result<()> {
     worker_mode(false)
 }
@@ -67,7 +138,14 @@ pub fn worker_mode(room: bool) -> Result<()> {
                         .is_some_and(|p| p.starts_with("ZeroCollab team\nNative room."))),
             "Out of order worker frame"
         );
-        let result = match providers::invoke(&frame, &stop) {
+        let result = match dispatch(&frame, &stop, &providers::paired, |request| {
+            let Some(request) = request else {
+                return Ok(V::Null);
+            };
+            writeln!(output, "{}", encode(request)?)?;
+            output.flush()?;
+            decode(&rx.recv().context("Room disconnected")?)
+        }) {
             Ok(v) => v,
             Err(e) => json!({"error":format!("{e:#}"),"key":frame["key"]}),
         };
@@ -117,6 +195,39 @@ impl Backend {
             // gets lost. Never retry a paid turn to recover an acknowledgement.
             let _ = pipe::read(f, &AtomicBool::new(false), Duration::from_secs(4), 16);
         }
+    }
+    pub(crate) fn room_turn(
+        &mut self,
+        mut frame: V,
+        stop: &AtomicBool,
+        path: &std::path::Path,
+    ) -> Result<V> {
+        let key = providers::field(&frame, "key")?.to_owned();
+        frame["room_tools"] = json!(1);
+        let mut response = self.exchange(&frame, stop)?;
+        while let Some(name) = response["callback"].as_str() {
+            let args = &response["args"];
+            let result = (|| -> Result<V> {
+                if name.is_empty() {
+                    let db = rusqlite::Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                    )?;
+                    ensure!(db.execute("INSERT INTO tool_events(token,label,event) SELECT token,?2,?3 FROM jobs WHERE token=?1 AND state='running'",
+                        rusqlite::params![key,providers::field(args,"label")?,args["event"].to_string()])?==1,"Turn ended");
+                    Ok(V::Null)
+                } else {
+                    crate::workspace::room::agent::call(path, &key, name, args)
+                }
+            })();
+            let mut ack = match result {
+                Ok(result) => json!({"result":result}),
+                Err(e) => json!({"error":format!("{e:#}")}),
+            };
+            ack["callback_id"] = response["id"].clone();
+            response = self.exchange(&ack, stop)?;
+        }
+        Ok(response)
     }
     pub fn exchange(&mut self, frame: &V, stop: &AtomicBool) -> Result<V> {
         match self {

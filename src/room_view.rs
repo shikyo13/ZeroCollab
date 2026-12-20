@@ -143,7 +143,7 @@ impl Room {
         let is_paused = paused(db)?;
         let jobs = rows(
             db,
-            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'bytes',json_extract(j.info,'$.bytes'),'parent',json_extract(j.info,'$.parent'),'scope_warning',json_extract(j.info,'$.scope_warning'),'model',json_extract(j.info,'$.model'),'effort',(SELECT effort FROM attempts a WHERE a.token=j.token),'sealed',EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0),'draft',CASE WHEN j.state='running' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) THEN (SELECT substr(group_concat(piece,'' ORDER BY idx),-650) FROM (SELECT e.id as idx, json_extract(event,'$.text') AS piece FROM tool_events e WHERE e.token=j.token AND e.label='Message' ORDER BY e.id DESC LIMIT 32) AS tail) END,'tool',(SELECT label FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) ORDER BY e.id DESC LIMIT 1)) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
+            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'failures',json_extract(j.info,'$.failures'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'bytes',json_extract(j.info,'$.bytes'),'parent',json_extract(j.info,'$.parent'),'scope_warning',json_extract(j.info,'$.scope_warning'),'model',json_extract(j.info,'$.model'),'effort',(SELECT effort FROM attempts a WHERE a.token=j.token),'sealed',EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0),'draft',CASE WHEN j.state='running' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) THEN (SELECT substr(group_concat(piece,'' ORDER BY idx),-650) FROM (SELECT e.id as idx, json_extract(event,'$.text') AS piece FROM tool_events e WHERE e.token=j.token AND e.label='Message' ORDER BY e.id DESC LIMIT 32) AS tail) END,'tool',(SELECT label FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) ORDER BY e.id DESC LIMIT 1)) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
         )?;
         let sessions = rows(
             db,
@@ -196,21 +196,57 @@ impl Room {
                 .iter()
                 .filter(|r| r["agent"] == *k && r["state"] == "queued")
                 .count();
-            let status = if paused {
-                "stopped"
-            } else if current.is_some() {
-                "working"
-            } else if queued > 0 {
-                "queued"
-            } else {
-                "idle"
-            };
             let engine = text(v, "engine").to_owned();
             let model = providers::profile_model(v)?.to_owned();
+            let effort = providers::effort(&engine, &model, text(v, "effort")).to_owned();
+            let previous: Option<(Option<String>, bool)> = db
+                .prepare_cached(
+                    "SELECT a.error, EXISTS(SELECT 1 FROM receipts r WHERE r.token=a.token)
+                 FROM attempts a WHERE actor=?1 AND model=?2 AND effort=?3
+                 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=a.task AND t.visible=0)
+                 ORDER BY a.rowid DESC LIMIT 1",
+                )?
+                .query_row(params![k, model, effort], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            let pending = jobs
+                .iter()
+                .find(|j| j["agent"] == *k && j["state"] == "queued")
+                .or_else(|| jobs.iter().find(|j| j["agent"] == *k));
+            let (status, detail) = if paused {
+                ("stopped", String::new())
+            } else if let Some(r) = current {
+                ("working", text(r, "title").to_owned())
+            } else if let Some(j) = pending {
+                let reason = text(j, "reason").to_owned();
+                match text(j, "state") {
+                    "queued" if connection["connected"] != true => {
+                        ("waiting", "No worker connected".to_owned())
+                    }
+                    "queued" if j["failures"].as_u64().unwrap_or_default() > 0 => {
+                        ("retrying", reason)
+                    }
+                    "queued" => ("queued", reason),
+                    "goal_pause" | "interrupted" => ("paused", reason),
+                    "failed" => ("failed", reason),
+                    _ => ("blocked", reason),
+                }
+            } else if connection["connected"] != true {
+                ("offline", "No worker connected".to_owned())
+            } else {
+                match previous {
+                    Some((Some(reason), _)) => ("interrupted", reason),
+                    Some((None, true)) => ("idle", "Last turn completed".to_owned()),
+                    _ => ("unverified", "No completed turn on this profile".to_owned()),
+                }
+            };
+            v["detail"] = json!(detail);
             v["state"] = json!(status);
             v["queued"] = json!(queued);
-            v["controls"] = json!({"selected":{"model":model,"effort":providers::effort(&engine,&model,text(v,"effort"))}});
-            let mut person = json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":if paused{"Stopped"}else{""}});
+            v["controls"] = json!({"selected":{"model":model,"effort":effort}});
+            let mut person =
+                json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":detail});
             if let Some(r) = current {
                 runs.push(r);
                 person["task_title"] = r["title"].clone();
@@ -218,19 +254,19 @@ impl Room {
                 person["activity"] = json!(r["tool"].as_str().unwrap_or(text(r, "title")));
             }
             if current.is_none()
-                && let Some(j) = jobs.iter().find(|j| j["agent"] == *k)
+                && let Some(j) = pending
             {
                 person["task_id"] = j["task_id"].clone();
                 person["task_title"] = j["title"].clone();
                 person["activity"] = j["reason"].clone();
-                if !paused {
+                if status == "queued" {
                     person["reason"] =
                         json!(format!("Next • {}\n{}", text(j, "phase"), text(j, "title")));
                 }
             }
             if !paused
                 && current.is_none()
-                && queued == 0
+                && status == "idle"
                 && let Some(last) = receipts.iter().find(|r| r["actor"] == *k)
             {
                 if let Some(t) = state["tasks"]

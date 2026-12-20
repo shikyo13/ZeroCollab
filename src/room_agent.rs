@@ -391,31 +391,70 @@ fn attachment_id(source: &str) -> Result<i64> {
         .parse()?)
 }
 
+/// Shared by the local CLI, the MCP interface and the paired worker.
+pub fn journal_sql(kind: &str) -> Result<&'static str> {
+    Ok(match kind {
+        "tasks" => {
+            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch)"
+        }
+        "history" => {
+            "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
+        }
+        "posts" => {
+            "SELECT json_object('id',id,'channel',channel,'by',actor,'kind',kind,'task',task,'body',body,'at',created) AS doc FROM posts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=posts.task AND t.visible=0) ORDER BY id"
+        }
+        "records" => {
+            "SELECT json_object('id',id,'by',actor,'kind',kind,'task',task,'text',body,'state',state,'result',result,'reference',ref,'at',created) AS doc FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id"
+        }
+        "turns" => {
+            "SELECT json_object('id',id,'run',run,'by',actor,'task',task,'turn',turn,'phase',phase,'reason',reason,'at',created,'data',json_remove(data,'$.reply.key')) AS doc FROM receipts WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
+        }
+        "attempts" | "prompts" => {
+            "SELECT json_object('id',rowid,'run',run,'by',actor,'model',model,'effort',effort,'task',task,'prompt',prompt,'error',error,'saved',json_remove((SELECT data FROM pending_replies p WHERE p.token=attempts.token),'$.reply.key'),'at',started) AS doc FROM attempts WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY rowid"
+        }
+        "tools" => {
+            "SELECT json_object('id',e.id,'attempt',a.rowid,'run',a.run,'by',a.actor,'task',a.task,'tool',e.label,'event',json(e.event),'at',e.created) AS doc FROM tool_events e JOIN attempts a ON e.token=a.token WHERE a.task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY e.id"
+        }
+        _ => anyhow::bail!("Choose tasks, history, posts, records, turns, prompts or tools"),
+    })
+}
+
 fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
     let section = text(args, "section");
-    let mut out = match section {
-        "participants" => return Ok(c["agents"].clone()),
-        "overview" | "" => {
-            return Ok(
-                json!({"goal":c["goal"],"team":c["agents"],"folders":c["linked_folders"],"attachments":materials::library(db)?}),
-            );
+    let journal = section.strip_prefix("journal/").or_else(|| {
+        matches!(
+            section,
+            "tools" | "turns" | "prompts" | "attempts" | "history"
+        )
+        .then_some(section)
+    });
+    let mut out = if let Some(kind) = journal {
+        view::rows(db, journal_sql(kind)?)?
+    } else {
+        match section {
+            "participants" => return Ok(c["agents"].clone()),
+            "overview" | "" => {
+                return Ok(
+                    json!({"goal":c["goal"],"team":c["agents"],"folders":c["linked_folders"],"attachments":materials::library(db)?}),
+                );
+            }
+            "tasks" => view::rows(
+                db,
+                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('by',actor,'kind',kind,'body',body,'at',created)) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
+            )?,
+            "messages" | "posts" => view::rows(
+                db,
+                "SELECT json_object('id',p.id,'task_id',p.task,'by',p.actor,'channel',p.channel,'text',p.body,'at',p.created,'attachment',CASE WHEN m.hash IS NOT NULL THEN '/uploads/'||p.id END) FROM posts p LEFT JOIN material m ON m.post=p.id WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id",
+            )?,
+            "patches" | "review_artifact" => view::rows(
+                db,
+                "SELECT json_object('task_id',task,'path',path,'base',base,'candidate',candidate,'published',published) FROM file_edits",
+            )?,
+            _ => view::rows(
+                db,
+                "SELECT json_object('id',id,'task_id',task,'owner',recipient,'by',actor,'kind',kind,'text',body,'result',result,'ref',ref,'status',state,'at',created) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns p WHERE p.task=records.task AND p.visible=0) ORDER BY id",
+            )?,
         }
-        "tasks" => view::rows(
-            db,
-            "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('by',actor,'kind',kind,'body',body,'at',created)) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
-        )?,
-        "messages" | "posts" => view::rows(
-            db,
-            "SELECT json_object('id',p.id,'task_id',p.task,'by',p.actor,'channel',p.channel,'text',p.body,'at',p.created,'attachment',CASE WHEN m.hash IS NOT NULL THEN '/uploads/'||p.id END) FROM posts p LEFT JOIN material m ON m.post=p.id WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id",
-        )?,
-        "patches" | "review_artifact" => view::rows(
-            db,
-            "SELECT json_object('task_id',task,'path',path,'base',base,'candidate',candidate,'published',published) FROM file_edits",
-        )?,
-        _ => view::rows(
-            db,
-            "SELECT json_object('id',id,'task_id',task,'owner',recipient,'by',actor,'kind',kind,'text',body,'result',result,'ref',ref,'status',state,'at',created) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns p WHERE p.task=records.task AND p.visible=0) ORDER BY id",
-        )?,
     };
     let query = text(args, "query").to_lowercase();
     out.retain(|v| {
@@ -427,9 +466,11 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             _ => true,
         };
         category
-            && ["owner", "task_id", "status"]
-                .iter()
-                .all(|k| text(args, k).is_empty() || v[*k] == args[*k])
+            && ["owner", "task_id", "status"].iter().all(|k| {
+                text(args, k).is_empty()
+                    || v[*k] == args[*k]
+                    || (*k == "task_id" && v["task"] == args[*k])
+            })
             && (query.is_empty() || v.to_string().to_lowercase().contains(&query))
             && args["after_id"]
                 .as_i64()

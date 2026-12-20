@@ -167,6 +167,38 @@ impl Room {
     }
 }
 
+// Temporary on the provider computer for one paired turn. The same MCP
+// binary can use the owning project's tools without copying its database
+// or accepting a host-supplied filesystem path.
+#[cfg(feature = "desktop")]
+pub fn is_relay(path: &std::path::Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new("turn.zc-relay"))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn relay_call(path: &std::path::Path, name: &str, args: &V) -> Result<V> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute(
+        "INSERT INTO calls(name,args) VALUES(?1,?2)",
+        rusqlite::params![name, args.to_string()],
+    )?;
+    let id = db.last_insert_rowid();
+    let mut query = db.prepare("SELECT reply FROM calls WHERE id=?1")?;
+    loop {
+        let reply: Option<String> = query.query_row([id], |r| r.get(0))?;
+        if let Some(raw) = reply {
+            let body: V = serde_json::from_str(&raw)?;
+            if let Some(msg) = body["error"].as_str() {
+                bail!("{msg}")
+            }
+            return body.get("result").cloned().context("Missing room response");
+        }
+        ensure!(path.exists(), "The worker disconnected");
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
 pub enum Run {
     Loopback {
         room: Room,
@@ -222,6 +254,8 @@ impl Run {
             Self::Loopback { room, route } => {
                 room.post(route, &json!({"tool":name,"arguments":args}), seconds)
             }
+            #[cfg(feature = "desktop")]
+            Self::Project { path, .. } if is_relay(path) => relay_call(path, name, args),
             #[cfg(feature = "desktop")]
             Self::Project { path, token } => {
                 crate::workspace::room::agent::call(path, token, name, args)

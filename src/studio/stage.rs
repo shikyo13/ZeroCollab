@@ -300,7 +300,7 @@ impl Studio {
                         let current = self.native
                             && !sealed
                             && (running && !voice.is_some_and(|s| s.draft)
-                                || matches!(state, "queued" | "stopped"));
+                                || !matches!(state, "working" | "idle"));
                         let speech = if current {
                             if running {
                                 field(who, "activity")
@@ -321,7 +321,7 @@ impl Studio {
                             field(who, "activity")
                         } else {
                             match state {
-                                "idle" => "Ready for a task",
+                                "idle" => "Last turn completed",
                                 "stopped" => "Stopped",
                                 "failed" => "Needs attention",
                                 _ => "Waiting for activity",
@@ -330,7 +330,9 @@ impl Studio {
                         let tw = (span - 23.).min(483.);
                         let bubble_rect =
                             Rect::from_center_size(pos2(pos.x, frame.top() + 74.), vec2(tw, 120.));
-                        let headline = if current {
+                        let headline = if current && !running {
+                            state
+                        } else if current {
                             "Current task"
                         } else if sealed {
                             "Sealed position"

@@ -10,7 +10,9 @@ pub(super) fn enqueue(
     extra: &V,
 ) -> Result<()> {
     ensure!(
-        delay >= 0 && enabled(c, actor),
+        delay >= 0
+            && (enabled(c, actor)
+                || (extra["panel"].is_string() && extra["panel_profile"].is_object())),
         "Choose an enabled teammate and a valid delay"
     );
     let mut plan = extra.clone();
@@ -356,11 +358,23 @@ const READY:&str="SELECT j.task,j.id,j.actor,j.phase,j.info,w.title,w.details,w.
  AND NOT EXISTS(WITH RECURSIVE ancestry(id) AS (SELECT parent FROM subtasks WHERE child=j.task UNION SELECT s.parent FROM subtasks s JOIN ancestry a ON s.child=a.id)
      SELECT 1 FROM ancestry a JOIN options o ON o.id=1 WHERE a.id=json_extract(o.value,'$.goal.id') AND json_extract(o.value,'$.goal.status') IN ('paused','blocked','complete','withdrawn'))
  ORDER BY w.priority,j.due,w.changed,j.id";
+#[cfg(test)]
 pub(super) fn claim(db: &mut Connection, seq: u64) -> Result<Option<V>> {
     claim_for(db, seq, None)
 }
 
 pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> Result<Option<V>> {
+    select_turn(db, seq, folder, false)
+}
+pub(super) fn claim_paired(db: &mut Connection, seq: u64) -> Result<Option<V>> {
+    select_turn(db, seq, None, true)
+}
+fn select_turn(
+    db: &mut Connection,
+    seq: u64,
+    folder: Option<&str>,
+    paired: bool,
+) -> Result<Option<V>> {
     if paused(db)? {
         return Ok(None);
     }
@@ -375,7 +389,10 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
             continue;
         }
         let info: V = serde_json::from_str(&get(4)?)?;
-        if get(3)? == "project" && (folder.is_none() || folder != info["folder"].as_str()) {
+        if get(3)? == "project"
+            && !paired
+            && (folder.is_none() || folder != info["folder"].as_str())
+        {
             continue;
         }
         if info["automatic"] == true && c["limits"]["ready_task_wakes"] != 1 {
@@ -595,6 +612,14 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
                 "Use your own tools to inspect project files, Git and the room. Run \"{}\" --journal [tasks|history|posts|records|turns|prompts|tools] [search text] from your shell for the full project record, including failed attempts, supervisor actions and prior user directions. Use the ZeroCollab MCP tools or the same executable with --tools for schemas and --call TOOL followed by JSON or JSON on stdin. room_task handles assignments, room_update saves results, room_followup and room_review contact peers. Return the requested handoff when done. During a sealed panel keep conclusions in your response or room_update until reveal.",
                 bin.display()
             ));
+        }
+        if paired {
+            context["workspace_note"] = json!(
+                "Your working directory is the workspace on the connected computer. Check that it matches the requested project. The owning computer's paths are references. State any missing source or checkout discrepancy."
+            );
+            context["evidence"] = json!(
+                "Use the connected project's ZeroCollab MCP tools, including room_read with sections history, tasks, posts, records, turns, prompts or tools. You can also run the executable named by ZEROCOLLAB_ROOM_TOOL with --call TOOL JSON or --journal SECTION. Inspect original files and measurements directly. Keep private panel positions in your response or room_update until reveal."
+            );
         }
         let model = providers::profile_model(who)?;
         let resume = prior_context(
@@ -842,6 +867,27 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
     info["saved_reply"] = V::Null;
     info["recovery"] = V::Null;
     if info["panel"].is_string() {
+        if changed {
+            info["reason"] = json!("Updated direction");
+            info["saved_reply"] = report.clone();
+            info["recovery"] = json!(
+                "The owner corrected the assignment before reveal. Update your position using that correction."
+            );
+            tx.execute(
+                "UPDATE jobs SET state='queued',token='',due=unixepoch(),info=?2 WHERE task=?1",
+                params![task, info.to_string()],
+            )?;
+            tx.execute("UPDATE work SET status='open' WHERE id=?1", [&task])?;
+            activity(
+                &tx,
+                &task,
+                &actor,
+                "recheck",
+                "Awaiting a position on the updated assignment",
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         ensure!(phase == "answer", "Unexpected discussion role");
         decisions::collect(&tx, &task, &actor, &info, body)?;
         decisions::advance(&tx, &c, &info)?;

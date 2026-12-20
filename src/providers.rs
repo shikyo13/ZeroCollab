@@ -516,34 +516,56 @@ fn explain(bytes: &[u8]) -> &'static str {
     }
 }
 
-// Return the last complete handoff even if a provider also wrote prose,
-// quoted examples, code containing braces, or a Markdown fence.
+// Consume whole JSON values. A nested example, inline quotation or an
+// unfinished example in prose is evidence, not a command from the provider.
 fn handoff(text: &str) -> V {
-    let text = text.trim();
-    let text = text
+    let original = text.trim();
+    let text = original
         .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
+        .or_else(|| original.strip_prefix("```"))
         .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text)
+        .unwrap_or(original)
         .trim();
-    if let Ok(v) = serde_json::from_str::<V>(text)
-        && v.is_object()
-    {
-        return v;
+    let mut end = 0;
+    let mut candidate = None;
+    let mut previous_report = false;
+    for (start, _) in text.match_indices(['{', '[']) {
+        if start < end {
+            continue;
+        }
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<V>();
+        let Some(Ok(v)) = values.next() else { continue };
+        let gap = &text[end..start];
+        let separated = gap.rsplit_once('\n').map_or(
+            gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
+            |(_, line)| line.trim().is_empty(),
+        );
+        end = start + values.byte_offset();
+        previous_report = (v["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && v["decision"].is_string())
+            || (v["answer"].is_string() && v["next"].is_string());
+        if previous_report {
+            candidate = separated.then_some(v);
+        } else if !gap.trim().is_empty() {
+            candidate = None;
+        }
     }
-    // Locate the last complete handoff, even with multiple examples or a trailer.
-    for (start, _) in text.rmatch_indices('{') {
-        if let Some(Ok(v)) = serde_json::Deserializer::from_str(&text[start..])
-            .into_iter::<V>()
-            .next()
-            && (v["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-                && v["decision"].is_string()
-                || v["answer"].is_string() && v["next"].is_string())
+    if let Some(v) = candidate {
+        let tail = &text[end..];
+        // Some clients append a status line. Never close work on a completion
+        // contradicted or qualified by subsequent prose.
+        if tail.trim().is_empty()
+            || (tail.trim_start_matches([' ', '\t', '\r']).starts_with('\n')
+                && !matches!(
+                    v["decision"].as_str(),
+                    Some("finish" | "approve" | "deliver")
+                )
+                && !v["next"].is_string())
         {
             return v;
         }
     }
-    json!({"decision":"note","text":text})
+    json!({"decision":"note","text":original})
 }
 
 #[cfg(test)]
@@ -731,6 +753,7 @@ fn parse_stream(
                     // Recover an exact handoff since the last tool, retaining the trailer.
                     if !opus_handoff.is_empty()
                         && handoff(&text)["decision"] == "note"
+                        && !text.contains('{')
                         && serde_json::from_str::<V>(&text).is_err()
                     {
                         trailer = json!(text);
@@ -824,6 +847,10 @@ pub(crate) fn room_binary() -> Result<PathBuf> {
 }
 
 pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
+    paired(frame, stop, None)
+}
+
+pub(crate) fn paired(frame: &V, stop: &AtomicBool, relay: Option<&std::path::Path>) -> Result<V> {
     // A paired worker runs in its operator's workspace, never in a working
     // directory supplied by the other computer.
     let folder = env::var_os("ZEROCOLLAB_WORKSPACE")
@@ -837,7 +864,28 @@ pub fn invoke(frame: &V, stop: &AtomicBool) -> Result<V> {
             .context("Missing request")?
             .remove(name);
     }
-    on_this_pc(&request, stop, Some(&folder), Duration::MAX, |_, _| {})
+    let Some(path) = relay else {
+        return on_this_pc(&request, stop, Some(&folder), Duration::MAX, |_, _| {});
+    };
+    request["journal"] = json!(path);
+    let events =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let report = move |label: &str, value: &V| {
+        let event = evidence(label, value);
+        if let Err(error) = events.execute(
+            "INSERT INTO calls(name,args) VALUES('',?1)",
+            [json!({"label":label,"event":event}).to_string()],
+        ) {
+            eprintln!("Could not forward {label}: {error}");
+        }
+    };
+    report(
+        "Workspace",
+        &json!({"path":folder,"paired":true,"room_tool":room_binary()?.is_file()}),
+    );
+    let mut reply = on_this_pc(&request, stop, Some(&folder), Duration::MAX, report)?;
+    reply["paired_room_tools"] = json!(true);
+    Ok(reply)
 }
 
 pub(crate) fn on_this_pc(
@@ -898,6 +946,7 @@ pub(crate) fn on_this_pc(
     account(&mut cmd, who, frame["env_account"] == true);
     if let Some(room) = frame["journal"].as_str() {
         cmd.env("ZEROCOLLAB_JOURNAL", room)
+            .env("ZEROCOLLAB_ROOM_TOOL", &tool)
             .env("ZEROCOLLAB_TURN", key);
     }
     let (status, result, errors) = runner::stream(
@@ -1087,6 +1136,32 @@ mod tests {
         let frame = json!({"provider":"opus","model":"different","version":2,"folder":"C:/"});
         assert!(invoke(&frame, &AtomicBool::new(false)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn quoted_or_nested_decisions_are_retained_without_executing_them() {
+        let finish = r#"{"decision":"finish","text":"all passed"}"#;
+        for text in [
+            format!("Work incomplete. Do not do this: {finish} Tests still fail."),
+            format!("Example: {finish}"),
+            format!("Example:\n{finish}\nTests still fail."),
+            format!("> {finish}"),
+            format!("{{\"unrelated\":{finish}}}"),
+            format!("[{finish}]"),
+            format!("The sample is `{finish}`."),
+        ] {
+            assert_eq!(handoff(&text), json!({"decision":"note","text":text}));
+        }
+        for text in [
+            format!("```json\n{finish}\n```"),
+            format!("Results\n{finish}"),
+            format!("{finish}\n{finish}"),
+        ] {
+            assert_eq!(handoff(&text)["decision"], "finish");
+        }
+        let outer =
+            format!("{{\"decision\":\"continue\",\"text\":\"Checking\",\"sample\":{finish}}}");
+        assert_eq!(handoff(&outer)["decision"], "continue");
     }
 
     #[test]

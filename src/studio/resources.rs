@@ -429,14 +429,13 @@ impl Studio {
                     self.admin.tab = 4;
                 }
             });
-            ui.small("Pairing uses provider apps on the connected host. Add a local model under Agents to use a server here. Checking paths starts no paid turns.");
+
             if let Some(devices) = self.resources.devices.as_array() {
                 for d in devices {
                     let actor = field(d, "name");
                     ui.horizontal_wrapped(|ui| {
                         handoff::emblem(ui, p, &self.crew, actor, 34.);
-                        ui.strong(field(d, "model"));
-                        ui.label("High");
+                        ui.strong(actor);
                         if d["path"].is_string() {
                             ui.colored_label(p.high(), "Installed")
                                 .on_hover_text(field(d, "path"));
@@ -445,7 +444,7 @@ impl Studio {
                         }
                     });
                 }
-                ui.small("Installation check only. Sign in through the provider app. See Activity for model IDs returned by individual turns.");
+                ui.small("Local apps only. Check recent turns under Live.");
             }
             ui.horizontal_wrapped(|ui| {
                 let mut on = self.settings["alerts"] != false;

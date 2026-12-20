@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,task TEXT NOT NULL RE
 CREATE INDEX IF NOT EXISTS task_results ON receipts(task,id DESC);
 CREATE TABLE IF NOT EXISTS attempts(token TEXT PRIMARY KEY,run TEXT,task TEXT,actor TEXT,model TEXT,effort TEXT,prompt TEXT,started INTEGER,error TEXT);
 CREATE INDEX IF NOT EXISTS attempts_by_task ON attempts(task);
+CREATE INDEX IF NOT EXISTS attempts_by_profile ON attempts(actor,model,effort);
 CREATE TABLE IF NOT EXISTS pending_replies(token TEXT PRIMARY KEY REFERENCES attempts(token),data TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES attempts(token), label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS events_by_turn ON tool_events(token,id);
@@ -549,7 +550,7 @@ fn starts_team(cmd: &V) -> bool {
 }
 
 enum Work {
-    Turn(V),
+    Turn(V, PathBuf),
     Complete,
 }
 struct Link {
@@ -598,17 +599,30 @@ impl Link {
                             break;
                         }
                         match job {
-                            Work::Turn(mut req) => {
+                            Work::Turn(mut req, path) => {
                                 let reply = if req["provider"] == "local" {
-                                    providers::local_turn(&req, &flag, None, |_, _| {})
+                                    req["journal"] = json!(path);
+                                    providers::local_turn(&req, &flag, path.parent(), |_, _| {})
                                         .unwrap_or_else(|e| json!({"error":format!("{e:#}")}))
                                 } else {
                                     // Local calls consume the room's budget without
                                     // creating gaps in the paired worker sequence.
                                     req["seq"] = json!(remote_seq);
                                     remote_seq += 1;
-                                    worker.exchange(&req, &flag)?
+                                    worker.room_turn(req, &flag, &path)?
                                 };
+                                if reply["error"].is_null() {
+                                    let save = || -> Result<()> {
+                                        let db = Connection::open_with_flags(
+                                            &path,
+                                            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                                        )?;
+                                        scheduler::stash_reply(&db, text(&reply, "key"), &reply)
+                                    };
+                                    if let Err(error) = save() {
+                                        eprintln!("Could not stage paired reply: {error:#}");
+                                    }
+                                }
                                 if out.send(Ok(reply)).is_err() {
                                     break;
                                 }
@@ -686,7 +700,7 @@ impl Link {
             return Ok(false);
         }
         let before = revision(db)?;
-        if let Some(frame) = scheduler::claim(db, self.seq)? {
+        if let Some(frame) = scheduler::claim_paired(db, self.seq)? {
             let seconds = frame["timeout"].as_u64().unwrap_or_default();
             self.turn_timeout = if seconds == 0 {
                 Duration::MAX
@@ -698,7 +712,10 @@ impl Link {
             self.status = format!("{} • turn {}", text(&frame, "provider"), self.seq);
             self.start = std::time::Instant::now();
             self.tx
-                .try_send(Work::Turn(frame))
+                .try_send(Work::Turn(
+                    frame,
+                    PathBuf::from(db.path().context("Missing project journal")?),
+                ))
                 .map_err(|_| anyhow::anyhow!("Disconnected before delivery"))?;
             return Ok(false);
         }

@@ -25,7 +25,7 @@ pub fn project_tools() -> V {
         let name = item["name"].as_str().unwrap_or_default();
         let description = match name {
             "room_read" => {
-                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, inbox, reviews, followups, reference, decision, records. The project journal also has attempts, tools and prompts."
+                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, inbox, reviews, followups, reference, decision, records, history, turns, tools and prompts."
             }
             "room_update" => {
                 "Save progress, memory, reference, decision, spec, blocker or handoff in this project. During a private panel round your update is sealed with your position."

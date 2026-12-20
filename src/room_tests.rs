@@ -227,6 +227,123 @@ fn project_history_search_includes_failures_and_old_evidence() -> Result<()> {
 }
 
 #[test]
+fn paired_worker_investigates_and_posts_through_the_running_project() -> Result<()> {
+    use crate::{bridge::network, transport::Run};
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = start_project(&mut room, folder, "Check the source independently", 0)?;
+    let frame = scheduler::claim_paired(&mut room.data.db, 0)?.context("No paired turn")?;
+    assert_eq!(frame["project"], true);
+    assert!(text(&frame, "prompt").contains("ZEROCOLLAB_ROOM_TOOL"));
+    let (tx, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        network::serve(
+            "127.0.0.1:0".parse().unwrap(),
+            |invite| tx.send(invite).unwrap(),
+            |request, _, relay| {
+                assert!(request.get("journal").is_none());
+                let path = relay.context("No tool bridge")?.to_owned();
+                let run = Run::Project {
+                    path: path.clone(),
+                    token: text(request, "key").into(),
+                };
+                let records = run.send(
+                    "room_read",
+                    &json!({"section":"journal/prompts","query":"Check the source independently"}),
+                    0,
+                )?;
+                assert_eq!(records["items"][0]["prompt"], request["prompt"]);
+                let db = Connection::open(&path)?;
+                db.execute(
+                    "INSERT INTO calls(name,args) VALUES('',?1)",
+                    [json!({"label":"lines","event":{"path":"data.csv"}}).to_string()],
+                )?;
+                let response = run.send(
+                    "room_update",
+                    &json!({"kind":"memory","text":"Review contradicted the briefing"}),
+                    0,
+                )?;
+                assert_eq!(response["by"], "codex");
+                let mut answer = reply(request, "finish", "");
+                answer["relay_dir"] = json!(path);
+                Ok(answer)
+            },
+        )
+    });
+    let stop = AtomicBool::new(false);
+    let mut peer = Backend::network(&rx.recv()?, &stop)?;
+    let db = PathBuf::from(room.data.db.path().unwrap());
+    let response = peer.room_turn(frame.clone(), &stop, &db)?;
+    assert!(response.get("error").is_none(), "{response}");
+    finish(&mut room.data.db, text(&frame, "key"), &response)?;
+    peer.committed();
+    server.join().unwrap()?;
+    assert!(!Path::new(text(&response, "relay_dir")).exists());
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT actor FROM records WHERE task=?1 AND body='Review contradicted the briefing'",
+            [&id],
+            |r| r.get::<_, String>(0)
+        )?,
+        "codex"
+    );
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM tool_events WHERE token=?1 AND label='lines'",
+            [text(&frame, "key")],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert!(agent::call(&db, text(&frame, "key"), "room_read", &json!({})).is_err());
+    Ok(())
+}
+
+#[test]
+fn agent_status_tracks_actual_dispatch_and_delivery() -> Result<()> {
+    let (_dir, mut room) = home();
+    let check = |room: &mut Room, connected: bool, state: &str, detail: &str| -> Result<()> {
+        let found = std::cell::Cell::new(false);
+        room.present(
+            &|v| {
+                if v["type"] == "runtime_state" {
+                    let a = &v["data"]["agents"]["codex"];
+                    assert_eq!(a["state"], state, "{a}");
+                    assert!(text(a, "detail").contains(detail), "{a}");
+                    found.set(true);
+                }
+                Ok(())
+            },
+            json!({"connected":connected}),
+        )?;
+        assert!(found.get());
+        Ok(())
+    };
+    send(&mut room, json!({"action":"resume"}))?;
+    check(&mut room, false, "offline", "No worker")?;
+    check(&mut room, true, "unverified", "No completed")?;
+    send(
+        &mut room,
+        json!({"action":"message","channel":"general","route":"codex","update":"Check original record","run":true}),
+    )?;
+    check(&mut room, false, "waiting", "No worker")?;
+    check(&mut room, true, "queued", "")?;
+    let turn = call(&mut room, 1, "codex");
+    check(&mut room, true, "working", "")?;
+    scheduler::failure(
+        &mut room.data.db,
+        text(&turn, "key"),
+        "Provider usage limit reached",
+    )?;
+    check(&mut room, true, "retrying", "usage limit")?;
+    room.data.db.execute("UPDATE jobs SET due=0", [])?;
+    let f = call(&mut room, 2, "codex");
+    deliver(&mut room, &f, "answer", "")?;
+    check(&mut room, true, "idle", "Last turn completed")?;
+    Ok(())
+}
+
+#[test]
 fn long_replies_and_repeated_outages_do_not_stop_a_project() -> Result<()> {
     let (dir, mut room) = home();
     let folder = dir.path().to_str().unwrap();
@@ -2553,6 +2670,46 @@ fn independence_follows_the_receipt_when_profiles_change() -> Result<()> {
     control(&mut r, "retry", json!({"task_id":id}))?;
     let reviewer = call(&mut r, 3, "gemini");
     deliver(&mut r, &reviewer, "approve", "")?;
+    Ok(())
+}
+
+#[test]
+fn steering_an_open_round_refreshes_submitted_and_running_positions() -> Result<()> {
+    let (dir, mut r) = home();
+    let root = dir.path().to_str().unwrap();
+    let id = start_project(&mut r, root, "Recheck experiment", 0)?;
+    let f = scheduler::claim_for(&mut r.data.db, 0, Some(root))?.unwrap();
+    deliver(&mut r, &f, "panel", "")?;
+    let first = claim(&mut r.data.db, 1)?.unwrap();
+    let second = claim(&mut r.data.db, 2)?.unwrap();
+    deliver(&mut r, &first, "answer", "old-one")?;
+    control(
+        &mut r,
+        "goal",
+        json!({"action":"steer","goal_id":id,"evidence":"Change subset to BLUE"}),
+    )?;
+    deliver(&mut r, &second, "answer", "old-two")?;
+    let state = decisions::state(&r.data.db, "general")?;
+    assert_eq!(state["missing"].as_array().unwrap().len(), 3);
+    for i in 3..6 {
+        let turn = claim(&mut r.data.db, i)?.unwrap();
+        assert!(text(&turn, "prompt").contains("Change subset to BLUE"));
+        deliver(&mut r, &turn, "answer", "corrected")?;
+    }
+    let next = claim(&mut r.data.db, 6)?.unwrap();
+    let prompt = text(&next, "prompt");
+    assert!(
+        prompt.contains("corrected") && !prompt.contains("old-one") && !prompt.contains("old-two"),
+        "{prompt}"
+    );
+    assert_eq!(
+        r.data.db.query_row(
+            "SELECT count(*) FROM receipts WHERE phase='answer'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        5
+    );
     Ok(())
 }
 

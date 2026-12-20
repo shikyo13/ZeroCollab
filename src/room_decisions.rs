@@ -124,7 +124,7 @@ fn dispatch(db: &Connection, c: &V, id: &str, stage: usize) -> Result<()> {
     };
     // Only completed, earlier rounds can enter a later prompt. No partial
     // opinion, ambient chat transcript or later edit to pins enters here.
-    let mut q=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON t.task=r.task WHERE t.panel=?1 AND t.stage<?2 AND t.visible=1 ORDER BY t.stage,t.actor")?;
+    let mut q=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage<?2 AND t.visible=1 ORDER BY t.stage,t.actor")?;
     let mut it = q.query(params![id, stage as i64])?;
     let mut prior = Vec::new();
     while let Some(row) = it.next()? {
@@ -187,6 +187,47 @@ fn dispatch(db: &Connection, c: &V, id: &str, stage: usize) -> Result<()> {
     Ok(())
 }
 
+// Keep the earlier receipt, but only a submission covering the owner's
+// latest direction can represent a member in a still-sealed round.
+pub(super) fn revisit(db: &Connection, c: &V, parent: &str) -> Result<()> {
+    let mut q=db.prepare_cached("WITH RECURSIVE tree(id) AS (VALUES(?1) UNION SELECT child FROM subtasks s JOIN tree t ON t.id=s.parent)
+        SELECT t.task,t.actor,t.panel,t.stage,p.channel,p.pins,f.profile,w.details
+        FROM tree JOIN panel_turns t ON tree.id=t.task JOIN panels p ON p.id=t.panel
+        JOIN panel_profiles f ON f.panel=t.panel AND f.actor=t.actor JOIN work w ON w.id=t.task
+        WHERE p.closed=0 AND t.stage=p.stage AND t.arrived=1 AND t.visible=0")?;
+    let pending = q
+        .query_map([parent], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (task, actor, id, stage, channel, pins, profile, brief) in pending {
+        db.execute("UPDATE panel_turns SET arrived=0 WHERE task=?1", [&task])?;
+        db.execute(
+            "UPDATE work SET status='open',submitted=NULL WHERE id=?1",
+            [&task],
+        )?;
+        scheduler::enqueue(
+            db,
+            c,
+            &task,
+            &actor,
+            ("answer", "Updated direction"),
+            0,
+            &json!({"panel":id,"panel_profile":serde_json::from_str::<V>(&profile)?,"round":stage,"context":serde_json::from_str::<V>(&pins)?,"channel":channel,"scope_warning":providers::scope_warning(&brief),"recovery":"The owner updated the assignment before reveal. Reassess your position against the new direction."}),
+        )?;
+    }
+    Ok(())
+}
+
 fn ballot(action: &str, reply: &str) -> &'static str {
     let Some((vote, reason)) = reply.trim().split_once(char::is_whitespace) else {
         return "UNCLASSIFIED";
@@ -202,7 +243,7 @@ fn ballot(action: &str, reply: &str) -> &'static str {
     }
 }
 fn roll_call(db: &Connection, id: &str) -> Result<String> {
-    let mut q=db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.report.decision'),json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON r.task=t.task WHERE t.panel=?1 AND t.stage=3 AND t.visible=1 ORDER BY t.actor")?;
+    let mut q=db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.report.decision'),json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=3 AND t.visible=1 ORDER BY t.actor")?;
     let mut rows = q.query([id])?;
     let mut lines = Vec::new();
     while let Some(row) = rows.next()? {
@@ -301,7 +342,7 @@ pub(super) fn advance(db: &Connection, c: &V, info: &V) -> Result<()> {
 
 fn record(db: &Connection, id: &str, title: &str) -> Result<String> {
     let mut summary = title.to_owned();
-    let mut evidence=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.provider'),coalesce(nullif(json_extract(r.data,'$.reply.reported_model'),''),'unreported') FROM panel_turns t JOIN receipts r ON r.task=t.task WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 ORDER BY t.stage,t.actor")?;
+    let mut evidence=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.provider'),coalesce(nullif(json_extract(r.data,'$.reply.reported_model'),''),'unreported') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 ORDER BY t.stage,t.actor")?;
     let mut it = evidence.query([id])?;
     while let Some(row) = it.next()? {
         let phase = NAMES[row.get::<_, i64>(0)? as usize];
@@ -366,7 +407,7 @@ pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
                     "DELETE FROM jobs WHERE task IN (SELECT task FROM panel_turns WHERE panel=?1)",
                     [id],
                 )?;
-                let mut q=db.prepare_cached("SELECT t.actor,t.task,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.report.decision') FROM panel_turns t LEFT JOIN receipts r ON t.task=r.task WHERE t.panel=?1 AND t.stage=?2 ORDER BY t.actor")?;
+                let mut q=db.prepare_cached("SELECT t.actor,t.task,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.report.decision') FROM panel_turns t LEFT JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=?2 ORDER BY t.actor")?;
                 let mut it = q.query(params![id, stage])?;
                 while let Some(r) = it.next()? {
                     let body = r
