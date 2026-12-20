@@ -105,7 +105,7 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
         );
         let (actor, body): (String, String) = db
             .query_row(
-                "SELECT actor,body FROM posts WHERE id=?1 AND channel=?2",
+                "SELECT actor,body FROM posts WHERE id=?1 AND channel=?2 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=posts.task AND t.visible=0)",
                 params![id, channel],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -354,7 +354,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
         }
         "pause_task" => {
             db.execute("UPDATE attempts SET error='Paused by user' WHERE token=(SELECT token FROM jobs WHERE task=?1 AND state='running')",[id])?;
-            ensure!(db.execute("UPDATE jobs SET state='interrupted',token='',info=json_set(info,'$.reason','Paused by user') WHERE task=?1 AND state IN ('running','queued')",[id])?==1,"No active turn");
+            ensure!(db.execute("UPDATE jobs SET state='interrupted',token='',info=json_set(info,'$.reason','Paused by user','$.manual_pause',1) WHERE task=?1 AND state IN ('running','queued')",[id])?==1,"No active turn");
             db.execute("UPDATE work SET status='blocked' WHERE id=?1", [id])?;
         }
         "move_card" | "archive_card" | "restore_card" => {
@@ -459,7 +459,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
         "pin" => {
             let key = b["id"].as_i64().context("Pick a project entry")?;
             if b["enabled"] == true {
-                ensure!(db.execute("INSERT INTO pinned(id) SELECT id FROM records WHERE id=?1 AND kind IN ('spec','decision','memory') AND state='saved'",[key])?==1,"Choose a saved entry");
+                ensure!(db.execute("INSERT INTO pinned(id) SELECT id FROM records WHERE id=?1 AND kind IN ('spec','decision','memory') AND state='saved' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0)",[key])?==1,"Choose a saved entry");
             } else {
                 db.execute("DELETE FROM pinned WHERE id=?1", [key])?;
             }
@@ -766,6 +766,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 [id],|r| Ok((r.get(0)?,r.get(1)?)),
             ).optional()?.context("Choose a held turn")?;
             let mut info: V = serde_json::from_str(&raw)?;
+            info["manual_pause"] = V::Null;
             if state == "budget" {
                 let add = c["limits"]["agent_turns"].as_u64().unwrap_or_default();
                 info["limit"] = json!(if add == 0 {

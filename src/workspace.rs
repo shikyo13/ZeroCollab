@@ -673,7 +673,7 @@ fn events(db: &Connection, id: Option<&str>, limit: i64) -> Result<Vec<V>> {
         ""
     };
     let sql = format!(
-        "SELECT id,task,actor,kind,body,created FROM history WHERE (?1 IS NULL OR task=?1) {visible} ORDER BY id DESC LIMIT ?2"
+        "SELECT id,task,actor,kind,CASE WHEN (?1 IS NULL AND length(body)>320 AND {room}) THEN substr(body,1,320)||'…' ELSE body END,created FROM history WHERE (?1 IS NULL OR task=?1) {visible} ORDER BY id DESC LIMIT ?2"
     );
     let mut st = db.prepare_cached(&sql)?;
     let mut rows = st.query(params![id, limit])?;

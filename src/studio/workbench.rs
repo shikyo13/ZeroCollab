@@ -815,6 +815,7 @@ impl Studio {
             let q = self.desk.filter.trim().to_lowercase();
             let turn = q.strip_prefix('#').and_then(|i| i.parse::<i64>().ok());
             let mut jump = None;
+            let mut inspect = None;
             for r in items(&self.admin.value, "receipts") {
                 let report = &r["reply"]["report"];
                 let actor = field(r, "actor");
@@ -888,9 +889,22 @@ impl Studio {
                         ui.small(format!("Pinned entries   {}", r["context_ids"]));
                     });
                     ui.push_id(r["id"].as_i64(), |ui| {
-                        ui.collapsing("Reply", |ui| ui.label(body));
+                        ui.collapsing(
+                            if report["more"] == true {
+                                "Reply preview"
+                            } else {
+                                "Reply"
+                            },
+                            |ui| ui.label(body),
+                        );
+                        if r["attempt"].is_number() && ui.link("Full turn and evidence").clicked() {
+                            inspect = Some(r["attempt"].clone());
+                        }
                     });
                 });
+            }
+            if let Some(id) = inspect {
+                self.resource("journal", json!({"attempt":id}));
             }
             if let Some(id) = jump {
                 self.select(&id);

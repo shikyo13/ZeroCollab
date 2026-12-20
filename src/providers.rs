@@ -1335,4 +1335,111 @@ mod tests {
         assert!(parse("opus", &stream(&[a, finish])).is_err());
         Ok(())
     }
+
+    #[test]
+    fn split_streams_keep_unicode_and_complete_handoffs() -> Result<()> {
+        let mut frames = vec![json!({"type":"thread.started","thread_id":"split"})];
+        for n in 0..513 {
+            frames.push(json!({"type":"item.completed","item":{"type":"mcp_tool_call","tool":"lines","result":format!("α{n}🌿")}}));
+        }
+        frames.push(json!({"type":"item.completed","item":{"type":"agent_message","text":"Evidence follows\n{\"decision\":\"continue\",\"text\":\"δ🌿Ω\"}\nDiagnostic."}}));
+        frames.push(json!({"type":"turn.completed"}));
+        let wire = stream(&frames);
+        let hash = format!("{:x}", Sha256::digest(&wire));
+        for width in [1, 2, 3, 7, 256, 1023, 8192] {
+            let mut calls = 0;
+            let mut intact = true;
+            let res = parse_stream(
+                "codex",
+                model("codex")?,
+                std::io::BufReader::with_capacity(width, &*wire),
+                |name, item| {
+                    if name == "lines" {
+                        intact &= item["result"] == format!("α{calls}🌿");
+                        calls += 1;
+                    }
+                },
+            )?;
+            assert_eq!(res["stream_hash"], hash);
+            assert_eq!(res["report"]["text"], "δ🌿Ω");
+            assert_eq!(calls, 513);
+            assert!(intact);
+        }
+        assert!(parse("codex", &wire[..wire.len() - 4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "real elapsed time beyond the former 600s deadline, three local streams, no provider accounts"]
+    fn concurrent_long_turns() -> Result<()> {
+        use std::io::Write;
+        if let Ok(tag) = std::env::var("ZC_PRIVATE_TEST_STREAM") {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "\n{}",
+                json!({"type":"thread.started","thread_id":tag})
+            )?;
+            let bytes = vec![b'x'; 10 * 1024 * 1024];
+            std::io::stderr().write_all(&bytes)?;
+            writeln!(
+                out,
+                "{}",
+                json!({"type":"item.completed","item":{"type":"mcp_tool_call","tool":"lines","result":"x".repeat(bytes.len())}})
+            )?;
+            for k in 0..61 {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"type":"item.completed","item":{"type":"mcp_tool_call","tool":"status","result":k}})
+                )?;
+                out.flush()?;
+                // Model a ten-second interval between provider events.
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            writeln!(
+                out,
+                "{}",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":json!({"decision":"finish","text":tag}).to_string()}})
+            )?;
+            writeln!(out, "{}", json!({"type":"turn.completed"}))?;
+            return Ok(());
+        }
+        let test = std::thread::current();
+        let test_name = test.name().context("test name")?;
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for index in 1..=3 {
+                handles.push(scope.spawn(move ||->Result<()>{
+                    let tag=format!("stream-{index}");
+                    let mut command=Command::new(std::env::current_exe()?);
+                    command.args(["--ignored","--exact",test_name,"--nocapture"]).env("ZC_PRIVATE_TEST_STREAM",&tag);
+                    let temp=tempfile::tempdir()?;
+                    let mut beats=0;
+                    let mut size=0;
+                    let (status,result,diagnostic)=crate::runner::stream(command,vec![],&AtomicBool::new(false),Duration::MAX,temp.path(),|output|{
+                        parse_stream("codex",model("codex")?,std::io::BufReader::new(output),|name,v|{
+                            if name=="lines"{size=v["result"].as_str().map_or(0,str::len);}
+                            if name=="status"{beats+=1;}
+                        })
+                    })?;
+                    ensure!(status.success(),"Synthetic child failed");
+                    let payload=result?;
+                    assert_eq!(payload["report"]["text"],tag);
+                    assert_eq!(beats,61);
+                    assert_eq!(size,10*1024*1024);
+                    assert_eq!(diagnostic.len(),size);
+                    eprintln!("{tag} elapsed {:?}, {beats} progress updates, {size} tool bytes and {} diagnostic bytes",start.elapsed(),diagnostic.len());
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        assert!(start.elapsed().as_secs() >= 610);
+        Ok(())
+    }
 }

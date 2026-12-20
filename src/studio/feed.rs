@@ -384,190 +384,221 @@ impl Studio {
     }
 
     pub(super) fn chat_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        let before = self.channel.clone();
+        let native = self.native;
+        let mut chosen = self.channel.clone();
+        let mut restore = None;
+        let editing = self.desk.chat_editor;
+        let ready = self.available() && !self.dictating() && editing == 0;
+        let mut archive = false;
+        let mut show_search = false;
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.find_chat = true;
+            show_search = true;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(design::title(
                 if self.hosted { "Chat" } else { "Journal" },
                 25.,
             ));
-            if self.native {
-                if ui.button("Attachments").clicked() {
-                    self.resources.drawer = true;
-                    self.resources.tab = 0;
-                }
-                if ui.button("Web research").clicked() {
-                    self.resources.drawer = true;
-                    self.resources.tab = 2;
-                }
-            }
-            if !self.hosted && ui.button("History").clicked() {
-                self.show_history = true;
-            }
             if self.hosted {
-                ui.add_enabled_ui(
-                    self.message.is_empty()
-                        && self.resources.draft.is_null()
-                        && !self.pending
-                        && self.desk.chat_editor == 0
-                        && self.desk.verdict.is_empty(),
-                    |ui| {
-                        let sessions = items(&self.settings, "sessions");
-                        let title = sessions
-                            .iter()
-                            .find(|s| s["id"] == self.channel)
-                            .map(|s| field(s, "title"))
-                            .unwrap_or("Choose a channel");
-                        egui::ComboBox::from_id_salt("channel")
-                            .selected_text(title)
-                            .show_ui(ui, |ui| {
-                                for row in sessions {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.channel,
-                                            field(row, "id").into(),
-                                            field(row, "title"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.scroll_to_end = true;
-                                    }
-                                }
-                            });
-                    },
-                );
+                let sessions = items(&self.settings, "sessions");
+                let title = sessions
+                    .iter()
+                    .find(|s| s["id"] == self.channel)
+                    .map(|s| field(s, "title"))
+                    .unwrap_or("Choose a chat");
+                ui.add_enabled_ui(ready && (native || self.message.is_empty()), |ui| {
+                    egui::ComboBox::from_id_salt("channel")
+                        .selected_text(title)
+                        .width(180.)
+                        .show_ui(ui, |ui| {
+                            for row in sessions {
+                                let id = field(row, "id");
+                                let label = field(row, "title");
+                                let label = if self.conversations.get(id).is_some_and(|d| {
+                                    !d.message.is_empty() || !d.attachment.is_null()
+                                }) {
+                                    format!("{label} · Draft")
+                                } else {
+                                    label.into()
+                                };
+                                ui.selectable_value(&mut chosen, id.into(), label);
+                            }
+                        });
+                });
             }
-        });
-        if self.native {
-            let editing = self.desk.chat_editor;
-            let can = self.available() && self.message.is_empty() && self.resources.draft.is_null();
-            let mut restore = None;
-            ui.horizontal_wrapped(|ui| {
-                if editing == 0 {
+            if native && editing == 0 {
+                if ui
+                    .add_enabled(ready, Button::new("+ New chat").fill(p.layer()))
+                    .clicked()
+                {
+                    self.desk.chat_editor = 1;
+                }
+                let pending = items(&self.runtime, "jobs")
+                    .iter()
+                    .filter(|j| j["chat"] == 1);
+                let count = pending.clone().count();
+                if count > 0 {
+                    let label = if pending
+                        .clone()
+                        .any(|j| !matches!(field(j, "state"), "queued" | "running"))
+                    {
+                        "Interrupted"
+                    } else if self.runtime["paused"] == true {
+                        "Paused"
+                    } else if self.runtime["link"]["used"].is_null() {
+                        "Connect team"
+                    } else {
+                        "Pending"
+                    };
                     if ui
-                        .add_enabled(can, Button::new("+ New chat").fill(p.layer()))
+                        .button(format!("{label} · {count}"))
+                        .on_hover_text("Open the team queue")
                         .clicked()
                     {
-                        self.desk.chat_editor = 1;
+                        self.page = Page::Rooms;
+                        self.admin.tab = 4;
+                    }
+                }
+            }
+            if ui
+                .selectable_label(self.find_chat || !self.chat_query.is_empty(), "Find")
+                .on_hover_text("Ctrl+F")
+                .clicked()
+            {
+                self.find_chat = !self.find_chat;
+                show_search = self.find_chat;
+                if !self.find_chat {
+                    self.chat_query.clear();
+                    self.chat_filter.clear();
+                }
+            }
+            if native {
+                ui.menu_button("More", |ui| {
+                    if ui.button("Attachments").clicked() {
+                        self.resources.drawer = true;
+                        self.resources.tab = 0;
+                        ui.close();
+                    }
+                    if ui.button("Web research").clicked() {
+                        self.resources.drawer = true;
+                        self.resources.tab = 2;
+                        ui.close();
                     }
                     if self.channel != "general" {
-                        if ui.add_enabled(can, Button::new("Rename chat")).clicked() {
+                        ui.separator();
+                        if ui.add_enabled(ready, Button::new("Rename chat")).clicked() {
                             self.desk.chat_editor = 2;
+                            self.desk.channel = items(&self.settings, "sessions")
+                                .iter()
+                                .find(|s| s["id"] == self.channel)
+                                .map(|s| field(s, "title"))
+                                .unwrap_or_default()
+                                .to_owned();
+                            ui.close();
                         }
                         if ui
-                            .add_enabled(can, Button::new("Close chat"))
-                            .on_hover_text("Keep messages. Reopen from Closed chats.")
+                            .add_enabled(ready, Button::new("Close chat"))
+                            .on_hover_text("Keep messages and drafts")
                             .clicked()
                         {
-                            self.control("archive_chat", "", json!({"name":self.channel}));
-                        }
-                    }
-                    let pending = items(&self.runtime, "jobs")
-                        .iter()
-                        .filter(|j| j["chat"] == 1);
-                    let count = pending.clone().count();
-                    if count > 0 {
-                        let held = pending
-                            .clone()
-                            .any(|j| !matches!(field(j, "state"), "queued" | "running"));
-                        let caption = if held {
-                            "Check interrupted replies"
-                        } else if self.runtime["paused"] == true {
-                            "Room paused"
-                        } else if self.runtime["link"]["used"].is_null() {
-                            "Connect team"
-                        } else {
-                            "View queue"
-                        };
-                        let noun = if count == 1 { "reply" } else { "replies" };
-                        if ui
-                            .button(format!("{count} {noun} pending in room   ·   {caption}"))
-                            .clicked()
-                        {
-                            self.page = Page::Rooms;
-                            self.admin.tab = 4;
+                            archive = true;
+                            ui.close();
                         }
                     }
                     let closed = items(&self.settings, "closed_chats");
                     if !closed.is_empty() {
-                        ui.add_enabled_ui(can, |ui| {
-                            ui.menu_button(format!("Closed chats ({})", closed.len()), |ui| {
-                                for c in closed {
-                                    if ui.button(format!("Reopen {}", field(c, "title"))).clicked()
-                                    {
-                                        restore = Some(c["id"].clone());
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-                    }
-                    if !self.message.is_empty() {
-                        ui.small("Send or clear your draft to change chats.");
-                    }
-                } else {
-                    let cap = ui.label("Chat name");
-                    let edit = ui
-                        .add(TextEdit::singleline(&mut self.desk.channel).desired_width(240.))
-                        .labelled_by(cap.id);
-                    let save = can && !self.desk.channel.trim().is_empty();
-                    if ui
-                        .add_enabled(
-                            save,
-                            Button::new(if editing == 1 {
-                                "Create chat"
-                            } else {
-                                "Save name"
-                            }),
-                        )
-                        .clicked()
-                        || save
-                            && edit.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        if editing == 1 {
-                            self.control("channel", "", json!({"name":self.desk.channel.trim()}));
-                        } else {
-                            self.control(
-                                "rename_chat",
-                                "",
-                                json!({"name":self.channel,"title":self.desk.channel.trim()}),
-                            );
+                        ui.separator();
+                        for c in closed {
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    Button::new(format!("Reopen {}", field(c, "title"))),
+                                )
+                                .clicked()
+                            {
+                                restore = Some(c["id"].clone());
+                                ui.close();
+                            }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
-                        self.desk.channel.clear();
-                        self.desk.chat_editor = 0;
-                    }
-                }
-            });
-            if let Some(id) = restore {
-                self.control("restore_chat", "", json!({"name":id}));
-            }
-        }
-        if self.native && self.channel != before {
-            self.desk.quote = None;
-            self.desk.route = 0;
-            self.desk.end_round = false;
-            self.control("use_channel", "", json!({"name":self.channel}));
-        }
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.small("Find in chat");
-            if ui
-                .add(
-                    TextEdit::singleline(&mut self.chat_query)
-                        .desired_width(240.)
-                        .hint_text("Sender or recent message"),
-                )
-                .labelled_by(label.id)
-                .changed()
-            {
-                self.chat_filter = self.chat_query.trim().to_lowercase();
-            }
-            if !self.chat_query.is_empty() && ui.small_button("Clear").clicked() {
-                self.chat_query.clear();
-                self.chat_filter.clear();
+                });
+            } else if !self.hosted && ui.button("History").clicked() {
+                self.show_history = true;
             }
         });
+        if archive {
+            self.control("archive_chat", "", json!({"name":self.channel}));
+        }
+        if let Some(id) = restore {
+            self.control("restore_chat", "", json!({"name":id}));
+        }
+        if editing != 0 && native {
+            let can = self.available();
+            ui.horizontal_wrapped(|ui| {
+                let cap = ui.label("Chat name");
+                let edit = ui
+                    .add(TextEdit::singleline(&mut self.desk.channel).desired_width(240.))
+                    .labelled_by(cap.id);
+                let save = can && !self.desk.channel.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        save,
+                        Button::new(if editing == 1 {
+                            "Create chat"
+                        } else {
+                            "Save name"
+                        }),
+                    )
+                    .clicked()
+                    || save && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    if editing == 1 {
+                        self.control("channel", "", json!({"name":self.desk.channel.trim()}));
+                    } else {
+                        self.control(
+                            "rename_chat",
+                            "",
+                            json!({"name":self.channel,"title":self.desk.channel.trim()}),
+                        );
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.desk.channel.clear();
+                    self.desk.chat_editor = 0;
+                }
+            });
+        }
+        if chosen != self.channel {
+            if native {
+                self.control("use_channel", "", json!({"name":chosen}));
+            } else {
+                self.channel = chosen;
+                self.scroll_to_end = true;
+            }
+        }
+        if self.find_chat || !self.chat_query.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let search = ui.add(
+                    TextEdit::singleline(&mut self.chat_query)
+                        .desired_width(240.)
+                        .hint_text("Sender or message"),
+                );
+                if show_search {
+                    search.request_focus();
+                }
+                if search.changed() {
+                    self.chat_filter = self.chat_query.trim().to_lowercase();
+                }
+                if ui.small_button("Clear").clicked()
+                    || search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    self.chat_query.clear();
+                    self.chat_filter.clear();
+                    self.find_chat = false;
+                }
+            });
+        }
         ui.add_space(8.);
         let available = self.available()
             && (!self.hosted
@@ -592,8 +623,9 @@ impl Studio {
                 if self.native{
                     ui.horizontal_wrapped(|ui|{
 
-                        for (id,label) in ["Just post","Ask manager","Ask team","Team decision"].iter().enumerate(){
-                            if ui.add_enabled(!self.pending && (id!=3||self.settings["panel"].is_null()),Button::selectable(self.desk.route==id,*label)).clicked(){
+                        let manager=self.runtime["responders"]["lead"].as_str().map(|n|format!("Ask @{n}")).unwrap_or_else(||"Ask manager".to_owned());
+                        for (id,label) in [(1,manager.as_str()),(2,"Ask team"),(3,"Team decision"),(0,"Just post")]{
+                            if ui.add_enabled(!self.pending && (id!=3||self.settings["panel"].is_null()),Button::selectable(self.desk.route==id,label)).clicked(){
                                 if id==0{self.desk.quote=None;}
                                 self.desk.route=id;
                             }
@@ -601,7 +633,7 @@ impl Studio {
                         if self.desk.route==3{
 ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         }
-                        if self.desk.route==1 && let Some(lead)=self.runtime["responders"]["lead"].as_str(){ui.colored_label(p.high(),format!("@{lead}"));}
+
                         if let Some(n)=self.desk.quote{
                             ui.colored_label(p.high(),format!("Context  #{n}"));
                             if ui.small_button("Remove quote").clicked(){self.desk.quote=None;}
@@ -640,7 +672,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                     let quote=self.desk.quote;
                     let panel=self.native&&self.desk.route==3;
                     let ready=available&&!self.dictating()&&(!panel||broadcast&&roster.len()>=2)&&(!self.resources.share||!address.is_empty())&&!self.message.trim().is_empty() && (!broadcast||!roster.is_empty()) && (quote.is_none()||!address.is_empty());
-                    let caption=if panel{format!("Start · {} agents",roster.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty(){"Ask 1 agent".into()}else if self.hosted{"Send".into()}else{"Save".into()};
+                    let caption=if panel{format!("Start · {} agents",roster.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty()&&address!="manager"&&!broadcast{format!("Ask @{address}")}else if !address.is_empty(){"Ask".into()}else if self.hosted{"Send".into()}else{"Save".into()};
                     let enter = edit.has_focus()
                         && ui.input_mut(|i| {
                             i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
@@ -701,7 +733,12 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                 let can_quote=self.available();
                 let mut shown=false;
                 let mut open_file=None;
-                let mut message=|actor:&str,body:&str,id:Option<i64>|{
+                let mut load_post=None;
+                let mut fold=None;
+                let mut message=|actor:&str,preview:&str,id:Option<i64>,more:bool|{
+                    let expanded=id.and_then(|key|self.expanded_posts.get(&key));
+                    let body=expanded.map_or(preview,String::as_str);
+                    let partial=more&&expanded.is_none();
                     if !self.chat_filter.is_empty()&&!actor.to_lowercase().contains(&self.chat_filter)&&!body.to_lowercase().contains(&self.chat_filter){return;}
                     shown=true;
                     let color=if matches!(actor,"user"|"you"|""){p.focus}else{self.crew.look(actor).hue(p.light)};
@@ -714,19 +751,23 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                             if let Some(key)=id{ui.colored_label(p.quiet,format!("#{key}"));}
                             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                                 if ui.add_enabled(can_create&&!body.trim().is_empty(),Button::new("Draft task")).on_hover_text("Copy into a draft. Review the text before creating a task.").clicked(){
+                                    if partial {load_post=Some((id,"task"));}else{
                                     self.modal_project=self.board.project.clone();
                                     self.draft=Draft{title:body.lines().find(|s|!s.trim().is_empty()).unwrap_or_default().trim().chars().take(80).collect(),details:body.to_owned(),..Default::default()};
-                                    self.creating=true;
+                                    self.creating=true;}
                                 }
                                 if self.native && let Some(n)=id && ui.add_enabled(can_quote,Button::selectable(self.desk.quote==Some(n),format!("Quote #{n}"))).on_hover_text("Include exactly this message in your next question").clicked(){
                                     self.desk.quote=Some(n);
                                     if self.desk.route==0{ self.desk.route=1; }
                                 }
-                                if ui.button("Copy").clicked(){ui.ctx().copy_text(body.to_owned());}
+                                if ui.button("Copy").clicked(){if partial{load_post=Some((id,"copy"));}else{ui.ctx().copy_text(body.to_owned());}}
                             });
                         });
                         ui.add_space(4.);
                         ui.label(T::new(body).size(16.));
+                        if more && ui.link(if partial{"Show full message"}else{"Collapse"}).clicked(){
+                            if partial {load_post=Some((id,"expand"));} else {fold=id;}
+                        }
                         if let Some(n)=id && let Ok(index)=items(&self.settings,"materials").binary_search_by(|m|n.cmp(&m["post"].as_i64().unwrap_or_default())){
                             let file=&items(&self.settings,"materials")[index];
                             let caption=format!("{}    ·    {} B    ·    {} notes",field(file,"name"),file["size"],file["notes"]);
@@ -736,13 +777,15 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                 };
                 if self.hosted {
                     for m in self.live.messages.iter().filter(|m|m["channel"]==self.channel){
-                        message(field(m,"sender"),field(m,"text"),if self.native{m["id"].as_i64()}else{None});
+                        message(field(m,"sender"),field(m,"text"),if self.native{m["id"].as_i64()}else{None},m["more"]==1);
                     }
                 }else{
                     for entry in self.board.history.iter().rev().filter(|v|v["kind"]=="message"){
-                        message(field(entry,"actor"),field(entry,"body"),entry["id"].as_i64());
+                        message(field(entry,"actor"),field(entry,"body"),entry["id"].as_i64(),false);
                     }
                 }
+                if let Some((Some(n),action))=load_post{self.resource("message",json!({"post":n,"channel":self.channel,"action":action}));}
+                if let Some(id)=fold{self.expanded_posts.remove(&id);}
                 if let Some(n)=open_file{self.resource("open",json!({"post":n}));}
                 if !shown{
                     ui.vertical_centered(|ui|{

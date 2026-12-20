@@ -103,6 +103,18 @@ struct Draft {
     priority: Option<u8>,
 }
 
+#[derive(Default)]
+struct ChatDraft {
+    message: String,
+    attachment: V,
+    share: bool,
+    quote: Option<i64>,
+    route: usize,
+    verdict: String,
+    manual: bool,
+    request: Option<(String, V)>,
+}
+
 pub struct Studio {
     source: Option<Source>,
     media: Option<crate::media::Media>,
@@ -159,6 +171,11 @@ pub struct Studio {
     picked_note: Option<i64>,
     selected: String,
     channel: String,
+    conversations: std::collections::HashMap<String, ChatDraft>,
+    outgoing: Option<(String, V)>,
+    find_chat: bool,
+    expanded_posts: std::collections::HashMap<i64, String>,
+    clipboard_post: Option<String>,
     lane: usize,
     list: bool,
     show_done: bool,
@@ -239,6 +256,11 @@ impl Studio {
             picked_note: None,
             selected: String::new(),
             channel: String::new(),
+            conversations: Default::default(),
+            outgoing: None,
+            find_chat: false,
+            expanded_posts: Default::default(),
+            clipboard_post: None,
             lane: 0,
             list: false,
             show_done: true,
@@ -275,6 +297,51 @@ impl Studio {
     pub fn art_ready(&self) -> bool {
         self.cast.ready()
     }
+    fn switch_chat(&mut self, channel: &str) {
+        if self.channel == channel {
+            return;
+        }
+        let old = ChatDraft {
+            message: std::mem::take(&mut self.message),
+            attachment: self.resources.draft.take(),
+            share: self.resources.share,
+            quote: self.desk.quote.take(),
+            route: self.desk.route,
+            verdict: std::mem::take(&mut self.desk.verdict),
+            manual: self.desk.manual_rounds,
+            request: self.outgoing.take(),
+        };
+        if !self.channel.is_empty()
+            && (!old.message.is_empty()
+                || !old.attachment.is_null()
+                || !old.verdict.is_empty()
+                || old.quote.is_some()
+                || old.request.is_some()
+                || old.route != 1
+                || old.manual)
+        {
+            self.conversations.insert(self.channel.clone(), old);
+        }
+        self.expanded_posts.clear();
+        self.channel = channel.to_owned();
+        let current = self
+            .conversations
+            .remove(channel)
+            .unwrap_or_else(|| ChatDraft {
+                route: 1,
+                ..Default::default()
+            });
+        self.message = current.message;
+        self.resources.draft = current.attachment;
+        self.resources.share = current.share;
+        self.desk.quote = current.quote;
+        self.desk.route = current.route;
+        self.desk.verdict = current.verdict;
+        self.desk.manual_rounds = current.manual;
+        self.desk.end_round = false;
+        self.outgoing = current.request;
+        self.scroll_to_end = true;
+    }
     fn busy(&self) -> bool {
         self.pending || self.dirty()
     }
@@ -282,6 +349,10 @@ impl Studio {
         self.creating
             || self.files.dirty()
             || self.resources.dirty()
+            || self
+                .conversations
+                .values()
+                .any(|d| !d.message.is_empty() || !d.attachment.is_null() || !d.verdict.is_empty())
             || self.tools.busy()
             || self.dictating()
             || !self.note.is_empty()
@@ -337,6 +408,24 @@ impl Studio {
             } else if data["action"] == "message" {
                 data["project_id"] = json!(self.board.project);
                 data["channel"] = json!(self.channel);
+                if self.native {
+                    if self
+                        .outgoing
+                        .as_ref()
+                        .is_none_or(|(_, packet)| *packet != data)
+                    {
+                        match crate::workspace::nonce() {
+                            Ok(id) => self.outgoing = Some((id, data.clone())),
+                            Err(error) => {
+                                self.error = error.to_string();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((id, _)) = &self.outgoing {
+                        data["request_id"] = json!(id);
+                    }
+                }
             }
         } else {
             data["rev"] = json!(self.board.revision);
@@ -431,6 +520,10 @@ impl Studio {
         self.settings = V::Null;
         self.selected.clear();
         self.channel.clear();
+        self.conversations.clear();
+        self.expanded_posts.clear();
+        self.clipboard_post = None;
+        self.outgoing = None;
         self.filter.clear();
         self.focus.clear();
         self.new_owner.clear();
@@ -513,13 +606,10 @@ impl Studio {
                 self.runtime = data;
             }
             "settings" => {
-                if self.channel.is_empty() || self.native && self.message.is_empty() {
-                    let name = field(&data, "last_session");
-                    if self.channel != name {
-                        self.desk.quote = None;
-                        self.desk.route = 0;
-                    }
-                    self.channel = name.to_owned();
+                if self.native {
+                    self.switch_chat(field(&data, "last_session"));
+                } else if self.channel.is_empty() {
+                    self.channel = field(&data, "last_session").to_owned();
                 }
                 self.settings = data;
             }
@@ -630,7 +720,35 @@ impl Studio {
             }
             "resource" => {
                 self.pending = false;
-                if v["stream"] == self.board.stream && v["op"] == "journal" {
+                if v["stream"] == self.board.stream && v["op"] == "message" {
+                    if data["channel"] == self.channel
+                        && let Some(post) = data["post"].as_i64()
+                    {
+                        let body = field(&data, "text").to_owned();
+                        match field(&data, "action") {
+                            "copy" => self.clipboard_post = Some(body),
+                            "task" => {
+                                self.modal_project = self.board.project.clone();
+                                self.draft = Draft {
+                                    title: body
+                                        .lines()
+                                        .find(|s| !s.trim().is_empty())
+                                        .unwrap_or_default()
+                                        .trim()
+                                        .chars()
+                                        .take(80)
+                                        .collect(),
+                                    details: body,
+                                    ..Default::default()
+                                };
+                                self.creating = true;
+                            }
+                            _ => {
+                                self.expanded_posts.insert(post, body);
+                            }
+                        }
+                    }
+                } else if v["stream"] == self.board.stream && v["op"] == "journal" {
                     if data["detail"].is_object() {
                         self.desk.detail = data["detail"].clone();
                     } else {
@@ -698,6 +816,16 @@ impl Studio {
                 self.error = field(&v, "text").into();
             }
             "saved" => {
+                if self.native
+                    && v["action"] == "message"
+                    && v["request_id"].is_string()
+                    && self
+                        .outgoing
+                        .as_ref()
+                        .is_none_or(|(id, _)| v["request_id"] != *id)
+                {
+                    return;
+                }
                 if v["action"] != "pause" {
                     self.pending = false;
                 }
@@ -739,10 +867,21 @@ impl Studio {
                         self.trail();
                     }
                     "message" => {
-                        self.message.clear();
-                        self.resources.clear_draft();
-                        self.desk.route = 0;
-                        self.desk.quote = None;
+                        let keep = self.outgoing.take().is_some_and(|(_, request)| {
+                            request["update"] != self.message
+                                || request["quote"] != json!(self.desk.quote)
+                                || request["attachment"]["name"] != self.resources.draft["name"]
+                                || request["attachment"]["include"].as_bool().unwrap_or(false)
+                                    != self.resources.share
+                        });
+                        if !keep {
+                            self.message.clear();
+                            self.resources.clear_draft();
+                            self.desk.quote = None;
+                            if self.desk.route > 1 {
+                                self.desk.route = 1;
+                            }
+                        }
                         self.scroll_to_end = true;
                     }
                     "pause" | "resume" => {}
@@ -857,6 +996,9 @@ impl Studio {
     }
 
     pub fn draw(&mut self, ctx: &egui::Context) {
+        if let Some(body) = self.clipboard_post.take() {
+            ctx.copy_text(body);
+        }
         self.clock = ctx.input(|i| i.time);
         if !self.preview
             && self.session.is_none()
@@ -1082,4 +1224,38 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.draw(ctx)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn changing_chat_keeps_its_attachment_and_late_ack_separate() {
+    let mut studio = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    let settings = |name: &str| json!({"type":"settings","data":{"last_session":name}});
+    studio.accept(settings("general"));
+    assert_eq!(studio.desk.route, 1);
+    studio.resources.draft = json!({"name":"unpublished.txt"});
+    studio.resources.share = true;
+    studio.desk.quote = Some(4);
+    studio.desk.route = 3;
+    studio.accept(settings("correspondence"));
+    assert!(
+        studio.resources.draft.is_null() && !studio.resources.share && studio.desk.quote.is_none()
+    );
+    assert_eq!(studio.desk.route, 1);
+    studio.message = "Newer text".into();
+    studio.outgoing = Some(("right".into(), json!({"update":"Newer text"})));
+    studio.accept(json!({"type":"saved","action":"message","request_id":"late"}));
+    assert_eq!(studio.message, "Newer text");
+    studio.accept(settings("general"));
+    assert_eq!(studio.resources.draft["name"], "unpublished.txt");
+    assert!(studio.resources.share);
+    assert_eq!(studio.desk.quote, Some(4));
+    assert_eq!(studio.desk.route, 3);
+    studio.accept(settings("correspondence"));
+    assert_eq!(studio.message, "Newer text");
+    studio.accept(json!({"type":"saved","action":"message","request_id":"right"}));
+    assert!(studio.message.is_empty());
 }

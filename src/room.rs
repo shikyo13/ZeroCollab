@@ -38,6 +38,7 @@ mod view;
 
 const ROOM_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS imported(id INTEGER PRIMARY KEY,section TEXT NOT NULL,doc TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS local_queue(singleton INTEGER PRIMARY KEY CHECK(singleton=1),folder TEXT NOT NULL,standby INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS options(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,title TEXT UNIQUE NOT NULL,closed INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO channels(id,title) VALUES('general','General');
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,kind TEXT,task TEXT,ac
 CREATE INDEX IF NOT EXISTS pending_records ON records(state,recipient);
 CREATE TABLE IF NOT EXISTS pinned(id INTEGER PRIMARY KEY REFERENCES records(id));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES work,phase TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,token TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,info TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS message_receipts(request TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_turns(task TEXT PRIMARY KEY REFERENCES work(id),channel TEXT NOT NULL REFERENCES channels(id),actor TEXT NOT NULL,post INTEGER NOT NULL REFERENCES posts(id));
 CREATE INDEX IF NOT EXISTS chat_recipient ON chat_turns(channel,actor,post DESC);
 CREATE INDEX IF NOT EXISTS due_work ON jobs(state,due);
@@ -155,6 +157,9 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
     let tx =
         d.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(ROOM_SCHEMA)?;
+    // Index display metadata once per open room. The original receipts are
+    // immutable and remain the source for inspection, search and delegation.
+    tx.execute_batch("CREATE TEMP TABLE turn_headers(id INTEGER PRIMARY KEY,attempt INTEGER,actor TEXT,ms INTEGER,bytes INTEGER,reported INTEGER,preview TEXT)")?;
     tx.execute_batch(files::SCHEMA)?;
     tx.execute_batch(materials::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
@@ -202,19 +207,42 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         d.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A paid call may have finished before the crash. Never infer non-delivery.
     tx.execute("UPDATE attempts SET error='Interrupted before receipt' WHERE token IN (SELECT token FROM jobs WHERE state='running') AND error IS NULL",[])?;
+    // Local clients with a recorded thread can reconcile progress there.
+    // A partial remote response has no such handle. Keep that job visible
+    // for recovery without freezing another actor's ready work.
+    let online = !paused(&tx)?
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM local_queue)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
+    if online {
+        let resumed=tx.execute("UPDATE jobs SET state='queued',token='',due=unixepoch(),
+            info=json_set(info,'$.reason','Continuing after restart','$.recovery','The room restarted during this turn. Check the prior session, tool results, files and running processes. Reconcile unfinished work with the latest direction. Never repeat a completed action.')
+            WHERE state='running' AND EXISTS(SELECT 1 FROM tool_events e WHERE e.token=jobs.token AND e.label='Session' AND length(json_extract(e.event,'$.session'))>0)",[])?;
+        if resumed > 0 {
+            activity(
+                &tx,
+                "",
+                "room",
+                "recovery",
+                &format!("Reconnecting {resumed} interrupted sessions"),
+            )?;
+        }
+    }
     let stale = tx.execute(
         "UPDATE jobs SET state='interrupted',token='' WHERE state='running'",
         [],
     )?;
     if stale != 0 {
-        tx.execute("UPDATE control SET paused=1", [])?;
+        if !online {
+            tx.execute("UPDATE control SET paused=1", [])?;
+        }
         tx.execute("UPDATE work SET status='blocked' WHERE id IN (SELECT task FROM jobs WHERE state='interrupted')",[])?;
         activity(
             &tx,
             "",
             "room",
             "recovery",
-            "Work interrupted. Resume to continue.",
+            "Interrupted turns without a saved session are in the queue.",
         )?;
     }
     tx.commit()?;
@@ -450,6 +478,30 @@ impl Room {
                 String::new()
             }
             "message" => {
+                if let Some(request) = cmd["request_id"].as_str().filter(|s| !s.is_empty()) {
+                    let mut content = cmd.clone();
+                    if let Some(map) = content.as_object_mut() {
+                        map.remove("stream");
+                        map.remove("rev");
+                    }
+                    let fingerprint = providers::digest(&content.to_string());
+                    if tx.execute(
+                        "INSERT OR IGNORE INTO message_receipts(request,fingerprint) VALUES(?1,?2)",
+                        params![request, fingerprint],
+                    )? == 0
+                    {
+                        let prior: String = tx.query_row(
+                            "SELECT fingerprint FROM message_receipts WHERE request=?1",
+                            [request],
+                            |r| r.get(0),
+                        )?;
+                        ensure!(
+                            prior == fingerprint,
+                            "The same send ID already names a different message"
+                        );
+                        return Ok(String::new());
+                    }
+                }
                 ops::message(&tx, &c, cmd)?;
                 String::new()
             }
@@ -457,6 +509,7 @@ impl Room {
                 let result = Workspace::apply_in(&tx, revision(&tx)?, cmd)?;
                 if action == "pause" {
                     scheduler::interrupt(&tx, "", "Room stopped during a turn")?;
+                    tx.execute("DELETE FROM local_queue", [])?;
                 }
                 result
             }
@@ -468,7 +521,7 @@ impl Room {
             }
             if op == "run" {
                 let ids = {
-                    let mut q = tx.prepare("SELECT task FROM jobs WHERE state='interrupted'")?;
+                    let mut q = tx.prepare("SELECT task FROM jobs WHERE state='interrupted' AND json_extract(info,'$.manual_pause') IS NOT 1")?;
                     q.query_map([], |r| r.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?
                 };
@@ -793,6 +846,32 @@ struct LocalTeam {
 }
 
 impl LocalTeam {
+    fn remember(&self, room: &Room) -> Result<()> {
+        room.data.db.execute(
+            "INSERT OR REPLACE INTO local_queue VALUES(1,?1,?2)",
+            params![self.folder, self.standby],
+        )?;
+        Ok(())
+    }
+    fn reconnect(room: &Room) -> Result<Option<Self>> {
+        if paused(&room.data.db)? {
+            return Ok(None);
+        }
+        let saved: Option<(String, bool)> = room
+            .data
+            .db
+            .query_row(
+                "SELECT folder,standby FROM local_queue WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        saved
+            .map(|(folder, standby)| {
+                Self::connect(room, &json!({"folder":folder,"standby":standby}))
+            })
+            .transpose()
+    }
     fn connect(room: &Room, body: &V) -> Result<Self> {
         let path = room.repository()?;
         let folder = if path.is_empty() {
@@ -928,13 +1007,19 @@ pub(crate) fn run(
 ) -> Result<()> {
     let mut room = Room::open(root, create)?;
     let mut worker: Option<Link> = None;
-    let mut local: Option<LocalTeam> = None;
+    let mut status = String::from("Disconnected");
+    let mut local = match LocalTeam::reconnect(&room) {
+        Ok(team) => team,
+        Err(error) => {
+            status = format!("Reconnect folder · {error:#}");
+            None
+        }
+    };
     let mut checking: Option<checks::Pending> = None;
     let mut lab: Option<super::team::Run> = None;
     let mut refresh = true;
     let mut seen = -1;
     let mut next_check = std::time::Instant::now();
-    let mut status = String::from("Disconnected");
     loop {
         if checking.as_ref().is_some_and(checks::Pending::ready)
             && let Some(job) = checking.take()
@@ -959,6 +1044,7 @@ pub(crate) fn run(
             let before = (team.used, team.active.len(), room.data.db.total_changes());
             match team.tick(&mut room) {
                 Ok(true) => {
+                    room.data.db.execute("DELETE FROM local_queue", [])?;
                     status = format!("Local queue finished • {} turns", team.used);
                     local = None;
                     refresh = true;
@@ -1047,11 +1133,13 @@ pub(crate) fn run(
                 match op {
                     "devices" => Ok(providers::devices()),
                     "journal" => view::journal(&room.data.db, b),
+                    "message" => view::message(&room.data.db, b),
                     "preview" => materials::preview(text(b, "path")),
-                    "open" => materials::get(
-                        &room.data.db,
-                        b["post"].as_i64().context("Choose a message")?,
-                    ),
+                    "open" => {
+                        let post = b["post"].as_i64().context("Choose a message")?;
+                        ensure!(!room.data.db.query_row("SELECT EXISTS(SELECT 1 FROM posts p JOIN panel_turns t ON t.task=p.task WHERE p.id=?1 AND t.visible=0)",[post],|r|r.get::<_,bool>(0))?,"Attachment sealed until reveal");
+                        materials::get(&room.data.db, post)
+                    }
                     "backup" | "restore" => {
                         ensure!(
                             lab.is_none()
@@ -1167,13 +1255,16 @@ pub(crate) fn run(
                     "Mark work ready before connecting"
                 );
                 if input["body"]["paired"] == true || input["body"]["invite"].is_string() {
+                    room.data.db.execute("DELETE FROM local_queue", [])?;
                     worker = Some(Link::begin(
                         input["body"]["paired"] == true,
                         standby,
                         input["body"]["invite"].as_str().map(str::to_owned),
                     )?);
                 } else {
-                    local = Some(LocalTeam::connect(&room, &input["body"])?);
+                    let team = LocalTeam::connect(&room, &input["body"])?;
+                    team.remember(&room)?;
+                    local = Some(team);
                 }
                 return Ok(String::new());
             }
@@ -1181,6 +1272,7 @@ pub(crate) fn run(
                 && matches!(op, "project_switch" | "repository")
                 && local.as_ref().is_some_and(|team| team.active.is_empty())
             {
+                room.data.db.execute("DELETE FROM local_queue", [])?;
                 local = None;
             }
             if a == "control" && op == "project_switch" {
@@ -1204,8 +1296,9 @@ pub(crate) fn run(
                 None
             };
             let id = room.command(&input)?;
-            if launch.is_some() {
-                local = launch;
+            if let Some(team) = launch {
+                team.remember(&room)?;
+                local = Some(team);
             }
             if let Some(team) = local.as_mut() {
                 team.next_poll = std::time::Instant::now();
@@ -1243,7 +1336,7 @@ pub(crate) fn run(
         })();
         let event = match result {
             Ok(_) if a == "control" => json!({"type":"control_saved","op":op}),
-            Ok(id) => json!({"type":"saved","id":id,"action":a}),
+            Ok(id) => json!({"type":"saved","id":id,"action":a,"request_id":input["request_id"]}),
             Err(e) => json!({"type":"refused","text":format!("{e:#}")}),
         };
         publish(event)?;

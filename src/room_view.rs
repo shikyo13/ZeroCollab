@@ -8,6 +8,63 @@ pub(super) fn rows(db: &Connection, sql: &str) -> Result<Vec<V>> {
     }
     Ok(out)
 }
+pub(super) fn message(db: &Connection, request: &V) -> Result<V> {
+    let id = request["post"].as_i64().context("Missing post")?;
+    let body:String=db.query_row("SELECT p.body FROM posts p JOIN channels c ON c.id=p.channel WHERE p.id=?1 AND p.channel=?2 AND c.closed=0 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0)",params![id,text(request,"channel")],|r|r.get(0)).optional()?.context("Message unavailable")?;
+    Ok(json!({"post":id,"channel":request["channel"],"action":request["action"],"text":body}))
+}
+
+fn index_turns(db: &Connection) -> Result<()> {
+    let last: i64 = db.query_row("SELECT coalesce(max(id),0) FROM turn_headers", [], |r| {
+        r.get(0)
+    })?;
+    let mut q=db.prepare_cached("SELECT r.id,a.rowid,r.actor,r.data,r.phase FROM receipts r LEFT JOIN attempts a ON a.token=r.token WHERE r.id>?1 ORDER BY r.id")?;
+    let mut save = db.prepare_cached("INSERT INTO turn_headers VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    let mut it = q.query([last])?;
+    while let Some(r) = it.next()? {
+        let mut data: V = serde_json::from_str(r.get_ref(3)?.as_str()?)?;
+        let bytes = data["bytes"].as_i64().unwrap_or_default();
+        let reply = &mut data["reply"];
+        let reported = !text(reply, "reported_model").is_empty();
+        let ms = reply["ms"].as_i64().unwrap_or_default();
+        if let Some(raw) = reply.as_object_mut() {
+            for name in [
+                "response",
+                "trailer",
+                "available_tools",
+                "mcp_servers",
+                "denials",
+                "key",
+            ] {
+                raw.remove(name);
+            }
+        }
+        let body = text(&reply["report"], "text");
+        // Peer review links the exact submitted text to the verdict. Keep
+        // the complete pair for its review tabs, including long deliverables.
+        let mut preview = if matches!(r.get_ref(4)?.as_str()?, "review" | "deliver" | "correct") {
+            body.to_owned()
+        } else {
+            body.chars().take(720).collect::<String>()
+        };
+        let more = body.len() != preview.len();
+        if more {
+            preview.push('…');
+        }
+        reply["report"] = json!({"decision":reply["report"]["decision"],"to":reply["report"]["to"],"text":preview,"more":more});
+        save.execute(params![
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, String>(2)?,
+            ms,
+            bytes,
+            reported,
+            data.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
 /// Keep the dashboard small. Search the underlying project independently of
 /// its recent-items window. Paging uses stable row ids, even during new turns.
 pub(super) fn journal(db: &Connection, b: &V) -> Result<V> {
@@ -101,15 +158,16 @@ impl Room {
         let messages = rows(db,"WITH current AS (SELECT id FROM posts WHERE channel=(SELECT json_extract(value,'$.channel') FROM options WHERE id=1) ORDER BY id DESC LIMIT 192),
                  recent AS (SELECT id FROM posts ORDER BY id DESC LIMIT 256),
                  visible AS (SELECT id FROM current UNION ALL SELECT id FROM (SELECT id FROM recent WHERE id NOT IN (SELECT id FROM current) ORDER BY id DESC LIMIT 256-(SELECT count(*) FROM current)))
-            SELECT json_object('id',p.id,'channel',p.channel,'sender',p.actor,'text',p.body,'task',p.task,'kind',p.kind,'time',p.created)
+            SELECT json_object('id',p.id,'channel',p.channel,'sender',p.actor,'text',substr(p.body,1,1024),'more',length(p.body)>1024,'task',p.task,'kind',p.kind,'time',p.created)
             FROM visible v JOIN posts p ON p.id=v.id JOIN channels c ON c.id=p.channel WHERE c.closed=0 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id")?;
         let records = rows(
             db,
             "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
         )?;
+        index_turns(db)?;
         let receipts = rows(
             db,
-            "SELECT json_object('id',id,'task',task,'actor',actor,'turn',turn,'phase',phase,'run',run,'reason',reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=receipts.task),'time',created,'bytes',json_extract(data,'$.bytes'),'context_ids',json_extract(data,'$.context_ids'),'skills',json_extract(data,'$.skills'),'reply',json_remove(json_extract(data,'$.reply'),'$.report.file','$.report.edits','$.key')) FROM receipts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=receipts.task AND t.visible=0) ORDER BY id DESC LIMIT 96",
+            "SELECT json_object('id',r.id,'attempt',h.attempt,'task',r.task,'actor',r.actor,'turn',r.turn,'phase',r.phase,'run',r.run,'reason',r.reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=r.task),'time',r.created,'bytes',h.bytes,'context_ids',json_extract(h.preview,'$.context_ids'),'skills',json_extract(h.preview,'$.skills'),'reply',json_extract(h.preview,'$.reply')) FROM receipts r JOIN turn_headers h ON h.id=r.id WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=r.task AND t.visible=0) ORDER BY r.id DESC LIMIT 96",
         )?;
         let tools = rows(
             db,
@@ -117,7 +175,7 @@ impl Room {
         )?;
         let usage = rows(
             db,
-            "SELECT json_object('actor',actor,'turns',count(*),'ms',sum(json_extract(data,'$.reply.ms')),'bytes',sum(json_extract(data,'$.bytes')),'reported',sum(coalesce(length(json_extract(data,'$.reply.reported_model')),0)>0)) FROM receipts GROUP BY actor ORDER BY actor",
+            "SELECT json_object('actor',h.actor,'turns',count(*),'ms',sum(ms),'bytes',sum(bytes),'reported',sum(reported)) FROM turn_headers h JOIN receipts r ON r.id=h.id WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=r.task AND t.visible=0) GROUP BY h.actor ORDER BY h.actor",
         )?;
         let mut cfg = c["agents"].clone();
         let mut people = vec![];
@@ -245,7 +303,7 @@ impl Room {
         }
         for row in rows(
             db,
-            "SELECT json_object('task',task,'by',actor,'kind',kind,'text',body,'time',created,'id',id) FROM history WHERE task!='' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=history.task AND t.visible=0) ORDER BY id DESC LIMIT 512",
+            "SELECT json_object('task',task,'by',actor,'kind',kind,'text',CASE WHEN length(body)>320 THEN substr(body,1,320)||'…' ELSE body END,'time',created,'id',id) FROM history WHERE task!='' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=history.task AND t.visible=0) ORDER BY id DESC LIMIT 512",
         )? {
             if let Some(i) = by_task.get(text(&row, "task")) {
                 tasks[*i]["updates"]

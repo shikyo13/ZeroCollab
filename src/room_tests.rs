@@ -1571,6 +1571,16 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
                         &json!({"kind":"progress","text":"Private alternative 1"}),
                     )?;
                     assert_eq!(note["sealed"], true);
+                    let hidden = agent::call(
+                        path,
+                        key,
+                        "room_update",
+                        &json!({"kind":"memory","text":"Hidden opinion 1 · withheld"}),
+                    )?;
+                    assert!(
+                        control(&mut room, "pin", json!({"id":hidden["id"],"enabled":true}))
+                            .is_err()
+                    );
                     room.present(
                         &|event| {
                             ensure!(
@@ -2621,6 +2631,230 @@ fn nested_goal_pause_and_withdrawal_follow_the_whole_tree() -> Result<()> {
             .db
             .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))?,
         0
+    );
+    Ok(())
+}
+
+#[test]
+fn replayed_message_survives_restart_without_double_dispatch() -> Result<()> {
+    let (dir, mut r) = home();
+    let msg = json!({"action":"message","channel":"general","update":"@opus Check this","request_id":"first_send"});
+    send(&mut r, msg.clone())?;
+    drop(r);
+    let mut r = Room::open(dir.path().join("Studio"), false)?;
+    send(&mut r, msg.clone())?;
+    let mut other = msg.clone();
+    other["update"] = json!("Another question");
+    assert!(send(&mut r, other).is_err());
+    let mut second = msg;
+    second["request_id"] = json!("deliberate_repeat");
+    send(&mut r, second)?;
+    assert_eq!(
+        r.data.db.query_row(
+            "SELECT (SELECT count(*) FROM posts),(SELECT count(*) FROM jobs)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        )?,
+        (2, 2)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses signed-in Codex and Opus for independent two-message conversations"]
+fn signed_in_chat_resume() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("ZC_EVIDENCE").context("Set the evidence parent folder")?)
+            .join(nonce()?);
+    fs::create_dir(&path)?;
+    eprintln!("Evidence {}", path.display());
+    let root = path.join("Studio");
+    let mut room = Room::open(root.clone(), true)?;
+    let first = nonce()?;
+    let second = nonce()?;
+    let project = path.join("Work");
+    fs::create_dir(&project)?;
+    control(&mut room, "repository", json!({"path":project}))?;
+    send(&mut room, json!({"action":"resume"}))?;
+    for round in 1..=2 {
+        if round == 2 {
+            drop(room);
+            room = Room::open(root.clone(), false)?;
+        }
+        for actor in ["codex", "opus"] {
+            let question = if round == 1 {
+                "Disposable ZeroCollab integration test. Read sample.txt using Linework. Call room_update with kind reference and the full observed marker. Include it in your reply with decision answer.".to_owned()
+            } else {
+                "Continue the previous integration test. Re-read sample.txt with Linework. Call room_update again with kind reference and the prior marker and the new marker. Report both observed strings and whether the room tools worked with decision answer.".to_owned()
+            };
+            send(
+                &mut room,
+                json!({"action":"message","channel":"general","update":question,"route":actor}),
+            )?;
+        }
+        fs::write(
+            project.join("sample.txt"),
+            if round == 1 { &first } else { &second },
+        )?;
+        let mut team = LocalTeam::connect(&room, &json!({"folder":project}))?;
+        team.tick(&mut room)?;
+        ensure!(team.active.len() == 2, "Both agents should start");
+        let mut issues = Vec::new();
+        for job in team.active.drain(..) {
+            let result = job.rx.recv()?;
+            job.drain(&mut room.data.db)?;
+            let answer = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    issues.push(format!("{e:#}"));
+                    scheduler::failure(&mut room.data.db, &job.key, &e.to_string())?;
+                    continue;
+                }
+            };
+            let actor = text(&answer, "provider");
+            let (writes,lw):(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER(WHERE label='room_update'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&job.key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let matches:i64=room.data.db.query_row("SELECT count(*) FROM records WHERE actor=?1 AND kind='reference' AND instr(body,?2)>0 AND (?3=1 OR instr(body,?4)>0)",params![actor,first,round,second],|r|r.get(0))?;
+            let sessions:i64=room.data.db.query_row("SELECT count(distinct json_extract(event,'$.session')) FROM tool_events e JOIN attempts a ON a.token=e.token WHERE label='Session' AND a.actor=?1",[actor],|r|r.get(0))?;
+            let verified = matches > 0
+                && writes > 0
+                && lw > 0
+                && sessions == 1
+                && (round == 1 || answer["resumed_from"].is_string());
+            eprintln!(
+                "round={round} provider={actor} model={} effort={} resumed={} sessions={sessions} linework={lw} writes={writes} matches={matches}",
+                answer["reported_model"], answer["effort"], answer["resumed_from"]
+            );
+            if !verified {
+                issues.push(actor.to_owned());
+            }
+            finish(&mut room.data.db, &job.key, &answer)?;
+        }
+        ensure!(issues.is_empty(), "Round {round} gaps: {issues:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn local_queue_resumes_saved_sessions_without_reviving_a_paused_card() -> Result<()> {
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    let goal = start_project(&mut room, root, "Continue checkpoint", 0)?;
+    let paused_id = ready(&mut room, "opus");
+    control(&mut room, "pause_task", json!({"task_id":paused_id}))?;
+    let team = LocalTeam::connect(&room, &json!({"standby":true}))?;
+    team.remember(&room)?;
+    let f = scheduler::claim_for(&mut room.data.db, 0, Some(root))?.unwrap();
+    room.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+        params![
+            text(&f, "key"),
+            json!({"session":"s0","provider":"codex"}).to_string()
+        ],
+    )?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let restored = LocalTeam::reconnect(&room)?.unwrap();
+    assert!(restored.standby);
+    let next = scheduler::claim_for(&mut room.data.db, 1, restored.folder.as_deref())?.unwrap();
+    assert_eq!(next["resume"], "s0");
+    assert_ne!(next["key"], f["key"]);
+    assert!(text(&next, "prompt").contains("restarted"));
+    assert!(deliver(&mut room, &f, "finish", "").is_err());
+    deliver(&mut room, &next, "finish", "")?;
+    control(&mut room, "run", json!({}))?;
+    assert!(scheduler::claim_for(&mut room.data.db, 2, Some(root))?.is_none());
+    assert_eq!(config(&room.data.db)?["goal"]["id"], goal);
+    send(&mut room, json!({"action":"pause"}))?;
+    drop(room);
+    let room = Room::open(dir.path().join("Studio"), false)?;
+    assert!(LocalTeam::reconnect(&room)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "measures large-room startup, queue latency, history size and desktop event delivery"]
+fn sustained_room_load() -> Result<()> {
+    use std::time::Instant;
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    let studio = room.root.clone();
+    let tx = room.data.db.transaction()?;
+    for i in 0..500 {
+        ops::create(
+            &tx,
+            &format!("Research checkpoint {i}"),
+            &"Sample evidence ".repeat(45),
+            "opus",
+        )?;
+    }
+    tx.commit()?;
+    let id = start_project(&mut room, root, "Long-running measurements", 0)?;
+    let mut claim_us = Vec::new();
+    let mut commit_us = Vec::new();
+    let sentinel = nonce()?;
+    for i in 0..128 {
+        let start = Instant::now();
+        let f =
+            scheduler::claim_for(&mut room.data.db, i, Some(root))?.context("missing worker")?;
+        claim_us.push(start.elapsed().as_micros());
+        let key = text(&f, "key");
+        let mut response = reply(&f, "continue", "");
+        response["report"]["text"] = json!(format!("Turn {i} {} {sentinel}", "λ".repeat(32768)));
+        response["response"] = json!(response["report"].to_string());
+        let start = Instant::now();
+        room.data.db.execute(
+            "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+            params![
+                key,
+                json!({"session":"stress","provider":"codex"}).to_string()
+            ],
+        )?;
+        finish(&mut room.data.db, key, &response)?;
+        commit_us.push(start.elapsed().as_micros());
+    }
+    drop(room);
+    let start = Instant::now();
+    let mut room = Room::open(studio, false)?;
+    let open_us = start.elapsed().as_micros();
+    let mut frame_us = vec![];
+    for frame in 0..8 {
+        let bytes = std::cell::Cell::new(0usize);
+        let start = Instant::now();
+        room.present(
+            &|v| {
+                bytes.set(bytes.get() + v.to_string().len());
+                Ok(())
+            },
+            json!({}),
+        )?;
+        frame_us.push(start.elapsed().as_micros());
+        if frame == 0 {
+            eprintln!("desktop bytes {}", bytes.get());
+        }
+    }
+    let db = &room.data.db;
+    let (cards,turns,total):(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM work), count(*), (SELECT page_count*page_size FROM pragma_page_count(),pragma_page_size()) FROM receipts",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    assert_eq!(cards, 501);
+    assert_eq!(turns, 128);
+    let post: i64 = db.query_row("SELECT min(id) FROM posts WHERE actor='codex'", [], |r| {
+        r.get(0)
+    })?;
+    let full = view::message(db, &json!({"post":post,"channel":"general"}))?;
+    assert!(text(&full, "text").ends_with(&sentinel));
+    assert!(view::message(db, &json!({"post":post,"channel":"different"})).is_err());
+    let first: i64 = db.query_row(
+        "SELECT rowid FROM attempts WHERE task=?1 ORDER BY rowid LIMIT 1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let detail = view::journal(db, &json!({"attempt":first}))?;
+    assert!(text(&detail["detail"]["receipt"]["reply"]["report"], "text").ends_with(&sentinel));
+    for v in [&mut claim_us, &mut commit_us, &mut frame_us] {
+        v.sort_unstable()
+    }
+    eprintln!(
+        "{cards} cards, {turns} turns, {total} DB bytes, open {open_us}us, claim median/p95 {}/{}us, save {}/{}us, desktop dispatch+serialize samples {frame_us:?}us",
+        claim_us[64], claim_us[121], commit_us[64], commit_us[121]
     );
     Ok(())
 }
