@@ -856,6 +856,15 @@ pub(crate) fn paired(frame: &V, stop: &AtomicBool, relay: Option<&std::path::Pat
     let folder = env::var_os("ZEROCOLLAB_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(env::current_dir()?);
+    paired_in(frame, stop, relay, &folder)
+}
+
+pub(crate) fn paired_in(
+    frame: &V,
+    stop: &AtomicBool,
+    relay: Option<&std::path::Path>,
+    folder: &std::path::Path,
+) -> Result<V> {
     let mut request = frame.clone();
     // The worker uses its own account and filesystem.
     for name in ["journal", "env_account"] {
@@ -865,7 +874,7 @@ pub(crate) fn paired(frame: &V, stop: &AtomicBool, relay: Option<&std::path::Pat
             .remove(name);
     }
     let Some(path) = relay else {
-        return on_this_pc(&request, stop, Some(&folder), Duration::MAX, |_, _| {});
+        return on_this_pc(&request, stop, Some(folder), Duration::MAX, |_, _| {});
     };
     request["journal"] = json!(path);
     let events =
@@ -883,8 +892,8 @@ pub(crate) fn paired(frame: &V, stop: &AtomicBool, relay: Option<&std::path::Pat
         "Workspace",
         &json!({"path":folder,"paired":true,"room_tool":room_binary()?.is_file()}),
     );
-    let mut reply = on_this_pc(&request, stop, Some(&folder), Duration::MAX, report)?;
-    reply["paired_room_tools"] = json!(true);
+    let mut reply = on_this_pc(&request, stop, Some(folder), Duration::MAX, report)?;
+    reply["paired_room_tools"] = json!(room_binary()?.is_file());
     Ok(reply)
 }
 

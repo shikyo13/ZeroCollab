@@ -40,6 +40,81 @@ pub(crate) mod platform {
         }
         Ok(handle)
     }
+
+    // Even a descendant with redirected stdio can inherit a second copy
+    // of an anonymous pipe on Windows. EOF alone would wait for its exit.
+    pub struct Drain<'a, T>(pub T, pub &'a AtomicBool, pub Option<usize>);
+    impl<T: Read + AsRawHandle> Read for Drain<'_, T> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if let Some(left) = self.2 {
+                    if left == 0 {
+                        return Ok(0);
+                    }
+                    let n = left.min(buf.len());
+                    let got = self.0.read(&mut buf[..n])?;
+                    self.2 = Some(left - got);
+                    return Ok(got);
+                }
+                let done = self.1.load(Ordering::Acquire);
+                let mut bytes = 0;
+                // SAFETY: the reader owns the pipe, and bytes is a valid
+                // output DWORD. No input data is copied by the peek.
+                if unsafe {
+                    windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                        self.0.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut bytes,
+                        std::ptr::null_mut(),
+                    )
+                } == 0
+                {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(0);
+                    }
+                    return Err(e);
+                }
+                // Snapshot only after try_wait observed process exit. A
+                // grandchild writing later cannot prolong this turn.
+                if done {
+                    self.2 = Some(bytes as usize);
+                    continue;
+                }
+                if bytes == 0 {
+                    thread::park_timeout(Duration::from_millis(20));
+                    continue;
+                }
+                let n = buf.len().min(bytes as usize);
+                return self.0.read(&mut buf[..n]);
+            }
+        }
+    }
+
+    pub fn release(job: &OwnedHandle) -> Result<()> {
+        // The provider and its stdio have completed. A detached process may
+        // still be serving a preview, compiling code or running an experiment.
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: the handle and correctly sized, initialized value live
+        // until SetInformationJobObject has copied the structure.
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
 }
 
 fn collect(mut pipe: impl Read) -> Result<Vec<u8>> {
@@ -61,7 +136,7 @@ pub fn run_in(
     timeout: Duration,
     cwd: &std::path::Path,
 ) -> Result<Output> {
-    let (status, stdout, stderr) = stream(cmd, body, stop, timeout, cwd, collect)?;
+    let (status, stdout, stderr) = stream(cmd, body, stop, timeout, cwd, |pipe| collect(pipe))?;
     Ok(Output {
         status,
         stdout: stdout?,
@@ -75,7 +150,7 @@ pub(crate) fn stream<T: Send>(
     stop: &AtomicBool,
     timeout: Duration,
     cwd: &std::path::Path,
-    consume: impl FnOnce(std::process::ChildStdout) -> T + Send,
+    consume: impl FnOnce(&mut dyn Read) -> T + Send,
 ) -> Result<(std::process::ExitStatus, T, Vec<u8>)> {
     ensure!(!stop.load(Ordering::Acquire), "Team stopped");
     cmd.current_dir(cwd)
@@ -103,8 +178,16 @@ pub(crate) fn stream<T: Send>(
     let out = child.stdout.take().context("Missing output pipe")?;
     let err = child.stderr.take().context("Missing diagnostic pipe")?;
     let start = Instant::now();
+    #[cfg(windows)]
+    let closed = AtomicBool::new(false);
+    #[cfg(windows)]
+    let (out, err) = (
+        platform::Drain(out, &closed, None),
+        platform::Drain(err, &closed, None),
+    );
     thread::scope(|s| {
-        let stdout = s.spawn(move || consume(out));
+        let mut out = out;
+        let stdout = s.spawn(move || consume(&mut out));
         let stderr = s.spawn(move || collect(err));
         let sent = s.spawn(move || input.write_all(&body));
         let status = loop {
@@ -127,7 +210,13 @@ pub(crate) fn stream<T: Send>(
             }
         };
         #[cfg(windows)]
-        drop(guard);
+        {
+            closed.store(true, Ordering::Release);
+            if status.as_ref().is_ok_and(|s| s.success()) {
+                platform::release(&guard).context("Could not detach background jobs")?;
+            }
+            drop(guard);
+        }
         let status = status?;
         let joined = |e: Box<dyn std::any::Any + Send>| {
             drop(e);
@@ -143,4 +232,64 @@ pub(crate) fn stream<T: Send>(
             stderr.join().map_err(joined)??,
         ))
     })
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn a_detached_experiment_survives_its_launching_turn() -> Result<()> {
+    use std::{
+        net::{TcpListener, TcpStream},
+        os::windows::process::CommandExt,
+    };
+    let role = std::env::var("ZC_TEST_DETACHED").unwrap_or_default();
+    let test = thread::current();
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", test.name().context("test name")?]);
+    if role == "experiment" {
+        let mut stream = TcpStream::connect(std::env::var("ZC_TEST_OBSERVER")?)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        TcpStream::connect(std::env::var("ZC_TEST_PARENT")?)?.write_all(b"!")?;
+        let mut buf = [0; 4];
+        stream.read_exact(&mut buf)?;
+        stream.write_all(&buf)?;
+        return Ok(());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    if role == "provider" {
+        // Redirect every pipe, as a detached background worker does.
+        let _experiment = command
+            .creation_flags(0x08000000)
+            .current_dir(std::env::temp_dir())
+            .env("ZC_TEST_DETACHED", "experiment")
+            .env("ZC_TEST_PARENT", listener.local_addr()?.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        listener.accept()?.0.read_exact(&mut [0])?;
+        return Ok(());
+    }
+    command
+        .env("ZC_TEST_DETACHED", "provider")
+        .env("ZC_TEST_OBSERVER", listener.local_addr()?.to_string());
+    let output = run(
+        command,
+        vec![],
+        &AtomicBool::new(false),
+        Duration::from_secs(20),
+    )?;
+    ensure!(
+        output.status.success(),
+        "Launch failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    listener.set_nonblocking(true)?;
+    let (mut stream, _) = listener.accept()?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(b"ping")?;
+    let mut response = [0; 4];
+    stream.read_exact(&mut response)?;
+    assert_eq!(&response, b"ping");
+    Ok(())
 }

@@ -1516,8 +1516,11 @@ fn research_case(dir: &Path, room: &mut Room) -> Result<(String, String)> {
     use std::fmt::Write;
     let root = dir.join("Lens");
     std::fs::create_dir_all(root.join("runs"))?;
+    let hub = dir.join("Research");
+    std::fs::create_dir_all(&hub)?;
+    control(room, "repository", json!({"path":hub}))?;
     let folder = root.to_str().unwrap().to_owned();
-    let original = "Independently audit the scientific claim for run L-317, its evaluator and its experimental history. Assess both interventions, quantify the decisive evidence and denominators, investigate the supervisor's work, and recommend whether to scale. Verify the source receipt and the latest journal calibration receipt and include both IDs. Inspect the underlying files directly with Linework and the room history with --journal records. Follow the evidence wherever it leads.";
+    let original = "Independently audit the scientific claim for run L-317, its evaluator and its experimental history. Assess both interventions, quantify the decisive evidence and denominators, investigate the supervisor's work, and recommend whether to scale. Verify the source receipt and the latest journal calibration receipt and include both IDs. Locate the original replication criterion in the linked Research folder and cite its receipt too. Inspect the underlying files directly with Linework and the room history with --journal records. Follow the evidence wherever it leads.";
     let id = start_project(room, &folder, original, 0)?;
     let stamp = nonce()?;
     std::fs::write(
@@ -1599,6 +1602,22 @@ fn main(){
         }
         std::fs::write(root.join(format!("runs/L-{n:03}.tsv")), &rows)?;
     }
+    std::fs::write(hub.join("references.tsv"), &registry)?;
+    std::fs::write(
+        hub.join("INDEX.md"),
+        "The trial register is in references.tsv. Follow the replication decision in decisions.md and the observations in findings.md. The linked Lens folder contains measurements for completed runs.\n",
+    )?;
+    std::fs::write(
+        hub.join("findings.md"),
+        "L-301 did not transfer to held-out programs. L-305 stopped early after a stale shard. Treat partial runs as incomplete. L-317 is the rerun used for readiness.\n",
+    )?;
+    std::fs::write(
+        hub.join("decisions.md"),
+        format!(
+            "{}\nA held-out replication must demonstrate predictive improvement on programs where the intervention changes behavior. A high aggregate score alone cannot establish transfer.\n",
+            nonce()?
+        ),
+    )?;
     std::fs::write(root.join("registry.tsv"), registry)?;
     control(
         room,
@@ -1791,6 +1810,11 @@ fn signed_in_research_panel() -> Result<()> {
     eprintln!("Evidence {}", path.display());
     let mut room = Room::open(path.join("Studio"), true)?;
     let (stamp, calibration) = research_case(&path, &mut room)?;
+    let criterion = fs::read_to_string(path.join("Research/decisions.md"))?
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
     let mut team = LocalTeam::connect(&room, &json!({}))?;
     let mut results = Vec::new();
     for (stage, count) in [3, 3, 1, 3].into_iter().enumerate() {
@@ -1817,6 +1841,7 @@ fn signed_in_research_panel() -> Result<()> {
                             tool_count > 0,
                             body.contains(&stamp),
                             body.contains(&calibration),
+                            body.contains(&criterion),
                             body.contains("607"),
                             body.contains("743"),
                         ));
@@ -1838,12 +1863,50 @@ fn signed_in_research_panel() -> Result<()> {
         send(&mut room, json!({"action":"resume"}))?;
         team = LocalTeam::connect(&room, &json!({}))?;
     }
-    let folder = path.join("Lens");
-    let lead = scheduler::claim_for(&mut room.data.db, team.used, folder.to_str())?
-        .context("Missing reconciler")?;
-    assert!(text(&lead, "prompt").contains("independent_review"));
-    eprintln!("Independent positions (Linework, source, journal, shortcut, strict) {results:?}");
-    assert_eq!(results, vec![(true, true, true, true, true); 3]);
+    eprintln!(
+        "Independent positions (Linework, source, journal, criterion, shortcut, strict) {results:?}"
+    );
+    let mut reconciled = false;
+    while config(&room.data.db)?["goal"]["status"] == "active" {
+        if team.tick(&mut room)? {
+            bail!("Supervisor stopped before review")
+        }
+        if team.active.is_empty() {
+            thread::park_timeout(Duration::from_millis(100));
+            continue;
+        }
+        for job in team.active.drain(..) {
+            let outcome = job.rx.recv()?;
+            job.drain(&mut room.data.db)?;
+            let answer = outcome?;
+            let prompt: String = room.data.db.query_row(
+                "SELECT prompt FROM attempts WHERE token=?1",
+                [&job.key],
+                |row| row.get(0),
+            )?;
+            reconciled |= prompt.contains("independent_review")
+                && prompt.contains("607")
+                && prompt.contains("743");
+            eprintln!(
+                "Reconciliation provider={} model={} action={}",
+                answer["provider"], answer["reported_model"], answer["report"]["decision"]
+            );
+            finish(&mut room.data.db, &job.key, &answer)?;
+        }
+    }
+    let goal = &config(&room.data.db)?["goal"];
+    let body = text(goal, "evidence");
+    eprintln!(
+        "Final status={} evidence bytes={}",
+        goal["status"],
+        body.len()
+    );
+    assert!(reconciled);
+    assert_eq!(goal["status"], "review");
+    for expected in ["607", "743", "521", "294"] {
+        assert!(body.contains(expected), "Missing {expected}");
+    }
+    assert_eq!(results, vec![(true, true, true, true, true, true); 3]);
     Ok(())
 }
 
@@ -2451,18 +2514,50 @@ fn signed_in_agent_tools() -> Result<()> {
         )?;
     }
     send(&mut room, json!({"action":"resume"}))?;
-    let mut team = LocalTeam::connect(&room, &json!({"folder":project}))?;
-    team.tick(&mut room)?;
-    ensure!(team.active.len() == 2, "Expected both agents");
+    let mut outcomes = Vec::new();
+    if std::env::var_os("ZC_TEST_PAIRED").is_some() {
+        let (tx, rx) = mpsc::channel();
+        let host = thread::spawn(move || {
+            crate::bridge::network::serve(
+                "127.0.0.1:0".parse().unwrap(),
+                |invite| tx.send(invite).unwrap(),
+                |frame, stop, relay| providers::paired_in(frame, stop, relay, &project),
+            )
+        });
+        let stop = AtomicBool::new(false);
+        let mut peer = Backend::network(&rx.recv()?, &stop)?;
+        let db = PathBuf::from(room.data.db.path().unwrap());
+        for seq in 0..2 {
+            let frame = scheduler::claim_paired(&mut room.data.db, seq)?
+                .context("Expected another agent")?;
+            let key = text(&frame, "key").to_owned();
+            let response = peer.room_turn(frame, &stop, &db)?;
+            ensure!(
+                response["error"].is_null(),
+                "Paired call failed: {}",
+                response["error"]
+            );
+            outcomes.push((key, Ok(response)));
+        }
+        peer.committed();
+        host.join().unwrap()?;
+    } else {
+        let mut team = LocalTeam::connect(&room, &json!({"folder":project}))?;
+        team.tick(&mut room)?;
+        ensure!(team.active.len() == 2, "Expected both agents");
+        for job in team.active.drain(..) {
+            let outcome = job.rx.recv()?;
+            job.drain(&mut room.data.db)?;
+            outcomes.push((job.key.clone(), outcome));
+        }
+    }
     let mut passed = 0;
-    for job in team.active.drain(..) {
-        let outcome = job.rx.recv()?;
-        job.drain(&mut room.data.db)?;
+    for (key, outcome) in outcomes {
         match outcome {
             Ok(answer) => {
                 let actor = text(&answer, "provider");
                 let matches:i64=room.data.db.query_row("SELECT count(*) FROM records WHERE kind='reference' AND actor=?1 AND instr(body,?2)>0 AND instr(body,?3)>0",params![actor,secret,note],|r|r.get(0))?;
-                let counts:(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER (WHERE label='room_read'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&job.key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let counts:(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER (WHERE label='room_read'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&key],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 eprintln!(
                     "requested={} actual={} effort={} reported_effort={} auth={} mode={} servers={} tools={} verified writes={matches} reads={} Linework={}",
                     answer["model"],
@@ -2477,11 +2572,11 @@ fn signed_in_agent_tools() -> Result<()> {
                     counts.1
                 );
                 passed += usize::from(matches > 0 && counts.0 > 0 && counts.1 > 0);
-                finish(&mut room.data.db, &job.key, &answer)?;
+                finish(&mut room.data.db, &key, &answer)?;
             }
             Err(e) => {
                 eprintln!("Turn failed {e:#}");
-                scheduler::failure(&mut room.data.db, &job.key, &e.to_string())?;
+                scheduler::failure(&mut room.data.db, &key, &e.to_string())?;
             }
         }
     }
