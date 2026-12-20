@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use egui::{ScrollArea, TextEdit, Ui};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -14,12 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 fn response(pipe: &mut impl BufRead, id: u32) -> Result<V> {
-    for _ in 0..32 {
+    loop {
         let mut line = String::new();
-        pipe.take(1_048_577).read_line(&mut line)?;
+        pipe.read_line(&mut line)?;
         ensure!(
-            line.ends_with('\n') && line.len() <= 1_048_576,
-            "Tool closed or response too large"
+            line.ends_with('\n'),
+            "Tool closed before completing its response"
         );
         let mut r: V = serde_json::from_str(&line)?;
         ensure!(r["jsonrpc"] == "2.0", "Unknown response format");
@@ -38,11 +38,9 @@ fn response(pipe: &mut impl BufRead, id: u32) -> Result<V> {
         ensure!(r["result"].is_object(), "Missing tool result");
         return Ok(r["result"].take());
     }
-    anyhow::bail!("Too many notifications")
 }
 fn send(out: &mut impl Write, packet: V) -> Result<()> {
     let mut data = serde_json::to_vec(&packet)?;
-    ensure!(data.len() <= 131072, "Tool request is too large");
     data.push(b'\n');
     out.write_all(&data)?;
     out.flush()?;
@@ -56,21 +54,18 @@ fn catalogue(mut tx: impl Write, mut rx: impl BufRead, full: bool) -> Result<V> 
     let mut names = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut params = json!({});
-    for id in 2..34 {
+    let mut id = 2u32;
+    loop {
         send(
             &mut tx,
             json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params}),
         )?;
         let mut page = response(&mut rx, id)?;
         let entries = page["tools"].as_array_mut().context("Missing tools")?;
-        ensure!(
-            tools.len() + entries.len() <= 4096,
-            "Too many tools in one catalog"
-        );
         for item in entries.iter() {
             let key = field(item, "name");
             ensure!(
-                !key.is_empty() && key.len() <= 512 && names.insert(key.to_owned()),
+                !key.is_empty() && names.insert(key.to_owned()),
                 "Missing or duplicate tool name"
             );
         }
@@ -84,7 +79,7 @@ fn catalogue(mut tx: impl Write, mut rx: impl BufRead, full: bool) -> Result<V> 
             .as_str()
             .context("Expected an opaque cursor")?;
         ensure!(
-            cursor.len() <= 16384 && seen.insert(cursor.to_owned()),
+            seen.insert(cursor.to_owned()),
             "Invalid or repeated catalog cursor"
         );
         if !full {
@@ -93,8 +88,8 @@ fn catalogue(mut tx: impl Write, mut rx: impl BufRead, full: bool) -> Result<V> 
             return Ok(out);
         }
         params = json!({"cursor":cursor});
+        id = id.wrapping_add(1);
     }
-    anyhow::bail!("Tool server returned more than 32 pages")
 }
 fn exchange(mut tx: impl Write, mut rx: impl BufRead, tool: &str, args: V) -> Result<V> {
     send(
@@ -141,23 +136,8 @@ fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> 
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear();
-    for key in [
-        "SYSTEMROOT",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "PATH",
-        "TEMP",
-        "TMP",
-        "WINDIR",
-        "HOME",
-    ] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+        .stderr(Stdio::null());
+    crate::providers::inherit_tools(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -175,19 +155,15 @@ fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> 
     };
     let input = child.stdin.take().context("Missing tool input")?;
     let output = child.stdout.take().context("Missing tool output")?;
-    let now = Instant::now();
     std::thread::scope(|scope| -> Result<V> {
         let work = scope
             .spawn(move || exchange(input, BufReader::with_capacity(65536, output), tool, args));
-        while !work.is_finished()
-            && !cancel.load(Ordering::Acquire)
-            && now.elapsed() < Duration::from_secs(30)
-        {
+        while !work.is_finished() && !cancel.load(Ordering::Acquire) {
             std::thread::park_timeout(Duration::from_millis(15));
         }
-        let timed_out = !work.is_finished();
+        let cancelled = !work.is_finished();
         // Closing stdin normally ends stdio services. Give them time to flush.
-        if !timed_out {
+        if !cancelled {
             let grace = Instant::now();
             while grace.elapsed() < Duration::from_millis(400) && child.try_wait()?.is_none() {
                 std::thread::park_timeout(Duration::from_millis(10));
@@ -198,7 +174,7 @@ fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> 
         #[cfg(windows)]
         drop(guard);
         let value = work.join().map_err(|_| anyhow::anyhow!("Tool stopped"))?;
-        ensure!(!timed_out, "Tool cancelled or timed out");
+        ensure!(!cancelled, "Tool cancelled");
         value
     })
 }
@@ -240,10 +216,6 @@ struct Preset {
 fn saved(db: &rusqlite::Connection, change: Option<(&Preset, bool)>) -> Result<Vec<Preset>> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS presets(path TEXT NOT NULL,flags TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(path,flags)) WITHOUT ROWID;")?;
     if let Some((p, remove)) = change {
-        ensure!(
-            p.path.len() <= 4096 && p.flags.len() <= 4096,
-            "Launch details are too long"
-        );
         if remove {
             db.execute(
                 "DELETE FROM presets WHERE path=?1 AND flags=?2 AND hash=?3",
@@ -251,10 +223,13 @@ fn saved(db: &rusqlite::Connection, change: Option<(&Preset, bool)>) -> Result<V
             )?;
         } else {
             ensure!(p.hash.len() == 64, "List tools before saving a plugin");
-            ensure!(db.execute("INSERT OR REPLACE INTO presets SELECT ?1,?2,?3 WHERE (SELECT count(*) FROM presets)<24 OR EXISTS(SELECT 1 FROM presets WHERE path=?1 AND flags=?2)",[&p.path,&p.flags,&p.hash])?==1,"Remove a saved launch first (24 saved)");
+            db.execute(
+                "INSERT OR REPLACE INTO presets VALUES (?1,?2,?3)",
+                [&p.path, &p.flags, &p.hash],
+            )?;
         }
     }
-    let mut q = db.prepare("SELECT path,flags,hash FROM presets ORDER BY path,flags LIMIT 24")?;
+    let mut q = db.prepare("SELECT path,flags,hash FROM presets ORDER BY path,flags")?;
     Ok(q.query_map([], |r| {
         Ok(Preset {
             path: r.get(0)?,
@@ -308,8 +283,7 @@ fn verified_call(
     let mut file = open.open(path)?;
     ensure!(file.metadata()?.is_file(), "Select the server executable");
     let mut digest = Sha256::new();
-    let size = std::io::copy(&mut (&mut file).take(512 * 1024 * 1024 + 1), &mut digest)?;
-    ensure!(size <= 512 * 1024 * 1024, "Server exceeds 512 MiB");
+    std::io::copy(&mut file, &mut digest)?;
     let hash = format!("{:x}", digest.finalize());
     ensure!(
         (expected.is_empty() && tool.is_empty()) || hash == expected,
@@ -592,7 +566,7 @@ impl Studio {
                         let name = field(item, "name");
                         if ui
                             .selectable_label(name == t.selected, name)
-                            .on_hover_ui(|ui|{ui.label(field(item,"description").chars().take(340).collect::<String>());})
+                            .on_hover_ui(|ui|{ui.label(field(item,"description"));})
                             .clicked()
                         {
                             selected = Some(name.to_owned());
@@ -656,12 +630,7 @@ impl Studio {
                         ui.ctx().copy_text(t.result.clone());
                     }
                     if ui
-                        .add_enabled(
-                            !self.pending
-                                && self.message.len() + t.result.len() + t.selected.len() + 64
-                                    <= 32768,
-                            Button::new("Quote in chat"),
-                        )
+                        .add_enabled(!self.pending, Button::new("Quote in chat"))
                         .clicked()
                     {
                         draft = true;
@@ -670,9 +639,7 @@ impl Studio {
                 ScrollArea::both()
                     .id_salt("mcp-result")
                     .max_height(235.)
-                    .show(ui, |ui| {
-                        ui.monospace(t.result.chars().take(8000).collect::<String>())
-                    });
+                    .show(ui, |ui| ui.monospace(&t.result));
             }
         });
         if draft {
@@ -723,6 +690,37 @@ mod tests {
         )?;
         let wire = String::from_utf8(out)?;
         assert!(wire.contains("tools/call") && !wire.contains("tools/list"));
+        Ok(())
+    }
+    #[test]
+    fn long_tool_messages_and_paged_catalogues_are_complete() -> Result<()> {
+        let data = "測試 abc".repeat(1_000_000);
+        let mut encoded = Vec::new();
+        for _ in 0..50 {
+            send(
+                &mut encoded,
+                json!({"jsonrpc":"2.0","method":"notifications/progress"}),
+            )?;
+        }
+        send(
+            &mut encoded,
+            json!({"jsonrpc":"2.0","id":5,"result":{"text":data}}),
+        )?;
+        assert!(encoded.len() > 8 * 1024 * 1024);
+        let mut rx = BufReader::with_capacity(7, encoded.as_slice());
+        assert_eq!(response(&mut rx, 5)?["text"], data);
+        let mut pages = Vec::new();
+        for n in 2..=43 {
+            let names = (0..110)
+                .map(|j| json!({"name":format!("tool{n}_{j}")}))
+                .collect::<Vec<_>>();
+            send(
+                &mut pages,
+                json!({"jsonrpc":"2.0","id":n,"result":{"tools":names,"nextCursor":(n<43).then(||n.to_string())}}),
+            )?;
+        }
+        let all = catalogue(Vec::new(), pages.as_slice(), true)?;
+        assert_eq!(items(&all, "tools").len(), 42 * 110);
         Ok(())
     }
     #[test]

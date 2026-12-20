@@ -16,8 +16,13 @@ const HANDSHAKE: Duration = Duration::from_secs(8);
 const NAME: &str = "worker.zerocollab.invalid";
 fn private(addr: SocketAddr) -> bool {
     match addr.ip() {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
-        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || (ip.to_bits() >> 22) == (0x6440_0000u32 >> 22)
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
     }
 }
 fn setup(sock: &TcpStream) -> Result<()> {
@@ -37,11 +42,14 @@ fn packet(io: &mut impl Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn receive(io: &mut impl Read, limit: usize, stop: &AtomicBool, wait: Duration) -> Result<Vec<u8>> {
-    let until = Instant::now() + wait;
+    let until = Instant::now().checked_add(wait);
     let mut fill = |mut buf: &mut [u8]| -> Result<()> {
         while !buf.is_empty() {
             ensure!(!stop.load(Ordering::Acquire), "Stopped");
-            ensure!(Instant::now() < until, "Network worker timeout");
+            ensure!(
+                until.is_none_or(|t| Instant::now() < t),
+                "Network worker timeout"
+            );
             match io.read(buf) {
                 Ok(0) => bail!("Network session closed"),
                 Ok(n) => buf = &mut buf[n..],
@@ -64,8 +72,12 @@ fn receive(io: &mut impl Read, limit: usize, stop: &AtomicBool, wait: Duration) 
     fill(&mut len)?;
     let n = u32::from_be_bytes(len) as usize;
     ensure!((1..=limit).contains(&n), "Invalid worker packet size");
-    let mut buf = vec![0; n];
-    fill(&mut buf)?;
+    let mut buf = Vec::new();
+    while buf.len() < n {
+        let start = buf.len();
+        buf.resize((start + 65536).min(n), 0);
+        fill(&mut buf[start..])?;
+    }
     Ok(buf)
 }
 pub struct Peer(StreamOwned<ClientConnection, TcpStream>);
@@ -111,15 +123,8 @@ impl Peer {
     }
     pub(super) fn turn(&mut self, request: &V, stop: &AtomicBool) -> Result<V> {
         packet(&mut self.0, &serde_json::to_vec(request)?)?;
-        let response: V = serde_json::from_slice(&receive(
-            &mut self.0,
-            MAX_FRAME,
-            stop,
-            TURN + Duration::from_secs(30),
-        )?)?;
-        if let Some(err) = response["error"].as_str() {
-            bail!("Worker: {}", err.chars().take(240).collect::<String>());
-        }
+        let response: V =
+            serde_json::from_slice(&receive(&mut self.0, MAX_FRAME, stop, Duration::MAX)?)?;
         Ok(response)
     }
     pub(super) fn finish(&mut self) {
@@ -182,15 +187,14 @@ where
         "Invalid invitation"
     );
     packet(&mut tls, b"READY")?;
-    for seq in 0..=ROOM_LIMIT {
-        let data = receive(&mut tls, MAX_FRAME, &stop, Duration::from_secs(1260))?;
+    for seq in 0u64.. {
+        let data = receive(&mut tls, MAX_FRAME, &stop, Duration::MAX)?;
         if data == b"COMMITTED" {
             return Ok(());
         }
         let req: V = serde_json::from_slice(&data)?;
         ensure!(
-            seq < ROOM_LIMIT
-                && req["seq"] == seq
+            req["seq"] == seq
                 && req["version"] == 2
                 && req["prompt"]
                     .as_str()
@@ -236,9 +240,6 @@ where
         tls.sock.set_nonblocking(false)?;
         let response = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         packet(&mut tls, &serde_json::to_vec(&response)?)?;
-        if response["error"].is_string() {
-            bail!("Turn failed")
-        }
     }
     bail!("Session exhausted")
 }
@@ -248,7 +249,7 @@ pub fn host(address: &str) -> Result<()> {
         address.parse()?,
         |code| {
             eprintln!(
-                "Paste this private invitation in Team session within 3 minutes. It authorizes one project for up to 24 signed-in calls. Share only with its operator."
+                "Paste this private invitation in Team session within 3 minutes. A trusted project can run signed-in agents with full tools on this computer."
             );
             println!("{code}");
             let _ = std::io::stdout().flush();
@@ -262,13 +263,21 @@ mod tests {
     use super::*;
     #[test]
     fn real_tls_pair_bad_ticket_wrong_order_and_commit() -> Result<()> {
+        assert!(private("100.80.1.1:64531".parse()?));
+        assert!(!private("100.128.1.1:64531".parse()?));
         for trial in 0..4 {
             let (tx, rx) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
                 serve(
                     "127.0.0.1:0".parse().unwrap(),
                     |v| tx.send(v).unwrap(),
-                    |v, _| Ok(json!({"echo":v["seq"]})),
+                    |v, _| {
+                        if v["seq"] == 0 {
+                            bail!("Quota exhausted")
+                        } else {
+                            Ok(json!({"echo":v["seq"]}))
+                        }
+                    },
                 )
             });
             let code = rx.recv_timeout(Duration::from_secs(3))?;
@@ -293,7 +302,12 @@ mod tests {
                         assert!(reply.is_err());
                         break;
                     }
-                    assert_eq!(reply?["echo"], i);
+                    let reply = reply?;
+                    if i == 0 {
+                        assert_eq!(reply["error"], "Quota exhausted");
+                    } else {
+                        assert_eq!(reply["echo"], i);
+                    }
                 }
                 peer.finish();
             } else {

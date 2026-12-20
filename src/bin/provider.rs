@@ -3,14 +3,10 @@ fn main() -> anyhow::Result<()> {
     let room = match args.next().as_deref().and_then(|v| v.to_str()) {
         Some("--local-chat") => {
             use std::io::Read;
-            use zerocollab::providers::{MAX_FRAME, local_chat};
+            use zerocollab::providers::local_chat;
             anyhow::ensure!(args.next().is_none(), "Unexpected arguments");
             let mut buf = Vec::new();
-            std::io::stdin()
-                .lock()
-                .take(MAX_FRAME as u64 + 1)
-                .read_to_end(&mut buf)?;
-            anyhow::ensure!(buf.len() <= MAX_FRAME, "Oversized local request");
+            std::io::stdin().lock().read_to_end(&mut buf)?;
             let frame = serde_json::from_slice(&buf)?;
             let reply =
                 local_chat(&frame).unwrap_or_else(|e| serde_json::json!({"error":e.to_string()}));

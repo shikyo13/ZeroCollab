@@ -18,16 +18,20 @@ impl Studio {
         }
     }
     pub(super) fn navigation(&mut self, ctx: &egui::Context, p: Paint, status: &str, paused: bool) {
-        let full = ctx.content_rect().width() >= if self.native { 1000. } else { 1200. };
-        let width = if full && self.native {
-            224.
-        } else if full {
-            205.
-        } else {
-            68.
-        };
-        let current = self.latest.clone();
-        let turns = items(&current, "turns");
+        let rect_screen = ctx.content_rect();
+        let compact = rect_screen.width() < 760. || rect_screen.height() < 550.;
+        let width = if compact { 48. } else { 76. };
+        let native = self.native;
+        let roster = self.runtime["agents"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let working = items(&self.runtime, "runs").len();
+        let linked = self.runtime["link"]["connected"] == true;
+        let first = items(&self.runtime, "approvals")
+            .iter()
+            .find_map(V::as_str)
+            .map(str::to_owned);
         egui::SidePanel::left("workspace_nav")
             .exact_width(width)
             .resizable(false)
@@ -39,8 +43,7 @@ impl Studio {
                 let top = r.top();
                 let w = r.width();
                 line(&g, r.right_top(), r.right_bottom(), p.line, 1.);
-                let brand = rect(x + 18., top + 21., 31., 31.);
-                let anchor = brand.min;
+                let anchor = pos2(r.center().x - 16., top + 14.);
                 let z = |pos: &[(f32, f32)], c: C| {
                     g.add(egui::Shape::convex_polygon(
                         pos.iter().map(|&(x, y)| anchor + vec2(x, y)).collect(),
@@ -51,407 +54,294 @@ impl Studio {
                 z(&[(1., 2.), (31., 2.), (24., 9.), (0., 9.)], p.accent());
                 z(&[(21., 5.), (31., 2.), (9., 27.), (0., 29.)], rgb(0x9475fe));
                 z(&[(7., 22.), (32., 22.), (30., 29.), (0., 29.)], p.focus);
-                if full {
-                    label(&g, x + 59., top + 35., "ZeroCollab", bold(21.5), p.ink);
+                let overview = hit(ui, rect(x + 4., top + 4., w - 8., 47.), "Overview", "brand");
+                if overview.on_hover_text("Overview").clicked() {
+                    self.page = Page::Overview;
                 }
-                let online = if self.connected && !paused {
-                    p.high()
-                } else {
-                    p.stages[2]
-                };
-                let txt = FontId::proportional;
-                let hints = full && self.native && r.height() >= 765.;
-                let gap = if hints {
-                    55.
-                } else if r.height() < 620. {
-                    39.
-                } else {
-                    45.
-                };
-                let nav = |y: f32, text: &str, selected: bool, badge: usize| -> bool {
-                    let hint = match text {
-                        "Home" => "Start or resume a project",
-                        "Tasks" => "Plan and review work",
-                        "Live activity" => "Watch the agents work",
-                        "Chat" => "Talk to your team",
-                        "Files" => "Browse code and changes",
-                        "Team" => "Profiles and roles",
-                        "Project settings" => "Projects, goals and limits",
-                        _ => "",
+                let mut entries = vec![
+                    (Page::Board, "Board"),
+                    (Page::Chat, if self.hosted { "Chat" } else { "Journal" }),
+                    (Page::Live, "Live"),
+                ];
+                if native {
+                    entries.push((Page::Files, "Files"));
+                }
+                entries.push((Page::Crew, if native { "Team" } else { "Crew" }));
+                if native {
+                    entries.push((Page::Rooms, "History"));
+                }
+                entries.push((Page::Rooms, if native { "Settings" } else { "Rooms" }));
+                let h = ((r.height() - if compact { 98. } else { 145. }) / entries.len() as f32)
+                    .clamp(31., if compact { 44. } else { 65. });
+                for (idx, (page, name)) in entries.into_iter().enumerate() {
+                    let row = rect(x + 5., top + 56. + idx as f32 * h, w - 10., h - 3.);
+                    let sym = if name == "Settings" {
+                        "Project settings"
+                    } else {
+                        name
                     };
-                    let detail = hints && !hint.is_empty();
-                    let b = rect(x + 12., top + y, w - 24., if detail { 51. } else { 39. });
-                    let response = hit(ui, b, text, ("nav", text));
-                    if selected || response.hovered() {
-                        g.rect_filled(
-                            b,
-                            9.,
-                            if selected {
-                                alpha(p.accent(), 36)
-                            } else {
-                                p.layer()
-                            },
-                        );
-                    }
+                    let response = hit(ui, row, name, ("nav", name)).on_hover_text(name);
+                    let selected = self.page == page
+                        && (!native
+                            || page != Page::Rooms
+                            || (name == "History") == matches!(self.admin.tab, 6..=10));
                     let c = if selected {
-                        p.accent()
+                        p.focus
                     } else if response.hovered() {
                         p.ink
                     } else {
                         p.quiet
                     };
-                    icon(&g, b.left_center() + vec2(22., 0.), text, c, 19.);
-                    if full {
-                        label(
-                            &g,
-                            x + 55.,
-                            b.center().y - if detail { 10. } else { 1. },
-                            text,
-                            bold(15.),
-                            if selected { p.accent() } else { p.ink },
-                        );
-                        if detail {
-                            label(&g, x + 55., b.center().y + 10., hint, txt(12.5), p.quiet);
-                        }
-                        if badge > 0 {
-                            g.rect_filled(
-                                rect(x + w - 51., b.center().y - 10., 26., 20.),
-                                6.,
-                                alpha(c, 26),
-                            );
-                            center(&g, x + w - 38., b.center().y - 1., badge, bold(12.), c);
-                        }
-                    }
-                    if full {
-                        response.clicked()
-                    } else {
-                        response
-                            .on_hover_text(if hint.is_empty() {
-                                text.to_owned()
-                            } else {
-                                format!("{text}  ·  {hint}")
-                            })
-                            .clicked()
-                    }
-                };
-                let tall = r.height() > 640.;
-                let mut y = if tall { 104. } else { 68. };
-                if full && tall {
-                    if self.native {
-                        let project = field(&self.settings, "project_name");
-                        let b = rect(x + 12., top + 60., w - 24., 35.);
-                        let response = hit(ui, b, "Current project", "pick_project");
+                    if selected || response.hovered() {
                         g.rect_filled(
-                            b,
+                            row,
                             9.,
-                            if response.hovered() {
-                                alpha(p.accent(), 45)
+                            if selected {
+                                alpha(p.focus, 23)
                             } else {
                                 p.layer()
                             },
                         );
-                        let at = pos2(b.left() + 16., b.center().y);
-                        g.circle_filled(at, 4., online);
-                        let title = if project.is_empty() {
-                            "Projects"
-                        } else {
-                            project
-                        };
-                        let text = g.layout_job(egui::text::LayoutJob {
-                            wrap: egui::text::TextWrapping::truncate_at_width(b.width() - 57.),
-                            ..egui::text::LayoutJob::simple_singleline(
-                                title.into(),
-                                bold(14.),
-                                p.ink,
-                            )
-                        });
-                        g.galley(pos2(at.x + 12., at.y - text.size().y * 0.5), text, p.ink);
-                        let end = pos2(b.right() - 16., at.y);
-                        g.line_segment([end - vec2(3., 3.), end], (1.5, p.quiet));
-                        g.line_segment([end, end + vec2(-3., 3.)], (1.5, p.quiet));
-                        if response
-                            .on_hover_ui(|ui| {
-                                ui.label(format!("{title} · Open project controls"));
-                            })
-                            .clicked()
-                        {
-                            self.page = Page::Rooms;
-                            self.admin.tab = 5;
-                        }
-                    } else {
-                        label(&g, x + 23., top + 80., "WORKSPACE", bold(11.5), p.quiet);
                     }
-                }
-                if self.native && r.height() > 562. {
-                    if nav(y, "Search", self.finder.visible, 0) {
-                        self.finder.start();
-                    }
-                    if full {
-                        right(&g, x + w - 21., top + y + 20., "Ctrl K", txt(12.), p.quiet);
-                    }
-                    y += 46.;
-                }
-                if full && self.native && r.height() > 615. {
-                    y += 7.;
-                    label(&g, x + 23., top + y, "WORK", bold(11.5), p.quiet);
-                    y += 16.;
-                }
-                for (page, name, count) in [
-                    (
-                        Page::Overview,
-                        if self.native { "Home" } else { "Overview" },
-                        0,
-                    ),
-                    (
-                        Page::Board,
-                        if self.native { "Tasks" } else { "Board" },
-                        if self.native { 0 } else { self.board.all.len() },
-                    ),
-                    (
-                        Page::Live,
-                        if self.native { "Live activity" } else { "Live" },
-                        if self.native {
-                            items(&self.runtime, "runs").len()
-                        } else {
-                            usize::from(!self.team.is_null())
-                        },
-                    ),
-                    (Page::Chat, if self.hosted { "Chat" } else { "Journal" }, 0),
-                    (Page::Files, "Files", 0),
-                    (Page::Crew, if self.native { "Team" } else { "Crew" }, 0),
-                    (
-                        Page::Rooms,
-                        if self.native {
-                            "Project settings"
-                        } else if self.hosted {
-                            "Room"
-                        } else {
-                            "Rooms"
-                        },
-                        0,
-                    ),
-                ] {
-                    if (self.hosted && !self.native && page == Page::Overview)
-                        || (!self.native && page == Page::Files)
-                    {
-                        continue;
-                    }
-                    if self.native && page == Page::Crew && full && r.height() > 615. {
-                        g.hline(x + 20. ..=x + w - 20., top + y + 1., (1., p.line));
-                        y += 25.;
-                        label(&g, x + 23., top + y - 8., "MANAGE", bold(11.5), p.quiet);
-                        y += 14.;
-                    }
-                    if nav(
-                        y,
-                        name,
-                        self.page == page
-                            && !(self.native
-                                && page == Page::Rooms
-                                && self.admin.tab == 4
-                                && full
-                                && y + gap + 68. < r.height() - 106.),
-                        count,
-                    ) {
-                        self.page = page;
-                        if self.hosted && page == Page::Rooms {
-                            if self.native {
-                                self.admin.tab = 0;
-                            }
-                            self.send(json!({"action":"management"}));
-                        }
-                        self.replay = None;
-                        self.turn = None;
-                        if page == Page::Board && !self.selected.is_empty() {
-                            if self.note.is_empty() {
-                                self.select("");
-                            } else if ctx.content_rect().width() < 1030. {
-                                self.tab = 4;
-                            }
-                        }
-                    }
-                    y += gap;
-                }
-                if !self.hosted && r.height() > if full { 712. } else { 742. } {
-                    y += 12.;
-                    g.hline(x + 20. ..=x + w - 20., top + y, (1., p.line));
-                    y += 27.;
-                    if full {
-                        label(&g, x + 23., top + y, "AGENTS", bold(11.5), p.quiet);
-                    }
-                    y += 18.;
-                    for (j, who) in IDS.iter().enumerate() {
-                        let row = rect(x + 11., top + y, w - 22., 48.);
-                        let active = self.team["actor"] == *who;
-                        let res = hit(ui, row, &format!("Follow {}", NAMES[j]), ("follow", j));
-                        if active || res.hovered() {
-                            g.rect_filled(row, 10., alpha(p.crew(j), 24));
-                        }
-                        let at = row.left_center() + vec2(23., 0.);
-                        portrait(&g, p.face, at, 36., j);
-                        if full {
-                            label(&g, x + 59., at.y - 9., NAMES[j], bold(14.5), p.ink);
-                            label(
-                                &g,
-                                x + 59.,
-                                at.y + 9.,
-                                if active { "Working" } else { MODELS[j] },
-                                txt(12.5),
-                                if active { p.crew(j) } else { p.quiet },
-                            );
-                            let spot = pos2(x + w - 28., at.y);
-                            if active {
-                                glow(&g, spot, 10., p.crew(j), 76);
-                            }
-                            g.circle_filled(spot, 3.2, if active { p.crew(j) } else { p.line });
-                        }
-                        if res
-                            .on_hover_text(format!(
-                                "{} · Show most recent turn",
-                                crate::providers::model(who).unwrap_or_default()
-                            ))
-                            .clicked()
-                        {
-                            self.turn = turns.iter().rposition(|r| r["actor"] == *who);
-                            self.replay = None;
-                            self.page = Page::Live;
-                        }
-                        y += if tall { 55. } else { 49. };
-                    }
-                }
-                if self.native && full && y + 68. < r.height() - 106. {
-                    let ids = items(&self.runtime, "approvals");
-                    let queued = items(&self.runtime, "jobs")
-                        .iter()
-                        .filter(|j| j["state"] == "queued")
-                        .count();
-                    if let Some(key) = ids.iter().find_map(V::as_str).map(str::to_owned) {
-                        let b = rect(x + 13., top + y + 9., w - 26., 54.);
-                        let resp = hit(ui, b, "Review next task", "attention");
-                        let c = p.stages[3];
-                        g.rect_filled(b, 11., alpha(c, if resp.hovered() { 46 } else { 22 }));
-                        let name = self
-                            .board
-                            .all
-                            .get(&key)
-                            .map(|t| field(&t.data, "title"))
-                            .unwrap_or("Review next task");
-                        label(
+                    let labels = !compact && h > 46.;
+                    let at = row.center() - vec2(0., if labels { 9. } else { 0. });
+                    icon(&g, at, sym, c, 19.);
+                    if labels {
+                        center(
                             &g,
-                            b.left() + 12.,
-                            b.top() + 15.,
-                            format!("{} awaiting review", ids.len()),
-                            bold(14.),
+                            at.x,
+                            row.bottom() - 13.,
+                            name,
+                            FontId::proportional(12.),
                             c,
                         );
-                        text_rect(
-                            &g,
-                            rect(b.left() + 12., b.top() + 26., b.width() - 25., 21.),
-                            name,
-                            txt(13.),
-                            p.ink,
-                            1,
-                        );
-                        if resp
-                            .on_hover_text("Open the next task that needs your decision")
-                            .clicked()
-                        {
-                            self.open_task(&key, 6);
+                    }
+                    if name == "Live" && working > 0 {
+                        g.circle_filled(at + vec2(12., -10.), 3., p.focus);
+                    }
+                    if response.clicked() {
+                        self.page = page;
+                        self.replay = None;
+                        self.turn = None;
+                        if page == Page::Rooms && self.hosted {
+                            self.admin.tab = if name == "History" { 10 } else { 0 };
+                            self.send(json!({"action":"management"}));
                         }
-                    } else if nav(
-                        y + 11.,
-                        "Work queue",
-                        self.page == Page::Rooms && self.admin.tab == 4,
-                        queued,
-                    ) {
-                        self.page = Page::Rooms;
-                        self.admin.tab = 4;
+                        if page == Page::Board && !self.selected.is_empty() {
+                            self.select("");
+                        }
                     }
                 }
-                let bottom = r.bottom();
                 let mode = if self.light { "Dark" } else { "Light" };
-                let opts = if self.reduced {
-                    "Enable motion"
-                } else {
-                    "Reduce motion"
-                };
-                let ctl_y = bottom - if full { 96. } else { 132. };
-                if full {
-                    if action(ui, rect(x + 20., ctl_y, 35., 33.), mode, mode, p, false) {
-                        self.light = !self.light
-                    }
-                    if action(
-                        ui,
-                        rect(x + 62., ctl_y, 35., 33.),
-                        opts,
-                        "Motion",
-                        p,
-                        !self.reduced,
-                    ) {
-                        self.reduced = !self.reduced;
-                    }
-                } else {
-                    if action(ui, rect(x + 16., ctl_y, 36., 32.), mode, mode, p, false) {
-                        self.light = !self.light
-                    }
-                    if action(
-                        ui,
-                        rect(x + 16., ctl_y + 39., 36., 32.),
-                        opts,
-                        "Motion",
-                        p,
-                        !self.reduced,
-                    ) {
-                        self.reduced = !self.reduced;
-                    }
+                if action(
+                    ui,
+                    rect(x + w / 2. - 16., r.bottom() - 40., 32., 30.),
+                    mode,
+                    mode,
+                    p,
+                    false,
+                ) {
+                    self.light = !self.light;
                 }
-                let command = if paused { "Resume" } else { "Stop all" };
-                if self.connected
-                    && !self.preview
-                    && (!paused || self.available())
+                if !compact
                     && action(
                         ui,
-                        rect(
-                            if full { x + 104. } else { x + 16. },
-                            if full { ctl_y } else { ctl_y + 78. },
-                            if full { 86. } else { 36. },
-                            33.,
-                        ),
-                        command,
-                        command,
+                        rect(x + w / 2. - 16., r.bottom() - 78., 32., 30.),
+                        if self.reduced {
+                            "Enable motion"
+                        } else {
+                            "Reduce motion"
+                        },
+                        "Motion",
                         p,
-                        false,
+                        !self.reduced,
                     )
                 {
-                    if paused {
-                        self.change(json!({"action":"resume"}))
+                    self.reduced = !self.reduced;
+                }
+            });
+        egui::TopBottomPanel::top("project-head")
+            .frame(
+                Frame::new()
+                    .fill(p.base)
+                    .inner_margin(Margin::symmetric(if compact { 9 } else { 18 }, 9)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 30.;
+                ui.horizontal(|ui| {
+                    let project = field(&self.settings, "project_name");
+                    let project = if project.is_empty() {
+                        "ZeroCollab"
                     } else {
-                        self.send(json!({"action":"pause","rev":self.board.revision}));
+                        project
                     }
-                }
-                if full {
-                    g.hline(x + 20. ..=x + w - 20., bottom - 47., (1., p.line));
-                    g.circle_filled(pos2(x + 26., bottom - 24.), 3.5, online);
-                    label(
-                        &g,
-                        x + 37.,
-                        bottom - 25.,
-                        if self.pending { "Saving" } else { status },
-                        bold(12.5),
-                        p.quiet,
-                    );
-                    let rev = self.board.revision;
-                    if rev >= 0 && !self.native {
-                        right(
-                            &g,
-                            x + w - 18.,
-                            bottom - 25.,
-                            format!("rev {rev}"),
-                            FontId::monospace(11.5),
-                            p.quiet,
+                    .to_owned();
+                    let mut switch = None;
+                    if native {
+                        let galley =
+                            ui.painter()
+                                .layout_job(egui::text::LayoutJob::simple_singleline(
+                                    project.clone(),
+                                    bold(if compact { 15. } else { 18. }),
+                                    p.ink,
+                                ));
+                        let label = if galley.size().x > ui.available_width() * 0.34 {
+                            format!(
+                                "{}…",
+                                project
+                                    .chars()
+                                    .take(if compact { 12 } else { 26 })
+                                    .collect::<String>()
+                            )
+                        } else {
+                            project.clone()
+                        };
+                        ui.menu_button(
+                            title(format!("{label}  ˅"), if compact { 15. } else { 18. }),
+                            |ui| {
+                                for item in items(&self.admin.value, "projects") {
+                                    if item["archived"] == true {
+                                        continue;
+                                    }
+                                    let active = item["id"] == self.board.project;
+                                    if ui.selectable_label(active, field(item, "name")).clicked() {
+                                        if !active {
+                                            switch = Some(item["id"].clone());
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Manage projects").clicked() {
+                                    self.admin.tab = 5;
+                                    self.page = Page::Rooms;
+                                    ui.close();
+                                }
+                                if ui.button("Overview").clicked() {
+                                    self.page = Page::Overview;
+                                    ui.close();
+                                }
+                            },
                         );
+                        if let Some(id) = switch {
+                            if self.dirty() || !paused {
+                                self.admin.tab = 5;
+                                self.page = Page::Rooms;
+                            } else {
+                                self.control("project_switch", "", json!({"id":id}));
+                            }
+                        }
+                    } else {
+                        ui.label(title(project, 17.));
                     }
-                }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let running = if native { !paused && linked } else { !paused };
+                        let caption = if running {
+                            "Pause"
+                        } else if items(&self.runtime, "jobs")
+                            .iter()
+                            .any(|j| j["state"] == "interrupted")
+                        {
+                            "Resume"
+                        } else {
+                            "Run team"
+                        };
+                        let can = self.connected && !self.preview && (running || self.available());
+                        if ui
+                            .add_enabled(
+                                can,
+                                Button::new(T::new(caption).strong().color(if running {
+                                    p.ink
+                                } else {
+                                    p.focus
+                                })),
+                            )
+                            .clicked()
+                        {
+                            if running {
+                                self.send(json!({"action":"pause","rev":self.board.revision}));
+                            } else if native {
+                                self.control("run", "", json!({}));
+                            } else {
+                                self.change(json!({"action":"resume"}));
+                            }
+                        }
+                        if native {
+                            let q = items(&self.runtime, "jobs")
+                                .iter()
+                                .filter(|j| j["state"] == "queued")
+                                .count();
+                            let msg = if self.pending {
+                                "Saving".into()
+                            } else if !self.connected || self.loading {
+                                status.into()
+                            } else if working > 0 {
+                                format!("{working} active")
+                            } else if q > 0 {
+                                format!("{q} queued")
+                            } else if paused {
+                                "Paused".into()
+                            } else if linked {
+                                "Ready".into()
+                            } else {
+                                "Idle".into()
+                            };
+                            if ui
+                                .selectable_label(false, T::new(msg).color(p.quiet))
+                                .on_hover_text("Work queue")
+                                .clicked()
+                            {
+                                self.page = Page::Rooms;
+                                self.admin.tab = 4;
+                            }
+                            if !compact
+                                && let Some(id) = first
+                                && ui
+                                    .button(format!(
+                                        "Review  {}",
+                                        items(&self.runtime, "approvals").len()
+                                    ))
+                                    .clicked()
+                            {
+                                self.open_task(&id, 4);
+                            }
+                            if !compact && ui.available_width() > 300. {
+                                for key in roster.iter().take(5).rev() {
+                                    let (r, res) = ui
+                                        .allocate_exact_size(vec2(26., 30.), egui::Sense::click());
+                                    let look = self.crew.look(key);
+                                    let active = self.runtime["agents"][key]["state"] == "working";
+                                    if active {
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            14.,
+                                            (1.6, look.hue(p.light)),
+                                        );
+                                    }
+                                    look.draw(ui.painter(), p.face, r.center(), 26.);
+                                    let m = &self.runtime["agents"][key]["controls"]["selected"];
+                                    if res
+                                        .on_hover_text(format!(
+                                            "@{key}  ·  {}  {}",
+                                            field(m, "model"),
+                                            field(m, "effort")
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.crew.selected = key.clone();
+                                        self.page = Page::Crew;
+                                    }
+                                }
+                            }
+                        }
+                        if !compact
+                            && ui.available_width() > 120.
+                            && ui.button("Search   Ctrl K").clicked()
+                        {
+                            self.finder.start();
+                        }
+                    });
+                });
             });
     }
 }

@@ -84,12 +84,8 @@ impl Resources {
                 if v["kind"] == "text" {
                     self.body = String::from_utf8(data)?;
                     self.lines.push(0);
-                    self.lines.extend(
-                        self.body
-                            .match_indices('\n')
-                            .take(50000)
-                            .map(|(i, _)| i + 1),
-                    );
+                    self.lines
+                        .extend(self.body.match_indices('\n').map(|(i, _)| i + 1));
                 }
                 self.viewer = v;
                 self.tab = 1;
@@ -159,11 +155,7 @@ impl Resources {
                 .show_rows(ui, 20., self.lines.len(), |ui, range| {
                     for i in range {
                         let s = self.line(i);
-                        let text = format!(
-                            "{:>4}    {}",
-                            i + 1,
-                            s.chars().take(500).collect::<String>()
-                        );
+                        let text = format!("{:>4}    {}", i + 1, s);
                         if ui
                             .selectable_label(
                                 i == self.current && !self.point.is_empty(),
@@ -176,7 +168,7 @@ impl Resources {
                         }
                     }
                 });
-            ui.small("Click a line to annotate. Preview shows up to 50,001 lines and 500 characters per line.");
+            ui.small("Click a line to annotate.");
         } else {
             ui.small("Binary attachment. Save a copy to open in its own application.");
         }
@@ -238,8 +230,7 @@ impl Studio {
                     p.high(),
                     format!("{}   ·   {} B", field(a, "name"), a["size"]),
                 );
-                let can_share =
-                    a["kind"] == "text" && a["size"].as_u64().unwrap_or_default() <= 16384;
+                let can_share = a["kind"] == "text";
                 ui.add_enabled_ui(!self.pending, |ui| {
                     if can_share {
                         ui.checkbox(&mut self.resources.share, "Include text in question");
@@ -302,7 +293,7 @@ impl Studio {
                     });
                 }else if self.resources.tab==0{
                     ui.label(title("Add to your next message",19.));
-                    ui.small("Drop a file in chat or choose a local file up to 8 MiB. Your team receives only what you explicitly include.");
+
                     ui.horizontal_wrapped(|ui|{
                         let label=ui.label("File path");
                         ui.add(TextEdit::singleline(&mut self.resources.path).desired_width(290.)).labelled_by(label.id);
@@ -347,7 +338,7 @@ impl Studio {
                         ui.label(if r.point.is_empty(){"Whole file"}else{&r.point});
                         if ui.add_enabled(!self.pending&&!r.note.trim().is_empty(),Button::new("Save note")).clicked(){save=true;}
                         if r.point.starts_with("Line ")&&ui.add_enabled(!self.pending,Button::new("Quote line")).clicked(){
-                            draft=Some(format!("{} · {}\n{}",field(&r.viewer,"name"),r.point,r.line(r.current).chars().take(4096).collect::<String>()));
+                            draft=Some(format!("{} · {}\n{}",field(&r.viewer,"name"),r.point,r.line(r.current)));
                         }
                         if ui.button("Save a copy").clicked(){
                             match r.export(){Ok(path)=>{ui.ctx().copy_text(path.clone());self.receipt=format!("Path copied  ·  {path}");},Err(e)=>self.error=e.to_string()}

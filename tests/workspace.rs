@@ -563,7 +563,13 @@ fn local_worker_uses_only_the_selected_loopback_model() -> anyhow::Result<()> {
         assert!((1..=4096).contains(&len));
         let mut body = vec![0; len];
         input.read_exact(&mut body)?;
-        let sent: V = serde_json::from_slice(&body)?;
+        let mut sent: V = serde_json::from_slice(&body)?;
+        let tools = sent.as_object_mut().unwrap().remove("tools").unwrap();
+        assert_eq!(tools[0]["function"]["name"], "run_command");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["required"],
+            json!(["command"])
+        );
         assert_eq!(
             sent,
             json!({"model":"lab-v1","stream":false,"messages":[{"role":"user","content":frame["prompt"]}]})

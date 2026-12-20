@@ -1,6 +1,6 @@
 //! Project-room stdio protocol. The checked-in wire schema is data, shared by
 //! discovery, argument validation and materialization of omitted defaults.
-use crate::transport::{IMAGE_LIMIT, Run};
+use crate::transport::Run;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
@@ -11,7 +11,6 @@ use std::{
     sync::LazyLock,
 };
 
-const INPUT_LIMIT: u64 = 8 * 1024 * 1024;
 const PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 static CONTRACT: LazyLock<V> = LazyLock::new(|| {
     serde_json::from_str(include_str!("tools.json")).expect("built-in tool contract")
@@ -152,14 +151,12 @@ fn upload(run: &Run, path: &str) -> Result<String> {
         .and_then(|s| s.to_str())
         .context("Invalid filename")?;
     let fmt = kind(name)?;
-    let file = File::open(&path).context("Cannot open screenshot")?;
+    let mut file = File::open(&path).context("Cannot open screenshot")?;
     let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= IMAGE_LIMIT,
-        "Expected a screenshot up to 5 MiB"
-    );
-    let mut data = Vec::with_capacity(meta.len() as usize + 1);
-    file.take(IMAGE_LIMIT + 1).read_to_end(&mut data)?;
+    ensure!(meta.is_file(), "Choose an image file");
+    let mut data = Vec::new();
+    data.try_reserve(usize::try_from(meta.len())?)?;
+    file.read_to_end(&mut data)?;
     ensure!(
         data.len() as u64 == meta.len(),
         "Screenshot changed while reading"
@@ -195,12 +192,7 @@ fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
             args["image"] = V::String(upload(run, file)?);
         }
     }
-    let timeout =
-        if name == "room_release" || name == "room_browser" && args["action"] == "record_start" {
-            60
-        } else {
-            15
-        };
+    let timeout = 0;
     let mut answer = run.send(name, &args, timeout)?;
     let pixels = if name == "room_browser" {
         answer.as_object_mut().and_then(|o| o.remove("image"))
@@ -212,10 +204,7 @@ fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
     if let Some(V::String(data)) = pixels
         && !data.is_empty()
     {
-        ensure!(
-            data.len() <= 16 * 1024 * 1024 && data.is_ascii(),
-            "Invalid browser image"
-        );
+        ensure!(data.is_ascii(), "Invalid browser image");
         content.push(image(data, "jpeg"));
     }
     Ok(json!({"content":content,"isError":failed}))
@@ -281,18 +270,11 @@ pub fn serve(run: &Run, mut input: impl BufRead, mut output: impl Write) -> Resu
     let mut ready = false;
     loop {
         line.clear();
-        let n = (&mut input)
-            .take(INPUT_LIMIT + 1)
-            .read_until(b'\n', &mut line)?;
+        let n = input.read_until(b'\n', &mut line)?;
         if n == 0 {
             break;
         }
-        let reply = if n as u64 > INPUT_LIMIT {
-            if !line.ends_with(b"\n") {
-                input.skip_until(b'\n')?;
-            }
-            error(&V::Null, -32600, "Message too large")
-        } else {
+        let reply = {
             match serde_json::from_slice(&line) {
                 Err(_) => error(&V::Null, -32700, "Invalid JSON"),
                 Ok(req) => match dispatch(run, req, &mut ready) {

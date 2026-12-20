@@ -37,4 +37,6 @@ jobs:
           persist-credentials: false
 
       - name: Test ZeroCollab and build the Windows binaries
-        run: cargo test --release --locked
+        run: |
+          cargo test --release --locked
+          cargo test --release --locked --features preview --test views real_views -- --exact

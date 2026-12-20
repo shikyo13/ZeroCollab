@@ -4,9 +4,9 @@ use serde_json::json;
 use zerocollab::{session::Source, studio::Studio};
 
 fn example() -> Studio {
-    let mut ui = Studio::new(Source::Hosted {
-        port: 0,
-        token: String::new(),
+    let mut ui = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
     });
     ui.preview = true;
     let rows = [
@@ -90,13 +90,33 @@ fn example() -> Studio {
     ];
     let tasks:Vec<_>=rows.iter().enumerate().map(|(i,(status,title,owner,next,priority))|json!({
         "id":format!("{:08x}",i+22),"status":status,"title":title,"owner":owner,"next_action":next,
+        "job":if *status=="working"{json!({"id":format!("run-{i}"),"state":"running","sealed":*owner=="opus","tool":if *owner=="codex"{"lw lines"}else{"Read manifest"},"draft":if *owner=="codex"{"A second pass reads the same records."}else{"Comparing the trial and control."}})}else{serde_json::Value::Null},
         "priority":priority,"details":"Preserve the same inputs and compare each run with its paired control.",
         "paths":["study/measure.rs"],"updated":1024-i
     })).collect();
     ui.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":76,"tasks":tasks}}));
-    ui.settings = json!({"project_id":"lab","project_name":"Studio trials","sessions":[{"id":"team","title":"General"}]});
-    ui.runtime = json!({"agents":{"codex":{"state":"running"},"gemini":{"state":"running"},"opus":{"state":"running"}},
+    ui.settings = json!({"project_id":"lab","project_name":"Studio trials","repository":"D:/Dev/Projects/Studio","sessions":[{"id":"team","title":"General"}]});
+    ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"running"}},
         "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":[]});
+    ui.runtime["link"] = json!({"connected":true});
+    ui.runtime["jobs"] = json!(
+        ui.board.lanes[1]
+            .iter()
+            .map(|c| {
+                let mut j = c.data["job"].clone();
+                j["task_id"] = c.data["id"].clone();
+                j["agent"] = c.data["owner"].clone();
+                j["phase"] = json!("project");
+                j["title"] = c.data["title"].clone();
+                j["reason"] = if j["sealed"] == true {
+                    json!("Sealed")
+                } else {
+                    j["tool"].clone()
+                };
+                j
+            })
+            .collect::<Vec<_>>()
+    );
     for (run, agent, title, body) in [
         (
             "ov",
@@ -158,7 +178,9 @@ fn real_views() {
                 .unwrap();
         }
     };
-    h.get_by_label("Tasks");
+    h.get_by_label("List");
+    h.get_by_label("Start goal");
+    h.get_by_label("Isolate the window resize cost");
     capture(&mut h, "board");
     if save.is_some() {
         let image = h.render().unwrap();
@@ -205,7 +227,7 @@ fn real_views() {
         );
     }
     h.run_steps(3);
-    for name in ["Crew", "Customize curator", "Lynx", "Rose", "Apply style"] {
+    for name in ["Team", "Customize curator", "Lynx", "Rose", "Apply style"] {
         h.get_by_label(name).click();
         h.run_steps(4);
     }

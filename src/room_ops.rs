@@ -36,10 +36,7 @@ fn ticket(
     rev: &str,
     id: &str,
 ) -> Result<i64> {
-    ensure!(
-        !txt.is_empty() && txt.len() <= 32768 && rev.len() < 1024,
-        "Supply a bounded description"
-    );
+    ensure!(!txt.is_empty(), "Enter a description");
     let flag = if matches!(key, "decision" | "spec" | "memory" | "answer" | "reference") {
         "saved"
     } else {
@@ -59,10 +56,7 @@ pub(super) fn create(db: &Connection, subject: &str, body: &str, who: &str) -> R
 pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
     let channel = text(cmd, "channel");
     let msg = text(cmd, "update");
-    ensure!(
-        !msg.trim().is_empty() && msg.len() <= 32768,
-        "Message must fit in 32 KiB"
-    );
+    ensure!(!msg.trim().is_empty(), "Enter a message");
     ensure!(
         channel == text(c, "channel"),
         "Chat changed. Review your message before sending."
@@ -140,7 +134,7 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
     materials::attach(db, db.last_insert_rowid(), cmd, &mut brief)?;
     activity(db, "", "user", "message", &posted)?;
     if panel {
-        return decisions::start(db, c, &brief, &recipients);
+        return decisions::start(db, c, &brief, &recipients, cmd["automatic"] == true);
     }
     for who in recipients {
         let label = msg
@@ -220,16 +214,11 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         && let Some(edit) = files::load(db, &id)?
     {
         let note = text(cmd, "update");
-        ensure!(
-            !note.trim().is_empty() && note.len() <= 2048,
-            "Provide up to 2 KiB of feedback to the editor"
-        );
+        ensure!(!note.trim().is_empty(), "Provide feedback to the editor");
         let reviewer:String=db.query_row("SELECT actor FROM receipts WHERE task=?1 AND run=?2 AND phase='review' ORDER BY turn DESC LIMIT 1",params![id,text(&edit,"run")],|row|row.get(0))?;
         let worker = owner(db, &id)?;
         ensure!(
-            enabled(c, &reviewer)
-                && reviewer != worker
-                && c["limits"]["agent_turns"].as_u64().unwrap_or_default() >= 2,
+            enabled(c, &reviewer) && reviewer != worker && c["limits"]["agent_turns"] != 1,
             "Enable the original reviewer and allow two turns to revise a file"
         );
         scheduler::enqueue(
@@ -244,10 +233,9 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
     }
     if cmd.get("labels").is_some() {
         let labels = strings(cmd, "labels")?;
-        ensure!(labels.len() <= 4, "Choose up to four areas");
         db.execute("DELETE FROM tags WHERE task=?1", [&id])?;
         for item in labels {
-            ensure!(!item.trim().is_empty() && item.len() < 64, "Invalid area");
+            ensure!(!item.trim().is_empty(), "Invalid area");
             db.execute(
                 "INSERT OR IGNORE INTO tags VALUES(?1,?2)",
                 params![id, item.trim()],
@@ -263,7 +251,9 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         } else {
             "Started by user"
         };
-        let phase = if cmd["direct"] == true {
+        let phase = if cmd["folder"].is_string() {
+            "project"
+        } else if cmd["direct"] == true {
             "answer"
         } else {
             "delegate"
@@ -275,7 +265,7 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
             &who,
             (phase, reason),
             delay,
-            &json!({"automatic":auto}),
+            &json!({"automatic":auto,"folder":cmd["folder"],"verify":cmd["verify"]}),
         )?;
     }
     Ok(id)
@@ -286,6 +276,102 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
     let msg = text(b, "text");
     let channel = text(c, "channel").to_owned();
     match op {
+        "steer_task" => {
+            ensure!(!msg.trim().is_empty(), "Enter the new direction");
+            ensure!(
+                db.execute("UPDATE jobs SET due=unixepoch() WHERE task=?1", [id])? == 1,
+                "Turn already finished"
+            );
+        }
+        "pause_task" => {
+            db.execute("UPDATE attempts SET error='Paused by user' WHERE token=(SELECT token FROM jobs WHERE task=?1 AND state='running')",[id])?;
+            ensure!(db.execute("UPDATE jobs SET state='interrupted',token='',info=json_set(info,'$.reason','Paused by user') WHERE task=?1 AND state IN ('running','queued')",[id])?==1,"No active turn");
+            db.execute("UPDATE work SET status='blocked' WHERE id=?1", [id])?;
+        }
+        "move_card" | "archive_card" | "restore_card" => {
+            let current: String = db
+                .query_row("SELECT status FROM work WHERE id=?1", [id], |r| r.get(0))
+                .optional()?
+                .context("Task no longer exists")?;
+            if op == "restore_card" {
+                db.execute("DELETE FROM archived_cards WHERE task=?1", [id])?;
+            } else {
+                ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND state='running' UNION ALL SELECT 1 FROM claims WHERE task=?1)",[id],|r|r.get::<_,bool>(0))?,"Pause the running turn first");
+                if op == "archive_card" {
+                    ensure!(current == "done", "Close the task first");
+                    db.execute(
+                        "INSERT OR IGNORE INTO archived_cards(task) VALUES(?1)",
+                        [id],
+                    )?;
+                } else {
+                    // Moving a card never grants file approval or publishes work.
+                    let desired = text(b, "status");
+                    ensure!(
+                        matches!(desired, "open" | "working" | "blocked" | "review" | "done"),
+                        "Unknown column"
+                    );
+                    ensure!(
+                        files::load(db, id)?.is_none(),
+                        "Use the file review to manage this change"
+                    );
+                    if matches!(desired, "done" | "blocked" | "review") {
+                        cancel_pending(db, id)?;
+                        db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
+                    }
+                    if current == "done" {
+                        db.execute("DELETE FROM archived_cards WHERE task=?1", [id])?;
+                    }
+                    if current == "review" && desired == "done" {
+                        db.execute("UPDATE work SET status='done',updated=unixepoch('subsec'),changed=?2 WHERE id=?1",params![id,revision(db)?+1])?;
+                    } else {
+                        db.execute("UPDATE work SET status=?2,submitted=NULL,reviewer=NULL,approved=NULL,updated=unixepoch('subsec'),changed=?3 WHERE id=?1",params![id,desired,revision(db)?+1])?;
+                    }
+                    if c["goal"]["id"] == id {
+                        c["goal"]["status"] = json!(match desired {
+                            "done" => "complete",
+                            "review" => "review",
+                            "blocked" => "blocked",
+                            _ => "paused",
+                        });
+                    }
+                    check_dependencies(db, id)?;
+                    check_scopes(db, id)?;
+                    activity(db, id, "user", op, &format!("{current} → {desired}"))?;
+                    return Ok(());
+                }
+            }
+        }
+        "exception" => {
+            let scope = if id.is_empty() { "project" } else { id };
+            if b["revoke"] == true {
+                if let Some(map) = c["exceptions"].as_object_mut() {
+                    map.remove(scope);
+                }
+                activity(db, id, "user", "exception_revoked", scope)?;
+            } else {
+                if !id.is_empty() {
+                    ensure!(
+                        db.query_row("SELECT EXISTS(SELECT 1 FROM work WHERE id=?1)", [id], |r| r
+                            .get::<_, bool>(0))?,
+                        "Unknown task"
+                    );
+                }
+                ensure!(
+                    b["approved"] == true && !msg.trim().is_empty(),
+                    "Approve the exact exception for this scope"
+                );
+                let mut entry = json!({"scope":scope,"text":msg,"approved_at":now(db)?});
+                for key in ["agent_turns", "turn_seconds", "input_chars"] {
+                    if let Some(n) = b[key].as_i64() {
+                        ensure!(n >= 0, "Use zero for unlimited");
+                        entry[key] = json!(n);
+                    }
+                }
+                activity(db, id, "user", "exception_approved", &entry.to_string())?;
+                c["exceptions"][scope] = entry;
+            }
+            return Ok(());
+        }
         "panel_next" | "panel_reveal" | "panel_end" | "panel_save" => {
             decisions::control(db, c, op, b)?
         }
@@ -295,7 +381,6 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             let key = b["id"].as_i64().context("Pick a project entry")?;
             if b["enabled"] == true {
                 ensure!(db.execute("INSERT INTO pinned(id) SELECT id FROM records WHERE id=?1 AND kind IN ('spec','decision','memory') AND state='saved'",[key])?==1,"Choose a saved entry");
-                ensure!(db.query_row("SELECT count(*)<=8 AND sum(length(CAST(body AS BLOB)))<=4096 FROM records JOIN pinned USING(id)",[],|r|r.get::<_,bool>(0))?,"Pin up to eight entries totalling at most 4 KiB");
             } else {
                 db.execute("DELETE FROM pinned WHERE id=?1", [key])?;
             }
@@ -311,7 +396,14 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             }
             let audit = &b["checkins"];
             let mins = audit["interval_minutes"].as_i64().unwrap_or(30);
-            ensure!((15..=240).contains(&mins), "Choose 15 to 240 minutes");
+            ensure!(
+                mins > 0
+                    && mins
+                        .checked_mul(60)
+                        .and_then(|x| now(db).ok()?.checked_add(x))
+                        .is_some(),
+                "Choose a positive interval in minutes"
+            );
             let on = audit["enabled"] == true;
             if on {
                 ensure!(enabled(c, a), "Choose an active lead");
@@ -319,27 +411,19 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             c["lead"] = json!(a);
             c["backup"] = json!(z);
             let generation = c["audit"]["generation"].as_i64().unwrap_or_default() + 1;
-            c["audit"] = json!({"enabled":on,"config":{"interval_minutes":mins},"generation":generation,"remaining":8,"next":now(db)?+mins*60});
+            c["audit"] = json!({"enabled":on,"config":{"interval_minutes":mins},"generation":generation,"next":now(db)?+mins*60});
         }
         "checkins" => {
-            ensure!(
-                b["generation"] == c["audit"]["generation"] && b["action"] == "renew",
-                "This budget is stale"
-            );
-            c["audit"]["remaining"] = json!(8);
-            c["audit"]["generation"] =
-                json!(c["audit"]["generation"].as_i64().unwrap_or_default() + 1);
+            // Older clients may still send renew. There is no wake allowance.
+            c["audit"]["enabled"] = json!(true);
         }
         "limits" => {
             for (k, v) in b.as_object().context("Expected limits")? {
                 let n = v.as_i64().context("Expected a number")?;
                 ensure!(
                     match k.as_str() {
-                        "agent_turns" => (1..=1000000).contains(&n),
-                        "parallel_agents" => (1..=32).contains(&n),
-                        "project_seconds" => (0..=i64::from(u32::MAX)).contains(&n),
-                        "input_chars" => (4000..=192000).contains(&n),
-                        "turn_seconds" => (10..=600).contains(&n),
+                        "agent_turns" | "parallel_agents" | "project_seconds" | "input_chars"
+                        | "turn_seconds" => n >= 0,
                         "ready_task_wakes" => n == 0 || n == 1,
                         _ => false,
                     },
@@ -355,10 +439,21 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 scheduler::interrupt(db, agent, "Teammate stopped")?;
             }
         }
-        "add_member" => {
+        "add_member" | "edit_member" => {
             label(name)?;
             let engine = text(b, "engine");
-            let mut member = profile(engine);
+            let editing = op == "edit_member";
+            let mut member = if editing {
+                agents(c, name)?;
+                let mut old = c["agents"][name].clone();
+                old["model"] = V::Null;
+                old["port"] = V::Null;
+                old["engine"] = json!(engine);
+                old
+            } else {
+                profile(engine)
+            };
+            member["effort"] = b["effort"].clone();
             if !text(b, "model").is_empty() {
                 member["model"] = b["model"].clone();
             }
@@ -370,12 +465,10 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             ensure!(
                 name == name.to_ascii_lowercase()
                     && !matches!(name, "user" | "team" | "manager" | "room" | "all")
-                    && c["agents"].get(name).is_none()
-                    && c["agents"].as_object().is_some_and(|o| o.len() < 32),
-                "Use a unique lowercase handle, up to 32 people"
+                    && (editing || c["agents"].get(name).is_none()),
+                "Use a unique lowercase handle"
             );
             c["agents"][name] = member;
-            ensure!(msg.len() <= 1200, "Role is too long");
             c["agents"][name]["role"] = json!(msg);
         }
         "skill" => {
@@ -401,14 +494,10 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
         }
         "role" => {
             agents(c, agent)?;
-            ensure!(msg.len() <= 1200, "Role is too long");
             c["agents"][agent]["role"] = json!(msg);
         }
         "channel" => {
-            ensure!(
-                !name.trim().is_empty() && name.chars().count() <= 90,
-                "Choose a channel name"
-            );
+            ensure!(!name.trim().is_empty(), "Choose a channel name");
             let key = nonce()?;
             db.execute(
                 "INSERT INTO channels(id,title) VALUES(?1,?2)",
@@ -455,11 +544,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
         "rename_chat" => {
             let title = text(b, "title").trim();
             ensure!(
-                name == channel
-                    && name != "general"
-                    && !title.is_empty()
-                    && title.chars().count() <= 90,
-                "Choose a name of up to 90 characters for a custom chat"
+                name == channel && name != "general" && !title.is_empty(),
+                "Choose a chat name"
             );
             ensure!(
                 db.execute(
@@ -516,7 +602,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
         }
         "resolve" => {
             ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE state='running' AND json_extract(info,'$.record')=?1)",[b["id"].as_i64()],|r|r.get::<_,bool>(0))?,"Stop this request before resolving it");
-            ensure!(!msg.is_empty()&&msg.len()<=16000&&db.execute("UPDATE records SET state='resolved',result=?2 WHERE id=?1 AND state='open'",params![b["id"].as_i64(),msg])?==1,"The request was resolved already or needs a result");
+            ensure!(!msg.is_empty()&&db.execute("UPDATE records SET state='resolved',result=?2 WHERE id=?1 AND state='open'",params![b["id"].as_i64(),msg])?==1,"The request was resolved already or needs a result");
             db.execute(
                 "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running'",
                 [b["id"].as_i64()],
@@ -534,20 +620,11 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 agents(c, who)?;
                 let task = create(db, msg, msg, who)?;
                 let project = b["folder"].is_string();
-                let budget = b["max_rounds"]
-                    .as_i64()
-                    .unwrap_or(if project { 0 } else { 6 });
-                ensure!(
-                    budget > 0 || project && budget == 0,
-                    "Choose a valid turn count"
-                );
+                let budget = b["max_rounds"].as_i64().unwrap_or(0);
+                ensure!(budget >= 0, "Choose a valid turn count");
                 let phase = if project {
-                    ensure!(
-                        c["agents"][who]["engine"] != "local",
-                        "Choose a teammate with project tools"
-                    );
                     "project"
-                } else if budget < 3 {
+                } else if (1..3).contains(&budget) {
                     "answer"
                 } else {
                     "delegate"
@@ -560,7 +637,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     who,
                     (phase, "Goal started"),
                     0,
-                    &json!({"folder":b["folder"]}),
+                    &json!({"folder":b["folder"],"verify":b["verify"]}),
                 )?;
             } else {
                 ensure!(
@@ -570,10 +647,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 let task = text(b, "goal_id");
                 if action == "steer" {
                     let note = text(b, "evidence").trim();
-                    ensure!(
-                        !note.is_empty() && note.len() <= 32768,
-                        "Enter the new direction"
-                    );
+                    ensure!(!note.is_empty(), "Enter the new direction");
                     ensure!(
                         db.execute(
                             "UPDATE jobs SET due=unixepoch() WHERE task=?1 AND phase='project'",
@@ -619,8 +693,12 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             ).optional()?.context("Choose a held turn")?;
             let mut info: V = serde_json::from_str(&raw)?;
             if state == "budget" {
-                let add = c["limits"]["agent_turns"].as_u64().unwrap_or(6);
-                info["limit"] = json!(info["step"].as_u64().unwrap_or(0) + add);
+                let add = c["limits"]["agent_turns"].as_u64().unwrap_or_default();
+                info["limit"] = json!(if add == 0 {
+                    0
+                } else {
+                    info["step"].as_u64().unwrap_or(0).saturating_add(add)
+                });
                 info["extended"] = json!(true);
                 if c["goal"]["id"] == id {
                     c["goal"]["max_rounds"] = info["limit"].clone();
@@ -633,7 +711,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     "Inspect current files and existing jobs before continuing. Do not repeat completed work."
                 );
             }
-            if c["goal"]["id"] == id && c["goal"]["status"] == "blocked" {
+            if c["goal"]["id"] == id && matches!(text(&c["goal"], "status"), "blocked" | "paused") {
                 c["goal"]["status"] = json!("active");
             }
             db.execute(
@@ -678,6 +756,13 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 "Choose a repository permission"
             );
             c["access"] = json!(value);
+        }
+        "worktrees" => {
+            let source = text(b, "path");
+            if !source.is_empty() {
+                files::Git::open(source)?;
+            }
+            c["worktree_root"] = json!(source);
         }
         "refresh_providers" => {}
         _ => bail!("Unknown room action"),

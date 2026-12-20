@@ -50,7 +50,6 @@ fn summary(status: bool, stdout: &str, stderr: &str, elapsed: u128) -> V {
     let clean = |s: &str| {
         s.chars()
             .filter(|c| *c == '\n' || !c.is_control())
-            .take(3600)
             .collect::<String>()
     };
     json!({"passed":ok,"tests":total,"pass":pass,"fail":failed,"exit_ok":status,
@@ -91,14 +90,13 @@ fn compare(files: &[V], stop: &AtomicBool) -> Result<V> {
         }
         cmd.args([
             "--permission",
-            "--max-old-space-size=96",
             "--input-type=module",
             "--test-reporter=tap",
             "-e",
             DRIVER,
         ]);
         let data = serde_json::to_vec(&json!({"sources":sources,"tests":tests}))?;
-        let out = crate::runner::run(cmd, data, stop, Duration::from_secs(8))?;
+        let out = crate::runner::run(cmd, data, stop, Duration::MAX)?;
         Ok(summary(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),
@@ -168,7 +166,7 @@ fn project(root: &str, base: &str, files: &[V], suite: &str, stop: &AtomicBool) 
             }
         }
         let start = Instant::now();
-        let out = crate::runner::run_in(cmd, vec![], stop, Duration::from_secs(180), &checkout)?;
+        let out = crate::runner::run_in(cmd, vec![], stop, Duration::MAX, &checkout)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut v = summary(

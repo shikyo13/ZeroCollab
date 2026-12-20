@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE RE
 CREATE INDEX IF NOT EXISTS due_work ON jobs(state,due);
 CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES work,run TEXT NOT NULL,turn INTEGER NOT NULL,token TEXT UNIQUE NOT NULL,actor TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')),data TEXT NOT NULL,UNIQUE(run,turn));
 CREATE INDEX IF NOT EXISTS task_results ON receipts(task,id DESC);
+CREATE TABLE IF NOT EXISTS attempts(token TEXT PRIMARY KEY,run TEXT,task TEXT,actor TEXT,model TEXT,effort TEXT,prompt TEXT,started INTEGER,error TEXT);
+CREATE INDEX IF NOT EXISTS attempts_by_task ON attempts(task);
+CREATE TABLE IF NOT EXISTS pending_replies(token TEXT PRIMARY KEY REFERENCES attempts(token),data TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES attempts(token), label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE INDEX IF NOT EXISTS events_by_turn ON tool_events(token,id);
+CREATE TABLE IF NOT EXISTS archived_cards(task TEXT PRIMARY KEY REFERENCES work(id), archived REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS subtasks(parent TEXT REFERENCES work(id),child TEXT PRIMARY KEY REFERENCES work(id));
+CREATE INDEX IF NOT EXISTS children_by_parent ON subtasks(parent);
+DROP INDEX IF EXISTS active_owner;
+CREATE INDEX IF NOT EXISTS work_by_owner ON work(owner,status);
 CREATE TABLE IF NOT EXISTS tags(task TEXT REFERENCES work,label TEXT,PRIMARY KEY(task,label));
 "#;
 fn now(db: &Connection) -> Result<i64> {
@@ -61,11 +71,20 @@ fn revision(db: &Connection) -> Result<i64> {
 fn config(db: &Connection) -> Result<V> {
     let value: String = db.query_row("SELECT value FROM options WHERE id=1", [], |r| r.get(0))?;
     let mut c: V = serde_json::from_str(&value)?;
-    if c["limits"]["parallel_agents"].is_null() {
-        c["limits"]["parallel_agents"] = json!(3);
-    }
-    if c["limits"]["project_seconds"].is_null() {
-        c["limits"]["project_seconds"] = json!(0);
+    // Retire the previous shipped defaults while retaining custom settings.
+    if c["limits"]["version"] != 2 {
+        for (key, old) in [
+            ("parallel_agents", 3),
+            ("agent_turns", 6),
+            ("input_chars", 48000),
+            ("turn_seconds", 600),
+            ("project_seconds", 0),
+        ] {
+            if c["limits"][key].is_null() || c["limits"][key] == old {
+                c["limits"][key] = json!(0);
+            }
+        }
+        c["limits"]["version"] = json!(2);
     }
     Ok(c)
 }
@@ -81,8 +100,8 @@ fn profile(who: &str) -> V {
 }
 fn defaults() -> V {
     let mut v = json!({"lead":"codex","backup":"opus","channel":"general","agents":{},"goal":null,
-        "limits":{"ready_task_wakes":1,"agent_turns":6,"input_chars":48000,"turn_seconds":600,"parallel_agents":3,"project_seconds":0},
-        "audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"remaining":8,"next":0}});
+        "limits":{"version":2,"ready_task_wakes":1,"agent_turns":0,"input_chars":0,"turn_seconds":0,"parallel_agents":0,"project_seconds":0},
+        "exceptions":{},"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}});
     for k in providers::NAMES {
         v["agents"][k] = profile(k);
     }
@@ -121,6 +140,13 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         "Missing project or duplicate ID"
     );
     let mut d = Workspace::open(&path)?;
+    // A journal reader can take a long snapshot while agents keep writing.
+    // SQLite reports the selected mode if this volume requires a fallback.
+    let mode: String =
+        d.db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        eprintln!("Project uses SQLite journal {mode}");
+    }
     let tx =
         d.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(ROOM_SCHEMA)?;
@@ -165,6 +191,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         tx.execute("UPDATE control SET paused=1", [])?;
     }
     // A paid call may have finished before the crash. Never infer non-delivery.
+    tx.execute("UPDATE attempts SET error='Interrupted before receipt' WHERE token IN (SELECT token FROM jobs WHERE state='running') AND error IS NULL",[])?;
     let stale = tx.execute(
         "UPDATE jobs SET state='interrupted',token='' WHERE state='running'",
         [],
@@ -177,7 +204,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
             "",
             "room",
             "recovery",
-            "Interrupted work held. Review it before choosing Retry.",
+            "Work interrupted. Resume to continue.",
         )?;
     }
     tx.commit()?;
@@ -246,10 +273,7 @@ impl Room {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match op {
             "project_add" | "project_rename" => {
-                ensure!(
-                    !name.is_empty() && name.chars().count() <= 60,
-                    "A project needs a unique name of up to 60 characters"
-                );
+                ensure!(!name.is_empty(), "Choose a unique project name");
                 if op == "project_rename" {
                     ensure!(
                         tx.execute("UPDATE projects SET name=?1 WHERE id=?2", params![name, id])?
@@ -270,7 +294,7 @@ impl Room {
                     )?;
                     let mut init = defaults();
                     let current = config(&self.data.db)?;
-                    for key in ["agents", "lead", "backup", "limits"] {
+                    for key in ["agents", "lead", "backup"] {
                         init[key] = current[key].clone();
                     }
                     new_project(&self.root, &key, Some(&init))?;
@@ -333,12 +357,6 @@ impl Room {
                             "DELETE FROM linked_folders WHERE project=?1 AND path=?2",
                             params![self.id, folder],
                         )?;
-                        let n: i64 = tx.query_row(
-                            "SELECT count(*) FROM linked_folders WHERE project=?1",
-                            [&self.id],
-                            |r| r.get(0),
-                        )?;
-                        ensure!(n < 64, "Remove an unused folder first (64 per project)");
                     }
                     tx.execute("UPDATE projects SET path=?1 WHERE active=1", [folder])?;
                 }
@@ -353,11 +371,13 @@ impl Room {
         let action = text(cmd, "action");
         let op = text(cmd, "op");
         let b = &cmd["body"];
+        let append =
+            action == "message" || action == "control" && op == "goal" && b["action"] == "steer";
         if action != "pause" {
             ensure!(
                 cmd["room"] == self.id
                     && cmd["stream"] == self.stream
-                    && cmd["rev"] == self.data.revision()?,
+                    && (append || cmd["rev"] == self.data.revision()?),
                 "The project changed. Check your draft and try again."
             );
         }
@@ -376,11 +396,17 @@ impl Room {
                 "Link this project folder first"
             );
         }
+        if cmd["folder"].is_string() {
+            ensure!(
+                cmd["folder"] == self.repository()?,
+                "Project folder changed"
+            );
+        }
         let tx = self
             .data
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if action != "pause" {
+        if action != "pause" && !append {
             ensure!(cmd["rev"] == revision(&tx)?, "Stale action");
         }
         if !matches!(op, "retry" | "drop_job") || action != "control" {
@@ -399,7 +425,9 @@ impl Room {
         let mut c = config(&tx)?;
         let id = match action {
             "control" => {
-                ops::control(&tx, &mut c, op, text(cmd, "agent"), b)?;
+                if op != "run" {
+                    ops::control(&tx, &mut c, op, text(cmd, "agent"), b)?;
+                }
                 String::new()
             }
             "message" => {
@@ -415,9 +443,36 @@ impl Room {
             }
             _ => ops::task(&tx, &c, cmd)?,
         };
+        if starts_team(cmd) {
+            if paused(&tx)? {
+                Workspace::apply_in(&tx, revision(&tx)?, &json!({"action":"resume"}))?;
+            }
+            if op == "run" {
+                let ids = {
+                    let mut q = tx.prepare("SELECT task FROM jobs WHERE state='interrupted'")?;
+                    q.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for key in ids {
+                    ops::control(&tx, &mut c, "retry", "", &json!({"task_id":key}))?;
+                }
+                activity(&tx, "", "user", "resume", "Team resumed")?;
+            }
+        }
         save(&tx, &c)?;
         tx.commit()?;
         Ok(id)
+    }
+}
+
+fn starts_team(cmd: &V) -> bool {
+    match text(cmd, "action") {
+        "control" => {
+            cmd["op"] == "run"
+                || (matches!(text(cmd, "op"), "goal" | "retry") && cmd["body"]["run"] == true)
+        }
+        "create" | "update" | "message" => cmd["run"] == true,
+        _ => false,
     }
 }
 
@@ -473,7 +528,8 @@ impl Link {
                         match job {
                             Work::Turn(mut req) => {
                                 let reply = if req["provider"] == "local" {
-                                    providers::local_turn(&req, &flag)?
+                                    providers::local_turn(&req, &flag, None, |_, _| {})
+                                        .unwrap_or_else(|e| json!({"error":format!("{e:#}")}))
                                 } else {
                                     // Local calls consume the room's budget without
                                     // creating gaps in the paired worker sequence.
@@ -509,12 +565,12 @@ impl Link {
             ready: false,
             closing: false,
             standby,
-            turn_timeout: Duration::from_secs(605),
+            turn_timeout: Duration::MAX,
             next_poll: std::time::Instant::now(),
         })
     }
     fn receipt(&self) -> V {
-        json!({"connected":self.ready,"ticket":self.ticket,"status":self.status,"used":self.seq,"limit":crate::bridge::ROOM_LIMIT})
+        json!({"connected":self.ready,"ticket":self.ticket,"status":self.status,"used":self.seq})
     }
     fn tick(&mut self, room: &mut Room) -> Result<bool> {
         let db = &mut room.data.db;
@@ -525,7 +581,14 @@ impl Link {
                     self.ready = true;
                     self.ticket = None;
                 } else {
-                    scheduler::finish(db, &self.key, &v)?;
+                    let result = if let Some(error) = v["error"].as_str() {
+                        Err(anyhow::anyhow!("Provider failed: {error}"))
+                    } else {
+                        scheduler::finish(db, &self.key, &v)
+                    };
+                    if let Err(e) = result {
+                        scheduler::failure(db, &self.key, &format!("{e:#}"))?;
+                    }
                     self.key.clear();
                 }
                 self.start = std::time::Instant::now();
@@ -551,15 +614,13 @@ impl Link {
             return Ok(false);
         }
         let before = revision(db)?;
-        if self.seq < crate::bridge::ROOM_LIMIT
-            && let Some(frame) = scheduler::claim(db, self.seq)?
-        {
-            self.turn_timeout = Duration::from_secs(
-                config(db)?["limits"]["turn_seconds"]
-                    .as_u64()
-                    .unwrap_or(600)
-                    + 5,
-            );
+        if let Some(frame) = scheduler::claim(db, self.seq)? {
+            let seconds = frame["timeout"].as_u64().unwrap_or_default();
+            self.turn_timeout = if seconds == 0 {
+                Duration::MAX
+            } else {
+                Duration::from_secs(seconds)
+            };
             self.seq += 1;
             self.key = text(&frame, "key").into();
             self.status = format!("{} • turn {}", text(&frame, "provider"), self.seq);
@@ -572,20 +633,18 @@ impl Link {
         if revision(db)? != before {
             return Ok(false);
         }
-        if self.standby
-            && self.seq < crate::bridge::ROOM_LIMIT
-            && self.start.elapsed() < Duration::from_secs(1200)
-        {
+        if self.standby {
             self.status = "Listening for ready work".into();
             self.next_poll = std::time::Instant::now() + Duration::from_secs(1);
             return Ok(false);
         }
-        let future:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued' AND due>unixepoch() AND due<=unixepoch()+180)",[],|r|r.get(0))?;
-        let checkin:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM options o JOIN jobs j JOIN json_each(o.value,'$.agents') a WHERE j.actor=a.key AND json_extract(a.value,'$.paused')=1 AND j.state='queued' AND j.phase='delegate' AND json_extract(j.info,'$.automatic')=1 AND j.due<=unixepoch() AND json_extract(o.value,'$.audit.enabled')=1 AND json_extract(o.value,'$.audit.remaining')>0 AND json_extract(o.value,'$.audit.next')<=unixepoch()+165 AND json_extract(o.value,'$.limits.ready_task_wakes')=1)",[],|r|r.get(0))?;
-        if (future || checkin)
-            && self.seq < crate::bridge::ROOM_LIMIT
-            && self.start.elapsed() < Duration::from_secs(181)
-        {
+        let future: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='queued' AND due>unixepoch())",
+            [],
+            |r| r.get(0),
+        )?;
+        let checkin:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM options o JOIN jobs j JOIN json_each(o.value,'$.agents') a WHERE j.actor=a.key AND json_extract(a.value,'$.paused')=1 AND j.state='queued' AND j.phase='delegate' AND json_extract(j.info,'$.automatic')=1 AND j.due<=unixepoch() AND json_extract(o.value,'$.audit.enabled')=1 AND json_extract(o.value,'$.limits.ready_task_wakes')=1)",[],|r|r.get(0))?;
+        if future || checkin {
             self.next_poll = std::time::Instant::now() + Duration::from_secs(1);
             self.status = if checkin {
                 "Waiting for a manager check-in"
@@ -609,6 +668,7 @@ struct Flight {
     key: String,
     stop: Arc<AtomicBool>,
     rx: Receiver<Result<V>>,
+    tools: Receiver<(String, String)>,
     started: std::time::Instant,
     timeout: Duration,
 }
@@ -620,6 +680,22 @@ impl Drop for Flight {
 }
 
 impl Flight {
+    fn drain(&self, db: &mut Connection) -> Result<()> {
+        let mut iter = self.tools.try_iter().peekable();
+        if iter.peek().is_some() {
+            let tx = db.transaction()?;
+            {
+                let mut write = tx.prepare_cached(
+                    "INSERT INTO tool_events(token,label,event) VALUES(?1,?2,?3)",
+                )?;
+                for (label, event) in iter {
+                    write.execute(params![self.key, label, event])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
     fn launch(frame: V, folder: Option<PathBuf>, seconds: u64) -> Result<Self> {
         let timeout = if seconds == 0 {
             Duration::MAX
@@ -630,13 +706,37 @@ impl Flight {
         let flag = stop.clone();
         let key = text(&frame, "key").to_owned();
         let (tx, rx) = mpsc::sync_channel(1);
+        let (updates, tools) = mpsc::channel();
         thread::Builder::new()
             .name("project-turn".into())
             .spawn(move || {
-                let result = if frame["provider"] == "local" {
-                    providers::local_turn(&frame, &flag)
+                let progress = |name: &str, event: &V| {
+                    let _ = updates.send((
+                        name.to_string(),
+                        providers::evidence(name, event).to_string(),
+                    ));
+                };
+                let folder = if frame["checkout"].is_object() {
+                    match files::checkout(&frame["checkout"]) {
+                        Ok(path) => Some(path),
+                        Err(error) => {
+                            let _ = tx.send(Err(error.context("Preparing the agent worktree")));
+                            return;
+                        }
+                    }
                 } else {
-                    providers::on_this_pc(&frame, &flag, folder.as_deref(), timeout)
+                    folder
+                };
+                if let Some(root) = &folder {
+                    progress(
+                        "Workspace",
+                        &json!({"path":root,"checkout":frame["checkout"]}),
+                    );
+                }
+                let result = if frame["provider"] == "local" {
+                    providers::local_turn(&frame, &flag, folder.as_deref(), progress)
+                } else {
+                    providers::on_this_pc(&frame, &flag, folder.as_deref(), timeout, progress)
                 };
                 let _ = tx.send(result);
             })?;
@@ -644,6 +744,7 @@ impl Flight {
             key,
             stop,
             rx,
+            tools,
             started: std::time::Instant::now(),
             timeout,
         })
@@ -660,17 +761,22 @@ struct LocalTeam {
 
 impl LocalTeam {
     fn connect(room: &Room, body: &V) -> Result<Self> {
-        let folder = body["folder"].as_str().map(str::to_owned);
-        if let Some(path) = &folder {
+        let path = room.repository()?;
+        let folder = if path.is_empty() {
+            let root = room.root.join("work").join(&room.id);
+            std::fs::create_dir_all(&root)?;
+            Some(root.to_str().context("Invalid workspace path")?.to_owned())
+        } else {
             ensure!(
-                room.repository()? == *path
-                    && Path::new(path).is_absolute()
-                    && Path::new(path).is_dir(),
-                "Choose the current project folder"
+                Path::new(&path).is_dir(),
+                "Linked folder unavailable: {path}"
             );
+            Some(path)
+        };
+        if let Some(requested) = body["folder"].as_str() {
             ensure!(
-                config(&room.data.db)?["goal"]["folder"] == *path,
-                "The goal belongs to another folder"
+                folder.as_deref() == Some(requested),
+                "Choose the current project folder"
             );
         }
         Ok(Self {
@@ -699,6 +805,7 @@ impl LocalTeam {
         let mut i = 0;
         while i < self.active.len() {
             let job = &self.active[i];
+            job.drain(db)?;
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE token=?1 AND state='running')",
                 [&job.key],
@@ -708,7 +815,10 @@ impl LocalTeam {
                 continue;
             }
             let outcome = match job.rx.try_recv() {
-                Ok(result) => result.and_then(|v| scheduler::finish(db, &job.key, &v)),
+                Ok(result) => {
+                    job.drain(db)?;
+                    result.and_then(|v| scheduler::finish(db, &job.key, &v))
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     Err(anyhow::anyhow!("Provider disconnected"))
                 }
@@ -726,30 +836,34 @@ impl LocalTeam {
             self.active.swap_remove(i);
         }
         let c = config(db)?;
-        let parallel = c["limits"]["parallel_agents"]
-            .as_u64()
-            .unwrap_or(3)
-            .clamp(1, 32) as usize;
+        let slots = c["limits"]["parallel_agents"].as_u64().unwrap_or_default() as usize;
+        let parallel = if slots == 0 {
+            c["agents"].as_object().map_or(0, |m| m.len())
+        } else {
+            slots
+        };
+        if self.active.len() < parallel {
+            let folders = view::rows(
+                &room.catalog.db,
+                "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
+            )?;
+            if c["linked_folders"] != json!(folders) {
+                db.execute("UPDATE options SET value=json_set(value,'$.linked_folders',json(?1)) WHERE id=1",[json!(folders).to_string()])?;
+            }
+        }
         while self.active.len() < parallel {
             let before = revision(db)?;
-            let Some(frame) = scheduler::claim_for(db, self.used, self.folder.as_deref())? else {
+            let Some(mut frame) = scheduler::claim_for(db, self.used, self.folder.as_deref())?
+            else {
                 if revision(db)? != before {
                     continue;
                 }
                 break;
             };
-            let project = frame["project"] == true;
-            let dir = if project {
-                self.folder.as_deref().map(PathBuf::from)
-            } else {
-                None
-            };
-            let limit = if project {
-                "project_seconds"
-            } else {
-                "turn_seconds"
-            };
-            let seconds = c["limits"][limit].as_u64().unwrap_or(600);
+            let dir = self.folder.as_deref().map(PathBuf::from);
+            scheduler::continue_session(db, &mut frame)?;
+            frame["journal"] = json!(db.path());
+            let seconds = frame["timeout"].as_u64().unwrap_or_default();
             let key = text(&frame, "key").to_owned();
             self.used += 1;
             match Flight::launch(frame, dir, seconds) {
@@ -807,14 +921,17 @@ pub(crate) fn run(
             next_check = std::time::Instant::now() + Duration::from_secs(30);
         }
         if let Some(team) = local.as_mut() {
-            let before = (team.used, team.active.len());
+            let before = (team.used, team.active.len(), room.data.db.total_changes());
             match team.tick(&mut room) {
                 Ok(true) => {
                     status = format!("Local queue finished • {} turns", team.used);
                     local = None;
                     refresh = true;
                 }
-                Ok(false) => refresh |= before != (team.used, team.active.len()),
+                Ok(false) => {
+                    refresh |=
+                        before != (team.used, team.active.len(), room.data.db.total_changes())
+                }
                 Err(e) => {
                     status = format!("Local queue interrupted. {e:#}");
                     scheduler::interrupt(&room.data.db, "", &status)?;
@@ -894,6 +1011,7 @@ pub(crate) fn run(
                 let b = &input["body"];
                 match op {
                     "devices" => Ok(providers::devices()),
+                    "journal" => view::journal(&room.data.db, b),
                     "preview" => materials::preview(text(b, "path")),
                     "open" => materials::get(
                         &room.data.db,
@@ -961,7 +1079,7 @@ pub(crate) fn run(
                 let c = config(&room.data.db)?;
                 ensure!(
                     providers::NAMES.into_iter().all(|name| enabled(&c, name))
-                        && c["limits"]["agent_turns"].as_u64().unwrap_or_default() >= 6,
+                        && !matches!(c["limits"]["agent_turns"].as_u64(), Some(1..=5)),
                     "Enable all three providers and allow six turns for a lab"
                 );
                 let id = text(&input, "task_id");
@@ -1024,8 +1142,17 @@ pub(crate) fn run(
                 }
                 return Ok(String::new());
             }
+            if a == "control"
+                && matches!(op, "project_switch" | "repository")
+                && local.as_ref().is_some_and(|team| team.active.is_empty())
+            {
+                local = None;
+            }
             if a == "control" && op == "project_switch" {
-                ensure!(worker.is_none() && local.is_none(), "Stop first");
+                ensure!(
+                    worker.is_none() && local.is_none(),
+                    "Pause the team before switching"
+                );
             }
             if a == "control"
                 && op == "repository"
@@ -1036,7 +1163,15 @@ pub(crate) fn run(
                     "Stop the folder session before switching repositories"
                 );
             }
+            let launch = if starts_team(&input) && local.is_none() && worker.is_none() {
+                Some(LocalTeam::connect(&room, &json!({"standby":true}))?)
+            } else {
+                None
+            };
             let id = room.command(&input)?;
+            if launch.is_some() {
+                local = launch;
+            }
             if let Some(team) = local.as_mut() {
                 team.next_poll = std::time::Instant::now();
             }

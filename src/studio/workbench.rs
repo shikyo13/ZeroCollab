@@ -19,6 +19,8 @@ pub(super) struct Desk {
     engine: usize,
     port: String,
     local_model: String,
+    effort: String,
+    editing: String,
     role: String,
     drafts: [String; 4],
     pub channel: String,
@@ -26,11 +28,14 @@ pub(super) struct Desk {
     pub route: usize,
     pub verdict: String,
     pub end_round: bool,
+    pub manual_rounds: bool,
     pub quote: Option<i64>,
     pub project_edit: String,
     pub folder_edit: String,
     resolution: Option<i64>,
     pub(super) filter: String,
+    pub history: V,
+    pub detail: V,
 }
 impl Desk {
     pub fn dirty(&self) -> bool {
@@ -52,6 +57,8 @@ impl Desk {
                 self.role.clear();
                 self.port.clear();
                 self.local_model.clear();
+                self.effort.clear();
+                self.editing.clear();
                 self.engine = 0;
             }
             "channel" | "rename_chat" => {
@@ -289,7 +296,7 @@ impl Studio {
                 });
             }
             if !waiting {
-                ui.checkbox(&mut self.desk.standby,"Stay available for new work").on_hover_text("Local sessions listen until Stop all or exit. Idle time sends no prompts. Paired sessions have a 20 minute idle limit.");
+                ui.checkbox(&mut self.desk.standby, "Stay available for new work");
                 if paused {
                     ui.horizontal_wrapped(|ui|{
                         if primary(ui,p,"Resume project",true){self.change(json!({"action":"resume"}));}
@@ -298,13 +305,16 @@ impl Studio {
                 } else if count == 0 {
                     ui.label("Mark a task ready on the board or address a teammate in chat.");
                 } else {
-                    ui.label("Run here or pair with a signed-in host. Local models always run on this PC.");
                 }
                 ui.horizontal_wrapped(|ui| {
                     if project {
                         ui.label(format!("Project tools • {folder}"));
-                        if primary(ui,p,"Run in folder",can && linked) {
-                            self.control("connect","",json!({"standby":self.desk.standby,"folder":folder}));
+                        if primary(ui, p, "Run in folder", can && linked) {
+                            self.control(
+                                "connect",
+                                "",
+                                json!({"standby":self.desk.standby,"folder":folder}),
+                            );
                         }
                         if !linked {
                             ui.label("Link the original folder to resume.");
@@ -316,7 +326,8 @@ impl Studio {
                             json!({"paired":false,"standby":self.desk.standby}),
                         );
                     }
-                    if !project && cfg!(windows)
+                    if !project
+                        && cfg!(windows)
                         && ui
                             .add_enabled(can, Button::new("Pair room"))
                             .on_hover_text(
@@ -330,7 +341,6 @@ impl Studio {
                             json!({"paired":true,"standby":self.desk.standby}),
                         );
                     }
-                    ui.small("Local work has no session call limit. Paired workers accept up to 24 calls per invitation.");
                 });
                 if project {
                     return;
@@ -339,7 +349,7 @@ impl Studio {
                     ui.small("Run zc-provider.exe --serve-room PRIVATE_IP:0 on the signed-in PC. Paste its one-use invitation below within 3 minutes. Only connect to a worker you trust with these tasks and files.");
                     let label=ui.label("Worker invitation");
                     ui.horizontal_wrapped(|ui|{
-                        ui.add(TextEdit::singleline(&mut self.desk.network_invite).password(true).desired_width((ui.available_width()-156.).max(140.)).char_limit(2048)).labelled_by(label.id);
+                        ui.add(TextEdit::singleline(&mut self.desk.network_invite).password(true).desired_width((ui.available_width()-156.).max(140.))).labelled_by(label.id);
                         if primary(ui,p,"Connect worker",can&&!self.desk.network_invite.trim().is_empty()){
                             let invitation=std::mem::take(&mut self.desk.network_invite);
                             self.control("connect","",json!({"invite":invitation.trim(),"standby":self.desk.standby}));
@@ -516,43 +526,214 @@ impl Studio {
         });
     }
     pub(super) fn roster_form(&mut self, ui: &mut Ui, p: Paint) {
-        self.skill_manager(ui, p);
-        ui.collapsing("Add a teammate or edit a role",|ui|{
-            let name=ui.label("Handle");
-            ui.text_edit_singleline(&mut self.desk.handle).labelled_by(name.id);
-            let exists=self.runtime["agents"].get(self.desk.handle.trim()).is_some();
-            let providers=["codex","opus","gemini","local"];
-            if !exists{
-                ui.horizontal_wrapped(|ui|{
-                    for (i,k) in ["Astra 6.3","Opus 5.5","Gemini Neon","Local model"].into_iter().enumerate(){
-                        if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();}
-                    }
-                });
-                if providers[self.desk.engine]!="local" {
-                    let label=ui.label("Provider model ID (optional, local sessions)");
-                    ui.add(TextEdit::singleline(&mut self.desk.local_model).char_limit(192).hint_text("Blank uses the default above").desired_width(320.)).labelled_by(label.id);
-                } else {
-                    ui.small("Use a trusted OpenAI-compatible chat server on this PC. Even when paired, this teammate receives project context here. It must return structured JSON.");
-                    ui.horizontal_wrapped(|ui|{
-                        let port=ui.label("Local port");
-                        ui.add(TextEdit::singleline(&mut self.desk.port).char_limit(5).hint_text("1234").desired_width(70.)).labelled_by(port.id);
-                        let model=ui.label("Model ID");
-                        ui.add(TextEdit::singleline(&mut self.desk.local_model).char_limit(192).hint_text("Exact served ID").desired_width(235.)).labelled_by(model.id);
-                    });
-                }
-            }else{
-                ui.label(field(&self.runtime["agents"][self.desk.handle.trim()],"role"));
+        ui.collapsing("Models & roles",|ui|{
+    let providers=["codex","opus","gemini","local"];
+    ui.horizontal_wrapped(|ui|{
+        if ui.selectable_label(self.desk.editing.is_empty(),"+ New").clicked(){self.desk.saved("role");}
+        for (key,row) in self.runtime["agents"].as_object().into_iter().flatten(){
+            if ui.selectable_label(self.desk.editing==*key,format!("@{key}")).clicked(){
+                self.desk.editing=key.clone();self.desk.handle=key.clone();
+                self.desk.engine=providers.iter().position(|name|*name==field(row,"engine")).unwrap_or_default();
+                self.desk.local_model=field(row,"model").to_owned();
+                self.desk.effort=field(row,"effort").to_owned();
+                self.desk.role=field(row,"role").to_owned();
+                self.desk.port=row["port"].as_u64().map(|n|n.to_string()).unwrap_or_default();
             }
-            let role=ui.label("Role instructions");
-            ui.add(TextEdit::multiline(&mut self.desk.role).desired_width(f32::INFINITY).desired_rows(2)).labelled_by(role.id);
-            ui.horizontal_wrapped(|ui|{
-                if primary(ui,p,if exists{"Update role"}else{"Add teammate"},!self.desk.handle.trim().is_empty()){
-                    let key=self.desk.handle.trim().to_string();
-                    self.control(if exists{"role"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":providers[self.desk.engine],"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim()}));
+        }
+    });
+    let exists=!self.desk.editing.is_empty();
+    if !exists{
+        let name=ui.label("Handle");
+        ui.text_edit_singleline(&mut self.desk.handle).labelled_by(name.id);
+    }
+    ui.horizontal_wrapped(|ui|{
+        for (i,k) in ["Codex","Claude","Gemini","Local"].into_iter().enumerate(){
+            if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();self.desk.effort.clear();}
+        }
+    });
+    let engine=providers[self.desk.engine];
+    ui.horizontal_wrapped(|ui|{
+        if engine=="local"{
+            let port=ui.label("Port");
+            ui.add(TextEdit::singleline(&mut self.desk.port).hint_text("1234").desired_width(75.)).labelled_by(port.id);
+        }
+        let name=ui.label("Model");
+        ui.add(TextEdit::singleline(&mut self.desk.local_model).hint_text(crate::providers::model(engine).unwrap_or("Model ID")).desired_width(255.)).labelled_by(name.id);
+        if engine!="local"{
+            let effort=ui.label("Effort");
+            let base=if self.desk.local_model.is_empty(){crate::providers::model(engine).unwrap_or_default()}else{&self.desk.local_model};
+            let hint=crate::providers::effort(engine,base,"");
+            ui.add(TextEdit::singleline(&mut self.desk.effort).hint_text(hint).desired_width(92.)).labelled_by(effort.id);
+        }
+    });
+    let role=ui.label("Role");
+    ui.add(TextEdit::multiline(&mut self.desk.role).desired_width(f32::INFINITY).desired_rows(2)).labelled_by(role.id);
+    ui.horizontal_wrapped(|ui|{
+        if primary(ui,p,if exists{"Save profile"}else{"Add teammate"},!self.desk.handle.trim().is_empty()){
+            let key=self.desk.handle.trim().to_string();
+            self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim()}));
+        }
+        if ui.button("Cancel").clicked(){self.desk.saved("role");}
+    });
+});
+        self.skill_manager(ui, p);
+    }
+    fn history_search(&mut self, ui: &mut Ui, p: Paint) -> bool {
+        let mut action = None;
+        let mut back = false;
+        let mut recent = false;
+        let mut jump = None;
+        let views = ["Recent", "Attempts", "Tools", "Chat", "Changes", "Records"];
+        ui.horizontal_wrapped(|ui| {
+            for name in views {
+                let on = if name == "Recent" {
+                    self.desk.history.is_null()
+                } else {
+                    self.desk.history["source"] == name
+                };
+                if ui.selectable_label(on, name).clicked() {
+                    if name == "Recent" {
+                        recent = true;
+                    } else {
+                        action = Some(json!({"source":name,"query":self.desk.filter}));
+                    }
                 }
-                if ui.button("Cancel edit").clicked(){self.desk.saved("role");}
-            });
+            }
         });
+        if recent {
+            self.desk.history = V::Null;
+            self.desk.detail = V::Null;
+            self.desk.filter.clear();
+        }
+        let d = &self.desk.detail;
+        if d.is_object() {
+            if ui.button("Back to history").clicked() {
+                back = true;
+            }
+            ui.heading(format!("@{}  ·  {}", field(d, "actor"), field(d, "model")));
+            let r = &d["receipt"]["reply"];
+            let reported = |name: &str| {
+                r[name]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Unreported")
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Requested");
+                ui.label(format!("{}  {}", field(d, "model"), field(d, "effort")));
+                ui.strong("Reported");
+                ui.label(format!(
+                    "{}  {}",
+                    reported("reported_model"),
+                    reported("reported_effort")
+                ));
+            });
+            if let Some(reason) = d["error"].as_str() {
+                ui.colored_label(p.stages[2], reason);
+            }
+            if let Some(ms) = r["ms"].as_u64() {
+                ui.small(format!(
+                    "{:.1} s   ·   {}",
+                    ms as f64 / 1000.,
+                    field(d, "task")
+                ));
+            }
+            let mut section = |name: &str, v: &V| {
+                if v.is_null() {
+                    return;
+                }
+                ui.collapsing(name, |ui| {
+                    let text = v
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                    ui.monospace(text);
+                });
+            };
+            section("Request", &d["prompt"]);
+            section("Response", &r["response"]);
+            section("Run record", &d["receipt"]);
+            ui.separator();
+            for e in items(d, "events") {
+                ui.push_id(e["id"].as_i64(), |ui| {
+                    if let Some(hint) = e["event"]["scope_warning"].as_str() {
+                        ui.colored_label(p.stages[2], format!("Check delegation · {hint}"));
+                    }
+                    ui.collapsing(format!("#{}   {}", e["id"], field(e, "label")), |ui| {
+                        ui.monospace(serde_json::to_string_pretty(&e["event"]).unwrap_or_default());
+                    });
+                });
+            }
+        } else if self.desk.history.is_object() {
+            let h = &self.desk.history;
+            let source = field(h, "source");
+            let mut load = None;
+            ui.horizontal_wrapped(|ui| {
+                let edit = ui.add(
+                    TextEdit::singleline(&mut self.desk.filter)
+                        .hint_text("Search project history")
+                        .desired_width(330.),
+                );
+                if ui.button("Search").clicked()
+                    || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    load = Some(V::Null);
+                }
+                if h["before"].is_number() && ui.button("Latest").clicked() {
+                    load = Some(V::Null);
+                }
+                if h["next"].is_number() && ui.button("Older").clicked() {
+                    load = Some(h["next"].clone());
+                }
+            });
+            if let Some(before) = load {
+                action = Some(json!({"source":source,"before":before,"query":self.desk.filter}));
+            }
+            if items(h, "entries").is_empty() {
+                ui.weak("No matches");
+            }
+            for row in items(h, "entries") {
+                let actor = field(row, "actor");
+                let key = field(row, "task");
+                ui.push_id(row["id"].as_i64(), |ui| {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("@{actor}"));
+                        ui.colored_label(p.quiet, field(row, "kind"));
+                        if source == "Attempts" && ui.button("Inspect").clicked() {
+                            action = Some(json!({"attempt":row["id"]}));
+                        }
+                        if self.board.all.contains_key(key) && ui.link("Task").clicked() {
+                            jump = Some(key.to_string());
+                        }
+                    });
+                    let body = field(row, "body");
+                    ui.add(egui::Label::new(body).truncate());
+                    ui.collapsing(format!("Record #{}", row["id"]), |ui| {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(body.to_owned());
+                        }
+                        ui.label(body);
+                        if !field(row, "extra").trim().is_empty() {
+                            ui.monospace(field(row, "extra"));
+                        }
+                    });
+                });
+            }
+        }
+        if back {
+            self.desk.detail = V::Null;
+        }
+        if let Some(key) = jump {
+            self.open_task(&key, 4);
+        }
+        if let Some(body) = action {
+            self.change(json!({"action":"resource","op":"journal","body":body}));
+        }
+        self.desk.history.is_object() || self.desk.detail.is_object()
     }
     pub(super) fn notebook(&mut self, ui: &mut Ui, p: Paint) {
         let tab = self.admin.tab;
@@ -601,7 +782,9 @@ impl Studio {
             return;
         }
         if tab == 10 {
-            ui.label(title("Turn history", 20.));
+            if self.history_search(ui, p) {
+                return;
+            }
             ui.horizontal(|ui| {
                 let label = ui.small("Find a turn");
                 ui.add(
@@ -689,7 +872,9 @@ impl Studio {
                         ui.monospace(r["reply"]["usage"].to_string());
                         ui.small(format!("Pinned entries   {}", r["context_ids"]));
                     });
-                    ui.label(body);
+                    ui.push_id(r["id"].as_i64(), |ui| {
+                        ui.collapsing("Reply", |ui| ui.label(body));
+                    });
                 });
             }
             if let Some(id) = jump {
@@ -730,9 +915,7 @@ impl Studio {
             ui.label("Request a review or a follow-up from a task’s routing panel.");
         }
         let mut pin = None;
-        if index < 3 {
-            ui.small("Only pinned entries go to the providers. New tasks take a snapshot when queued, up to 8 entries and 4 KiB.");
-        }
+        if index < 3 {}
         let mut resolve = None;
         for r in items(&self.admin.value, "records") {
             let k = field(r, "kind");
@@ -879,9 +1062,7 @@ impl Studio {
         });
         ui.add_space(9.);
         ui.label(title("Recent turns", 16.));
-        if latest.is_empty() {
-            ui.label("The first completed turn will appear here.");
-        }
+
         for r in latest
             .iter()
             .filter(|r| {
@@ -954,6 +1135,8 @@ impl Studio {
                 if r["question"].is_string() {
                     self.page = Page::Rooms;
                     self.admin.tab = 10;
+                    self.desk.history = V::Null;
+                    self.desk.detail = V::Null;
                     self.desk.filter = format!("#{}", r["id"]);
                 } else {
                     target = Some(task.to_owned());
@@ -961,7 +1144,7 @@ impl Studio {
             }
         }
         if let Some(key) = target {
-            self.open_task(&key, 0);
+            self.open_task(&key, 4);
         }
     }
     pub(super) fn routing_map(&self, ui: &mut Ui, p: Paint) -> Option<String> {
@@ -976,7 +1159,6 @@ impl Studio {
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
             ui.label(title("Task progress", 19.));
-            ui.small("Select a row to check the work");
         });
         for id in rows
             .filter(|id| self.board.all.contains_key(*id) && seen.insert(*id))
@@ -1082,9 +1264,7 @@ impl Studio {
                 pick = Some(id.to_owned());
             }
         }
-        if seen.is_empty() {
-            ui.label("Task handoffs will appear here. Chat replies stay in the conversation.");
-        }
+
         pick
     }
 }

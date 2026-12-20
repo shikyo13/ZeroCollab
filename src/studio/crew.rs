@@ -159,7 +159,7 @@ impl Studio {
         let name = self.crew.selected.clone();
         ui.horizontal_wrapped(|ui| {
             ui.label(title(if self.native { "Team" } else { "Crew" }, 26.));
-            if self.native && ui.button("Manage roles").clicked() {
+            if self.native && ui.button("Models & roles").clicked() {
                 self.page = Page::Rooms;
                 self.admin.tab = 2;
                 self.send(json!({"action":"management"}));
@@ -173,7 +173,6 @@ impl Studio {
                 );
             });
         });
-        ui.small(if self.hosted{"Customize each teammate’s look here. Change roles and wakeups in project settings."}else{"Local team runs use Codex, Gemini and Opus. Extra owners are labels. Automatic wakeups and project management require a managed room."});
         ui.add_space(8.);
         if agents.is_empty() {
             ui.label("Room members will appear when connected.");

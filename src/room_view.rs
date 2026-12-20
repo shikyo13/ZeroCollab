@@ -8,6 +8,64 @@ pub(super) fn rows(db: &Connection, sql: &str) -> Result<Vec<V>> {
     }
     Ok(out)
 }
+/// Keep the dashboard small. Search the underlying project independently of
+/// its recent-items window. Paging uses stable row ids, even during new turns.
+pub(super) fn journal(db: &Connection, b: &V) -> Result<V> {
+    let source = text(b, "source");
+    let query = text(b, "query").trim();
+    let before = b["before"].as_i64().unwrap_or(i64::MAX);
+    if let Some(id) = b["attempt"].as_i64() {
+        let detail:String=db.query_row("SELECT json_object('id',a.rowid,'task',a.task,'actor',a.actor,'run',a.run,'model',a.model,'effort',a.effort,'started',a.started,'ended',coalesce(r.created,p.created),'accepted',r.id IS NOT NULL,'error',a.error,'prompt',a.prompt,'receipt',json_remove(coalesce(r.data,p.data),'$.reply.key')) FROM attempts a LEFT JOIN receipts r ON r.token=a.token LEFT JOIN pending_replies p ON p.token=a.token WHERE a.rowid=?1 AND NOT EXISTS(SELECT 1 FROM panel_turns WHERE task=a.task AND visible=0)",[id],|r|r.get(0)).optional()?.context("Attempt unavailable or sealed")?;
+        let mut detail: V = serde_json::from_str(&detail)?;
+        let mut q=db.prepare_cached("SELECT e.id,e.label,e.created,e.event FROM tool_events e JOIN attempts a ON a.token=e.token WHERE a.rowid=?1 ORDER BY e.id")?;
+        let mut rows = q.query([id])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload = serde_json::from_str::<V>(row.get_ref(3)?.as_str()?)?;
+            events.push(json!({"id":row.get::<_,i64>(0)?,"label":row.get::<_,String>(1)?,"time":row.get::<_,f64>(2)?,"event":payload}));
+        }
+        detail["events"] = json!(events);
+        return Ok(json!({"detail":detail}));
+    }
+    let sheet = match source {
+        "Attempts" => {
+            "SELECT a.rowid id,a.task,a.actor,a.model kind,coalesce(a.error,CASE WHEN r.id IS NOT NULL THEN json_extract(r.data,'$.reply.report.text') WHEN p.token IS NOT NULL THEN 'Saved reply' WHEN j.id IS NOT NULL THEN 'Running' ELSE 'Interrupted' END) body,a.started created,a.prompt||' '||coalesce(p.data,'') extra FROM attempts a LEFT JOIN receipts r ON r.token=a.token LEFT JOIN pending_replies p ON p.token=a.token LEFT JOIN jobs j ON j.token=a.token"
+        }
+        "Tools" => {
+            "SELECT e.id,a.task,a.actor,e.label kind,e.event body,e.created,a.model extra FROM tool_events e JOIN attempts a ON a.token=e.token"
+        }
+        "Chat" => {
+            "SELECT p.id,p.task,p.actor,p.kind,p.body,p.created,c.title extra FROM posts p JOIN channels c ON c.id=p.channel"
+        }
+        "Changes" => "SELECT id,task,actor,kind,body,created,'' extra FROM history",
+        "Records" => {
+            "SELECT id,task,actor,kind,body,created,coalesce(result,'')||' '||coalesce(ref,'') extra FROM records"
+        }
+        _ => bail!("Choose a project history"),
+    };
+    let sql = format!(
+        "SELECT h.id,h.task,h.actor,h.kind,h.body,h.created,{} FROM ({sheet}) h WHERE h.id<?1 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=h.task AND t.visible=0) AND (?2='' OR instr(lower(coalesce(h.body,'')||' '||coalesce(h.extra,'')||' '||coalesce(h.task,'')||' '||h.actor||' '||h.kind),lower(?2))>0) ORDER BY h.id DESC LIMIT 41",
+        if source == "Attempts" {
+            "''"
+        } else {
+            "h.extra"
+        }
+    );
+    let mut q = db.prepare(&sql)?;
+    let mut rows = q.query(params![before, query])?;
+    let mut entries = Vec::new();
+    while let Some(r) = rows.next()? {
+        entries.push(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,Option<String>>(1)?,"actor":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?,"body":r.get::<_,Option<String>>(4)?,"time":r.get::<_,f64>(5)?,"extra":r.get::<_,Option<String>>(6)?}));
+    }
+    let next = if entries.len() > 40 {
+        entries.pop();
+        entries.last().map(|v| v["id"].clone())
+    } else {
+        None
+    };
+    Ok(json!({"entries":entries,"next":next,"source":source,"query":query,"before":b["before"]}))
+}
+
 impl Room {
     pub(super) fn present(
         &mut self,
@@ -25,7 +83,7 @@ impl Room {
         let is_paused = paused(db)?;
         let jobs = rows(
             db,
-            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'bytes',json_extract(j.info,'$.bytes')) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
+            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'bytes',json_extract(j.info,'$.bytes'),'parent',json_extract(j.info,'$.parent'),'scope_warning',json_extract(j.info,'$.scope_warning'),'model',json_extract(j.info,'$.model'),'effort',(SELECT effort FROM attempts a WHERE a.token=j.token),'sealed',EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0),'draft',CASE WHEN j.state='running' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) THEN (SELECT substr(group_concat(piece,'' ORDER BY idx),-650) FROM (SELECT e.id as idx, json_extract(event,'$.text') AS piece FROM tool_events e WHERE e.token=j.token AND e.label='Message' ORDER BY e.id DESC LIMIT 32) AS tail) END,'tool',(SELECT label FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) ORDER BY e.id DESC LIMIT 1)) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
         )?;
         let sessions = rows(
             db,
@@ -49,6 +107,10 @@ impl Room {
         let receipts = rows(
             db,
             "SELECT json_object('id',id,'task',task,'actor',actor,'turn',turn,'phase',phase,'run',run,'reason',reason,'question',(SELECT w.title FROM chat_dispatch q JOIN work w ON w.id=q.task WHERE q.task=receipts.task),'time',created,'bytes',json_extract(data,'$.bytes'),'context_ids',json_extract(data,'$.context_ids'),'skills',json_extract(data,'$.skills'),'reply',json_remove(json_extract(data,'$.reply'),'$.report.file','$.report.edits')) FROM receipts WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=receipts.task AND t.visible=0) ORDER BY id DESC LIMIT 96",
+        )?;
+        let tools = rows(
+            db,
+            "SELECT json_object('id',e.id,'agent',a.actor,'task_id',a.task,'run',a.run,'label',e.label,'warning',json_extract(e.event,'$.scope_warning'),'time',e.created,'status',iif(j.token IS NULL,'finished','running')) FROM tool_events e JOIN attempts a ON a.token=e.token LEFT JOIN jobs j ON j.token=e.token WHERE e.label!='Result' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=a.task AND t.visible=0) ORDER BY e.id DESC LIMIT 96",
         )?;
         let usage = rows(
             db,
@@ -86,13 +148,13 @@ impl Room {
             let model = providers::profile_model(v)?.to_owned();
             v["state"] = json!(status);
             v["queued"] = json!(queued);
-            v["controls"] = json!({"selected":{"model":model,"effort":if engine=="local" {"server"}else{"high"}}});
+            v["controls"] = json!({"selected":{"model":model,"effort":providers::effort(&engine,&model,text(v,"effort"))}});
             let mut person = json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":if paused{"Stopped"}else{""}});
             if let Some(r) = current {
                 runs.push(r);
                 person["task_title"] = r["title"].clone();
                 person["task_id"] = r["task_id"].clone();
-                person["activity"] = json!(format!("{} • {}", text(r, "phase"), text(r, "title")));
+                person["activity"] = json!(r["tool"].as_str().unwrap_or(text(r, "title")));
             }
             if current.is_none()
                 && let Some(j) = jobs.iter().find(|j| j["agent"] == *k)
@@ -131,15 +193,23 @@ impl Room {
             let target = text(&r["reply"]["report"], "to").trim_start_matches('@');
             if matches!(
                 text(&r["reply"]["report"], "decision"),
-                "delegate" | "deliver"
+                "delegate" | "deliver" | "handoff"
             ) && !target.is_empty()
                 && seen.insert(text(r, "actor"))
             {
-                links.push(json!({"id":r["id"].to_string(),"from":r["actor"],"to":target,"kind":r["phase"],"time":r["time"]}));
+                links.push(json!({"id":r["id"].to_string(),"from":r["actor"],"to":target,"kind":r["reply"]["report"]["decision"],"time":r["time"],"task_id":r["task"]}));
             }
         }
         let mut by_task = std::collections::HashMap::new();
         let tasks = state["tasks"].as_array_mut().context("No board")?;
+        let archived = rows(
+            db,
+            "SELECT json_object('id',w.id,'title',w.title) FROM archived_cards a JOIN work w ON a.task=w.id ORDER BY a.archived DESC",
+        )?;
+        if !archived.is_empty() {
+            let hidden: BTreeSet<_> = archived.iter().map(|v| text(v, "id")).collect();
+            tasks.retain(|t| !hidden.contains(text(t, "id")));
+        }
         for (i, t) in tasks.iter_mut().enumerate() {
             if t["status"] == "review" && t["approved"].is_null() {
                 approvals.push(t["id"].clone());
@@ -209,7 +279,6 @@ impl Room {
         state["project_name"] = project["name"].clone();
         let mut audit = c["audit"].clone();
         audit["project_id"] = json!(self.id);
-        audit["budget"] = json!({"remaining":audit["remaining"],"per_hour":60/audit["config"]["interval_minutes"].as_i64().unwrap_or(30).max(1)});
         let first = [text(&c, "lead"), text(&c, "backup")]
             .into_iter()
             .chain(
@@ -218,18 +287,18 @@ impl Room {
                     .flat_map(|o| o.keys().map(String::as_str)),
             )
             .find(|a| enabled(&c, a) && !is_paused);
-        let runtime = json!({"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        let runtime = json!({"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
         let folders = rows(
             &self.catalog.db,
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
         )?;
         let panel = decisions::state(db, text(&c, "channel"))?;
-        let settings = json!({"panel":panel,"folders":folders,"project_name":project["name"],"repository":project["path"],"project_id":self.id,"sessions":sessions,"closed_chats":closed,"last_session":c["channel"],"materials":materials::library(db)?,"room_folder":self.root,"alerts":c["alerts"],"tools":c["tools"],"access":c["access"]});
+        let settings = json!({"worktree_root":c["worktree_root"],"archived_tasks":archived,"panel":panel,"folders":folders,"project_name":project["name"],"repository":project["path"],"project_id":self.id,"sessions":sessions,"closed_chats":closed,"last_session":c["channel"],"materials":materials::library(db)?,"room_folder":self.root,"alerts":c["alerts"],"tools":c["tools"],"access":c["access"]});
         publish(json!({"type":"project_state","data":state}))?;
         publish(json!({"type":"settings","data":settings}))?;
         publish(json!({"type":"runtime_state","data":runtime}))?;
         publish(
-            json!({"type":"management","data":{"audit":audit,"projects":projects,"usage":usage,"records":records,"receipts":receipts,"tools":["Tasks","Delegation","Reviews","Check-ins","Goals","Chat","Handoffs","Evidence","Decisions","Memory"]}}),
+            json!({"type":"management","data":{"audit":audit,"projects":projects,"usage":usage,"records":records,"receipts":receipts,"activity":tools,"tools":["Tasks","Delegation","Reviews","Check-ins","Goals","Chat","Handoffs","Evidence","Decisions","Memory"]}}),
         )?;
         publish(
             json!({"type":"scene","data":{"project_id":self.id,"agents":people,"interactions":links}}),

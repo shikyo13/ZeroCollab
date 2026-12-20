@@ -11,7 +11,7 @@ pub(super) struct Files {
     diff: Vec<(i8, String)>,
     selection: Vec<V>,
     active: usize,
-    seen: u64,
+    seen: std::collections::BTreeSet<usize>,
     confirm: bool,
     suite: usize,
 }
@@ -50,7 +50,7 @@ impl Files {
     pub(super) fn queued(&mut self) {
         self.draft.clear();
         self.selection.clear();
-        self.seen = 0;
+        self.seen.clear();
         self.active = 0;
         self.open = Arc::default();
         self.diff.clear();
@@ -69,7 +69,7 @@ impl Files {
                 .iter()
                 .position(|f| f["source"] != f["candidate"])
                 .unwrap_or(0);
-            self.seen = 0;
+            self.seen.clear();
             self.confirm = false;
         }
         self.open = Arc::new(v);
@@ -79,7 +79,7 @@ impl Files {
         let files = items(&self.open, "versions");
         let file = files.get(i).unwrap_or(self.open.as_ref());
         self.active = i;
-        self.seen |= 1 << i;
+        self.seen.insert(i);
         self.confirm = false;
         let before = field(file, "source");
         let after = if self.open["kind"] == "review" {
@@ -115,7 +115,7 @@ impl Files {
         items(&self.open, "versions")
             .iter()
             .enumerate()
-            .all(|(i, v)| v["source"] == v["candidate"] || self.seen & (1 << i) != 0)
+            .all(|(i, v)| v["source"] == v["candidate"] || self.seen.contains(&i))
     }
     fn lines(open: &V, diff: &[(i8, String)], ui: &mut Ui, p: Paint, max: f32) {
         Frame::new()
@@ -612,7 +612,6 @@ impl Studio {
                 if v.is_null() {
                     ui.add_space(12.);
                     ui.label(title("Choose the code your team can see", 21.));
-                    ui.label("Choose up to 64 committed text files, 128 KiB total. Mark which ones the team can change. Local edits stay private.");
                     ui.add_space(12.);
                     for (i,(a,b)) in [("Start a conversation","Prepare a message with the file and its revision. You choose when to send."),("Queue a change","The lead delegates. A different provider reviews the edits together. Add a read-only .test.mjs file to compare both versions locally."),("Keep your checkout","Inspect the result and choose whether to create a new local branch. Your active branch stays in place.")].iter().enumerate(){
                         ui.label(title(*a,16.).color(p.stages[i+1]));
@@ -628,7 +627,7 @@ impl Studio {
                                 "Reference"
                             } else if f["source"] == f["candidate"] {
                                 "Unchanged"
-                            } else if self.files.seen & (1 << i) != 0 {
+                            } else if self.files.seen.contains(&i) {
                                 "Viewed"
                             } else {
                                 "Inspect"
@@ -725,8 +724,6 @@ impl Studio {
                     } else {
                         included
                     };
-                    let can_add =
-                        count < 64 && included + field(file, "source").len() <= 128 * 1024;
                     ui.horizontal_wrapped(|ui| {
                         if let Some(i) = selected {
                             let edit = self.files.selection[i]["editable"] == true;
@@ -755,11 +752,7 @@ impl Studio {
                             for (edit, label) in
                                 [(true, "Add for editing"), (false, "Add as reference")]
                             {
-                                if ui
-                                    .add_enabled(ready && can_add, Button::new(label))
-                                    .on_disabled_hover_text("Up to 64 files and 128 KiB in total")
-                                    .clicked()
-                                {
+                                if ui.add_enabled(ready, Button::new(label)).clicked() {
                                     let mut f = file.clone();
                                     f["editable"] = json!(edit);
                                     self.files.selection.push(f);
@@ -795,7 +788,7 @@ impl Studio {
                         && self.files.selection.len() == count;
                     let request = self.files.draft.trim();
                     ui.horizontal_wrapped(|ui|{
-                        if ui.add_enabled(send&&!request.is_empty()&&request.len()<=2048,Button::new(T::new("Queue change").strong().color(p.base)).fill(p.focus)).clicked(){
+                        if ui.add_enabled(send&&!request.is_empty(),Button::new(T::new("Queue change").strong().color(p.base)).fill(p.focus)).clicked(){
                             let mut q=json!({"action":"file_task","request":request,"root":root,"base":v["base"]});
                             if single {
                                 for key in ["path","blob","source"]{q[key]=v[key].clone();}
@@ -804,8 +797,7 @@ impl Studio {
                             }
                             change=Some(q);
                         }
-                        if ui.add_enabled(checked&&self.message.is_empty()&&self.desk.quote.is_none()&&size<=14000,Button::new("Draft in chat")).on_disabled_hover_text("Finish your draft first. Chat accepts up to 14,000 source bytes.").clicked(){draft=true;}
-                        ui.small(format!("{} / 2048 B",request.len()));
+                        if ui.add_enabled(checked&&self.message.is_empty()&&self.desk.quote.is_none(),Button::new("Draft in chat")).on_disabled_hover_text("Finish your draft first.").clicked(){draft=true;}
                         if !editable{ui.colored_label(p.stages[2],"Choose a file to edit.");}
                     });
                     ui.small(format!(

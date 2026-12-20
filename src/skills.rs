@@ -27,19 +27,16 @@ pub(crate) const BUILTINS: &[(&str, &str)] = library!(
 
 pub(crate) fn read(path: &str) -> Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?;
     ensure!(file.metadata()?.is_file(), "Select a regular skill file");
     let mut source = String::new();
-    file.take(65537).read_to_string(&mut source)?;
+    file.read_to_string(&mut source)?;
     snapshot(&source, "review")?;
     Ok(source)
 }
 
 pub(crate) fn snapshot(source: &str, phase: &str) -> Result<V> {
-    ensure!(
-        source.len() <= 65536 && !source.contains('\0'),
-        "Choose a text skill up to 64 KiB"
-    );
+    ensure!(!source.contains('\0'), "Choose a text skill");
     let src = source.replace("\r\n", "\n");
     let (header, body) = src
         .strip_prefix("---\n")
@@ -50,9 +47,7 @@ pub(crate) fn snapshot(source: &str, phase: &str) -> Result<V> {
             .lines()
             .filter_map(|s| s.strip_prefix(key))
             .map(str::trim);
-        let v = values
-            .next()
-            .context("Include name, version and description")?;
+        let v = values.next().context("Include name and description")?;
         ensure!(
             values.next().is_none() && !v.is_empty(),
             "Missing or repeated skill field"
@@ -60,23 +55,14 @@ pub(crate) fn snapshot(source: &str, phase: &str) -> Result<V> {
         Ok(v)
     };
     let name = field("name:")?;
-    let version = field("version:")?;
+    let version = if header.lines().any(|l| l.starts_with("version:")) {
+        field("version:")?
+    } else {
+        "unversioned"
+    };
     let use_when = field("description:")?;
-    ensure!(
-        name.len() <= 64
-            && name.as_bytes()[0].is_ascii_lowercase()
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-        "Use a lowercase skill name"
-    );
-    ensure!(
-        version.len() <= 64
-            && use_when.chars().count() <= 240
-            && !body.trim().is_empty()
-            && body.chars().count() <= 16000,
-        "Empty skill or excessive length"
-    );
+
+    ensure!(!body.trim().is_empty(), "Empty skill");
     ensure!(
         PHASES.iter().any(|(p, _)| *p == phase),
         "Unknown skill scope"
@@ -114,15 +100,6 @@ pub(crate) fn change(member: &mut V, grant: &V) -> Result<()> {
         } else {
             list.push(item);
         }
-        ensure!(
-            list.len() <= 8
-                && list
-                    .iter()
-                    .map(|v| v["source"].as_str().map_or(0, str::len))
-                    .sum::<usize>()
-                    <= 65536,
-            "Allow up to eight skills and 64 KiB per teammate"
-        );
     }
     member["skills"] = V::Array(list);
     Ok(())
@@ -156,6 +133,14 @@ fn pin_scope_replace_and_revoke() {
     for (name, s) in BUILTINS {
         assert_eq!(snapshot(s, "review").unwrap()["name"], *name);
     }
+    assert_eq!(
+        snapshot(
+            "---\nname: Evidence_notes\ndescription: Compare checks\n---\nInspect the raw results.",
+            "review"
+        )
+        .unwrap()["version"],
+        "unversioned"
+    );
     let mut v = json!({});
     let mut s = snapshot(BUILTINS[0].1, "review").unwrap();
     change(&mut v, &s).unwrap();

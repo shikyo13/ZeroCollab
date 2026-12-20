@@ -2,7 +2,7 @@
 //! No listener starts with the desktop.
 #[path = "network.rs"]
 pub mod network;
-use crate::providers::{self, MAX_FRAME, TURN};
+use crate::providers::{self, MAX_FRAME};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
@@ -27,10 +27,6 @@ fn decode(s: &[u8]) -> Result<V> {
     )?)
 }
 
-/// Signed-in side. No database access, tool arguments, persisted account
-/// material, or authority to change the VM's work. EOF cancels the active CLI.
-pub const ROOM_LIMIT: u64 = 24;
-
 pub fn worker() -> Result<()> {
     worker_mode(false)
 }
@@ -43,13 +39,7 @@ pub fn worker_mode(room: bool) -> Result<()> {
         let mut input = io::stdin().lock();
         loop {
             let mut line = Vec::new();
-            if input
-                .by_ref()
-                .take(MAX_FRAME as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .is_err()
-                || line.last() != Some(&b'\n')
-            {
+            if input.read_until(b'\n', &mut line).is_err() || line.last() != Some(&b'\n') {
                 break;
             }
             line.pop();
@@ -63,12 +53,8 @@ pub fn worker_mode(room: bool) -> Result<()> {
         cancel.store(true, Ordering::Release);
     });
     let mut output = io::stdout().lock();
-    for seq in 0..if room {
-        ROOM_LIMIT
-    } else {
-        providers::LIMIT as u64
-    } {
-        let Ok(line) = rx.recv_timeout(Duration::from_secs(if room { 1260 } else { 30 })) else {
+    for seq in 0u64.. {
+        let Ok(line) = rx.recv() else {
             break;
         };
         let frame = decode(&line)?;
@@ -87,9 +73,6 @@ pub fn worker_mode(room: bool) -> Result<()> {
         };
         writeln!(output, "{}", encode(&result)?)?;
         output.flush()?;
-        if result["error"].is_string() {
-            break;
-        }
     }
     Ok(())
 }
@@ -143,19 +126,19 @@ impl Backend {
             Self::Paired(io) => {
                 let mut line = encode(frame)?;
                 line.push('\n');
-                ensure!(
-                    io.write(line.as_bytes())? == line.len(),
-                    "Worker could not receive the full turn"
-                );
-                let response = decode(&pipe::read(
-                    io,
-                    stop,
-                    TURN + Duration::from_secs(30),
-                    MAX_FRAME,
-                )?)?;
-                if let Some(err) = response["error"].as_str() {
-                    bail!("Worker: {}", err.chars().take(240).collect::<String>());
+                let mut unsent = line.as_bytes();
+                while !unsent.is_empty() {
+                    ensure!(!stop.load(Ordering::Acquire), "Stopped");
+                    match io.write(&unsent[..unsent.len().min(65536)]) {
+                        Ok(0) => std::thread::park_timeout(Duration::from_millis(20)),
+                        Ok(n) => unsent = &unsent[n..],
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(Duration::from_millis(20))
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
+                let response = decode(&pipe::read(io, stop, Duration::MAX, MAX_FRAME)?)?;
                 Ok(response)
             }
         }
@@ -191,11 +174,14 @@ mod pipe {
         timeout: Duration,
         max: usize,
     ) -> Result<Vec<u8>> {
-        let until = Instant::now() + timeout;
+        let until = Instant::now().checked_add(timeout);
         let mut buf = [0u8; 16384];
         let mut result = Vec::new();
         loop {
-            check(stop, until)?;
+            ensure!(!stop.load(Ordering::Acquire), "Stopped");
+            if let Some(until) = until {
+                check(stop, until)?;
+            }
             // std::fs::File can turn an empty nonblocking pipe into a
             // successful zero-byte read. Test availability separately so
             // a slow provider is distinguishable from a disconnected one.
@@ -256,8 +242,8 @@ mod pipe {
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                MAX_FRAME as u32,
-                MAX_FRAME as u32,
+                1 << 20,
+                1 << 20,
                 0,
                 std::ptr::null(),
             )

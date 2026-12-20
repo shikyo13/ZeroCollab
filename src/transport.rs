@@ -4,8 +4,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{net::SocketAddr, time::Duration};
 use ureq::Agent;
-pub const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
-const RESPONSE_LIMIT: u64 = 24 * 1024 * 1024;
 
 pub struct Room {
     agent: Agent,
@@ -52,11 +50,7 @@ impl Room {
 
     fn decode(mut r: ureq::http::Response<ureq::Body>) -> Result<V> {
         let status = r.status().as_u16();
-        let body = r
-            .body_mut()
-            .with_config()
-            .limit(RESPONSE_LIMIT)
-            .read_to_vec()?;
+        let body = r.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
         if status != 200 {
             let v = serde_json::from_slice::<V>(&body).unwrap_or_default();
             if let Some(s) = v["error"].as_str().filter(|s| !s.is_empty()) {
@@ -72,7 +66,7 @@ impl Room {
             .agent
             .post(self.url(path)?)
             .config()
-            .timeout_global(Some(Duration::from_secs(seconds)))
+            .timeout_global((seconds != 0).then(|| Duration::from_secs(seconds)))
             .build()
             .header("X-Session-Token", &self.secret)
             .content_type(kind)
@@ -106,7 +100,6 @@ impl Room {
             .context("Unexpected preview path")?;
         ensure!(
             !query.is_empty()
-                && query.len() <= 240
                 && query.split_once("&page=").map_or_else(
                     || query
                         .bytes()
@@ -128,7 +121,7 @@ impl Room {
         Ok(response
             .body_mut()
             .with_config()
-            .limit(IMAGE_LIMIT)
+            .limit(u64::MAX)
             .read_to_vec()?)
     }
 
@@ -146,10 +139,7 @@ impl Room {
             .get(format!("{}/uploads/{name}", self.root))
             .call()?;
         ensure!(r.status().as_u16() == 200, "Image unavailable");
-        Ok(r.body_mut()
-            .with_config()
-            .limit(IMAGE_LIMIT)
-            .read_to_vec()?)
+        Ok(r.body_mut().with_config().limit(u64::MAX).read_to_vec()?)
     }
 
     pub fn upload(&self, name: &str, kind: &str, bytes: &[u8]) -> Result<String> {

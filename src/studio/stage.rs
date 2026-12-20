@@ -297,8 +297,10 @@ impl Studio {
                         let voice = scene.speech.iter().find(|s| s.agent == id);
                         let sealed = field(who, "activity") == "working on a team decision"
                             || voice.is_some_and(|s| s.sealed);
-                        let current =
-                            self.native && (running || state == "queued" || state == "stopped");
+                        let current = self.native
+                            && !sealed
+                            && (running && !voice.is_some_and(|s| s.draft)
+                                || matches!(state, "queued" | "stopped"));
                         let speech = if current {
                             if running {
                                 field(who, "activity")

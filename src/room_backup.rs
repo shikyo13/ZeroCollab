@@ -52,7 +52,7 @@ pub(super) fn copy(room: &Room, op: &str, path: &str) -> Result<V> {
     if restoring {
         let file = src.join("Manifest.json");
         ensure!(
-            file.is_file() && !file.is_symlink() && file.metadata()?.len() <= 4 * 1024 * 1024,
+            file.is_file() && !file.is_symlink(),
             "Choose a verified backup"
         );
         let bytes = fs::read(file)?;

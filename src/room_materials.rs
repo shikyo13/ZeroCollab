@@ -9,25 +9,16 @@ CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,kind TEXT NOT NULL,bytes
 CREATE TABLE IF NOT EXISTS material(post INTEGER PRIMARY KEY REFERENCES posts(id),hash TEXT NOT NULL REFERENCES assets(hash),name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remarks(id INTEGER PRIMARY KEY,post INTEGER NOT NULL REFERENCES material(post),point TEXT NOT NULL,note TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS by_material ON remarks(post,id);";
-const LIMIT: usize = 8 * 1024 * 1024;
 
 pub(crate) fn image(bytes: &[u8]) -> Result<image::DynamicImage> {
-    let mut d = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(96 * 1024 * 1024);
-    d.limits(limits);
+    let d = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+
     Ok(d.decode()?)
 }
 fn kind(data: &[u8]) -> Result<&'static str> {
-    ensure!(
-        !data.is_empty() && data.len() <= LIMIT,
-        "Choose a nonempty file up to 8 MiB"
-    );
+    ensure!(!data.is_empty(), "Choose a nonempty file");
     if image::guess_format(data).is_ok() {
-        image(data)?;
-        Ok("image")
+        Ok(if image(data).is_ok() { "image" } else { "file" })
     } else if let Ok(s) = std::str::from_utf8(data)
         && !s.contains('\0')
     {
@@ -47,19 +38,15 @@ fn read(path: &str) -> Result<(String, Vec<u8>)> {
         .and_then(|n| n.to_str())
         .context("Choose a Unicode file name")?;
     ensure!(
-        name.len() <= 512
-            && !name.contains(['/', '\\', ':'])
-            && !name.chars().any(char::is_control),
+        !name.contains(['/', '\\', ':']) && !name.chars().any(char::is_control),
         "Invalid filename"
     );
-    let f = fs::File::open(path)?;
+    let mut f = fs::File::open(path)?;
     let len = usize::try_from(f.metadata()?.len())?;
-    ensure!(
-        (1..=LIMIT).contains(&len),
-        "Choose a nonempty file up to 8 MiB"
-    );
-    let mut data = Vec::with_capacity(len);
-    f.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
+    ensure!(len != 0, "Choose a nonempty file");
+    let mut data = Vec::new();
+    data.try_reserve(len)?;
+    f.read_to_end(&mut data)?;
     ensure!(len == data.len(), "File changed while reading");
     Ok((name.to_owned(), data))
 }
@@ -82,7 +69,7 @@ pub(super) fn get(db: &Connection, post: i64) -> Result<V> {
     let hash = row.get_ref(1)?.as_str()?;
     let bytes = row.get_ref(3)?.as_blob()?;
     ensure!(
-        bytes.len() <= LIMIT && format!("{:x}", Sha256::digest(bytes)) == hash,
+        format!("{:x}", Sha256::digest(bytes)) == hash,
         "Attachment checksum mismatch"
     );
     let mut v = pack(
@@ -105,17 +92,11 @@ pub(super) fn attach(db: &Connection, id: i64, cmd: &V, brief: &mut String) -> R
     let Some(att) = cmd.get("attachment").filter(|a| a.is_object()) else {
         return Ok(());
     };
-    let data = B64.decode(
-        att["encoded"]
-            .as_str()
-            .filter(|s| s.len() <= LIMIT.div_ceil(3) * 4)
-            .context("Missing file content")?,
-    )?;
+    let data = B64.decode(att["encoded"].as_str().context("Missing file content")?)?;
     let name = text(att, "name");
     let key = format!("{:x}", Sha256::digest(&data));
     ensure!(
         key == att["hash"]
-            && name.len() <= 512
             && !name.is_empty()
             && !name.contains(['/', '\\', ':'])
             && !name.chars().any(char::is_control),
@@ -132,8 +113,8 @@ pub(super) fn attach(db: &Connection, id: i64, cmd: &V, brief: &mut String) -> R
     )?;
     if att["include"] == true {
         ensure!(
-            format == "text" && data.len() <= 16384,
-            "Send a selected passage instead. Only text up to 16 KiB can be included directly."
+            format == "text",
+            "Select a text file to include it in a message."
         );
         let excerpt = std::str::from_utf8(&data)?;
         ensure!(
@@ -149,13 +130,10 @@ pub(super) fn annotate(db: &Connection, b: &V) -> Result<()> {
     let note = text(b, "note");
     let point = text(b, "point");
     ensure!(
-        !note.is_empty()
-            && note.len() <= 2048
-            && point.len() <= 80
-            && !point.chars().any(char::is_control),
-        "Add a note up to 2 KiB"
+        !note.is_empty() && !point.chars().any(char::is_control),
+        "Enter an annotation"
     );
-    ensure!(db.execute("INSERT INTO remarks(post,point,note) SELECT post,?2,?3 FROM material WHERE post=?1 AND hash=?4 AND (SELECT COUNT(*) FROM remarks WHERE post=?1)<256",params![post,point,note,text(b,"hash")])?==1,"Reopen this attachment or start another review");
+    ensure!(db.execute("INSERT INTO remarks(post,point,note) SELECT post,?2,?3 FROM material WHERE post=?1 AND hash=?4",params![post,point,note,text(b,"hash")])?==1,"Reopen this attachment or start another review");
     activity(
         db,
         "",
@@ -168,13 +146,35 @@ pub(super) fn annotate(db: &Connection, b: &V) -> Result<()> {
 pub(super) fn library(db: &Connection) -> Result<Vec<V>> {
     view::rows(
         db,
-        "SELECT json_object('post',m.post,'name',m.name,'channel',c.title,'kind',a.kind,'size',length(a.bytes),'notes',(SELECT count(*) FROM remarks WHERE post=m.post)) FROM material m JOIN assets a USING(hash) JOIN posts p ON p.id=m.post JOIN channels c ON c.id=p.channel ORDER BY m.post DESC LIMIT 256",
+        "SELECT json_object('post',m.post,'name',m.name,'channel',c.title,'kind',a.kind,'size',length(a.bytes),'notes',(SELECT count(*) FROM remarks WHERE post=m.post)) FROM material m JOIN assets a USING(hash) JOIN posts p ON p.id=m.post JOIN channels c ON c.id=p.channel ORDER BY m.post DESC",
     )
 }
 #[cfg(test)]
 mod tests {
     use super::super::tests::{control, home, send};
     use super::*;
+    #[test]
+    fn large_research_attachment_reaches_the_assignee() -> Result<()> {
+        let (temp, mut r) = home();
+        let src = temp.path().join("measurements.txt");
+        let source = format!("{}\nLAST_Δ", "abcdefghijklmnop\n".repeat(500_000));
+        fs::write(&src, &source)?;
+        let mut a = preview(src.to_str().unwrap())?;
+        assert!(a["size"].as_u64().unwrap() > 8 * 1024 * 1024);
+        a["include"] = json!(true);
+        send(
+            &mut r,
+            json!({"action":"message","channel":"general","route":"codex","run":true,"update":"Compare rows","attachment":a}),
+        )?;
+        let frame = scheduler::claim(&mut r.data.db, 0)?.unwrap();
+        assert!(text(&frame, "prompt").contains("LAST_Δ"));
+        let row = get(
+            &r.data.db,
+            library(&r.data.db)?[0]["post"].as_i64().unwrap(),
+        )?;
+        assert_eq!(B64.decode(text(&row, "encoded"))?, source.as_bytes());
+        Ok(())
+    }
     #[test]
     fn share_is_explicit_and_checksum_bound() -> Result<()> {
         let (temp, mut r) = home();

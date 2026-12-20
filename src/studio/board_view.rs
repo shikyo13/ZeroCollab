@@ -35,6 +35,20 @@ fn line(ui: &mut egui::Ui, name: &str, entry: &mut String, hint: &str) {
     )
     .labelled_by(label.id);
 }
+fn card_height(card: &Card, list: bool) -> f32 {
+    if list {
+        70.
+    } else if card.lane == 4 {
+        44.
+    } else if card.data["job"]["state"] == "running"
+        && card.data["job"]["sealed"] != 1
+        && card.data["job"]["sealed"] != true
+    {
+        158.
+    } else {
+        108.
+    }
+}
 pub(super) fn task_row(
     ui: &mut egui::Ui,
     item: &Card,
@@ -43,17 +57,47 @@ pub(super) fn task_row(
     list: bool,
     crew: &crew::Crew,
 ) -> bool {
-    use super::design::*;
-    use egui::{FontId, StrokeKind, pos2, vec2};
-    let b = block(ui, if list { 70. } else { 163. });
+    let pos = ui.cursor().min;
+    let b = design::block(ui, card_height(item, list));
     if !ui.is_rect_visible(b) {
         return false;
     }
-    let task = &item.data;
-    let heading = field(task, "title");
-    let res = hit(ui, b, heading, ("task", item.id()));
-    let g = ui.painter().with_clip_rect(b);
-    let c = p.stages[item.lane];
+    let res = ui.interact(
+        b,
+        ui.make_persistent_id(("task", item.id())),
+        Sense::click_and_drag(),
+    );
+    let t = &item.data;
+    let name = field(t, "title");
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, res.enabled(), name));
+    if res.drag_started() {
+        res.dnd_set_drag_payload(item.id().to_owned());
+    }
+    let g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
+    let owner = item.owner();
+    let look = crew.look(owner);
+    let color = if owner.is_empty() {
+        p.quiet
+    } else {
+        look.hue(p.light)
+    };
+    let job = &t["job"];
+    let active = job["state"] == "running";
+    let sealed = job["sealed"] == 1 || job["sealed"] == true;
+    let x = pos.x + 12.;
+    let y = b.top();
+    let ink = p.ink;
+    let live = active && !sealed;
+    let focus = res.has_focus() || selected;
+    let border = if focus {
+        ink
+    } else if active {
+        color
+    } else if res.hovered() {
+        p.quiet
+    } else {
+        p.line
+    };
     let fill = if selected || res.hovered() {
         p.layer()
     } else {
@@ -62,147 +106,184 @@ pub(super) fn task_row(
     let q = b.shrink(1.);
     g.rect(
         q,
-        12.,
+        9.,
         fill,
-        (1., if selected || res.hovered() { c } else { p.line }),
-        StrokeKind::Inside,
+        (if active || focus { 1.6 } else { 1. }, border),
+        egui::StrokeKind::Inside,
     );
-    let x = b.left() + 16.;
-    let y = b.top();
-    let font = FontId::proportional;
-    let owner = item.owner();
-    let look = crew.look(owner);
-    let exec = if task["leased"] == true {
-        "Leased".to_owned()
+    let font = egui::FontId::proportional;
+    let done = item.lane == 4 && !list;
+    let wide = list && q.width() > 355.;
+    let muted = if done { p.quiet } else { ink };
+    let right = q.right() - 12.;
+    let a = if wide {
+        right - 112.
+    } else if done {
+        right - 13.
     } else {
-        field(task, "execution_state").replace('_', " ")
+        x + 10.
     };
-    let detail = [
-        field(task, "review_summary"),
-        field(&task["job"], "reason"),
-        field(task, "next_action"),
-        field(task, "details"),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .unwrap_or("");
-    let priority = if item.priority == 1 {
-        p.stages[2]
+    let ay = if wide || done {
+        q.center().y
     } else {
-        p.quiet
+        q.bottom() - 18.
     };
-    let mid = y + if list { 35. } else { 22. };
-    for i in 0..3 {
-        let h = 5. + 4. * i as f32;
-        g.rect_filled(
-            rect(x + 5. * i as f32, mid + 6. - h, 3.3, h),
-            1.,
-            if (i + item.priority) < 5 {
-                priority
+    let center = egui::pos2(a, ay);
+    if owner.is_empty() {
+        g.circle_stroke(center, 9., (1., p.line));
+        design::center(&g, a, ay, "+", font(13.), p.quiet);
+    } else {
+        look.draw(&g, p.face, center, 24.);
+        if active {
+            let t = ui.input(|i| i.time) as f32;
+            let beat = if ui.style().animation_time == 0. {
+                0.
             } else {
-                p.line
-            },
-        );
-    }
-    label(
-        &g,
-        x + 21.,
-        mid,
-        format!("P{}", item.priority),
-        bold(12.),
-        priority,
-    );
-    let short = &item.id()[item
-        .id()
-        .ceil_char_boundary(item.id().len().saturating_sub(7))..];
-    if !list {
-        right(
-            &g,
-            b.right() - 16.,
-            mid,
-            format!("#{short}"),
-            FontId::monospace(11.5),
-            p.quiet,
-        );
-    }
-    let note = if exec.is_empty() { detail } else { &exec };
-    let left = if list { x + 63. } else { x };
-    let width = b.width() - if list { 251. } else { 32. };
-    text_rect(
-        &g,
-        rect(
-            left,
-            y + if list { 11. } else { 40. },
-            width,
-            if list { 22. } else { 44. },
-        ),
-        heading,
-        bold(16.),
-        p.ink,
-        if list { 1 } else { 2 },
-    );
-    text_rect(
-        &g,
-        rect(left, y + if list { 38. } else { 88. }, width, 21.),
-        note,
-        font(13.5),
-        if exec.is_empty() { p.quiet } else { c },
-        1,
-    );
-    if !list {
-        g.hline(x..=b.right() - 16., y + 117., (1., p.line));
-    }
-    let ax = if list { b.right() - 144. } else { x };
-    let ay = if list { mid } else { y + 139. };
-    let pt = pos2(ax + 13., ay);
-    let mut tx = ax + 35.;
-    if owner == "team" {
-        for j in 0..3 {
-            let point = pt + vec2(j as f32 * 21., 0.);
-            g.circle_filled(point, 15., fill);
-            portrait(&g, p.face, point, 29., j);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(66));
+                (t * 3.).sin()
+            };
+            g.circle_stroke(center, 12.2 + beat, (1.4, color));
         }
-        tx += 41.;
-    } else if !owner.is_empty() {
-        look.draw(&g, p.face, pt, 30.);
-    } else {
-        g.circle_filled(pt, 12., p.layer());
-        center(
+    }
+    if !done {
+        let label = if owner.is_empty() {
+            "Unassigned".to_owned()
+        } else {
+            dashboard::sentence(owner)
+        };
+        design::text_rect(
             &g,
-            pt.x,
-            pt.y,
-            owner.chars().next().unwrap_or('+').to_ascii_uppercase(),
-            bold(13.),
-            p.quiet,
+            design::rect(a + 17., ay - 9., right - a - 15., 20.),
+            &label,
+            design::bold(13.),
+            color,
+            1,
         );
     }
-    let name = if owner.is_empty() {
-        "Unassigned".into()
+    let end = if wide || done { a - 23. } else { right };
+    let priority = if !done && item.priority <= 2 {
+        format!("P{}   ", item.priority)
     } else {
-        dashboard::sentence(owner)
+        String::new()
     };
-    text_rect(
+    let width = end - x;
+    design::text_rect(
         &g,
-        rect(tx, ay - 10., b.right() - tx - 35., 22.),
-        &name,
-        bold(13.5),
-        if !matches!(owner, "team" | "") {
-            look.hue(p.light)
+        design::rect(
+            x,
+            y + if done { 13. } else { 10. },
+            width,
+            if list || done { 21. } else { 39. },
+        ),
+        &format!("{priority}{name}"),
+        design::bold(if done { 13.5 } else { 14.5 }),
+        muted,
+        if list || done { 1 } else { 2 },
+    );
+    if !done && (!list || wide) {
+        let draft = if live { field(job, "draft") } else { "" };
+        let reason = field(job, "reason");
+        let hint = if sealed {
+            "Sealed review"
+        } else if job["scope_warning"].is_string() {
+            "Check delegation"
+        } else if active {
+            if !draft.is_empty() {
+                draft
+            } else if !reason.is_empty() {
+                reason
+            } else {
+                "Working"
+            }
+        } else if matches!(
+            field(job, "state"),
+            "failed" | "blocked" | "interrupted" | "budget"
+        ) {
+            reason
+        } else if item.lane == 3 {
+            if t["approved"].is_string() {
+                "Accepted"
+            } else {
+                "Ready for review"
+            }
+        } else if job["state"] == "queued" {
+            if reason.starts_with("Retry") || reason == "Waiting for assignments" {
+                reason
+            } else {
+                "Queued"
+            }
+        } else if item.lane == 2 && field(t, "next_action").is_empty() {
+            "Blocked"
+        } else if !items(t, "depends_on").is_empty() {
+            "Has prerequisites"
+        } else {
+            field(t, "next_action")
+        };
+        let tint = if job["state"] == "failed" {
+            p.stages[2]
         } else {
             p.quiet
-        },
-        1,
-    );
-    if list || b.width() > 181. {
-        icon(
+        };
+        let rows = if live && !list { 2 } else { 1 };
+        design::text_rect(
             &g,
-            pos2(b.right() - 23., ay),
-            ">",
-            if res.hovered() { c } else { p.quiet },
-            15.,
+            design::rect(
+                x,
+                y + if list { 38. } else { 51. },
+                width,
+                rows as f32 * 18.,
+            ),
+            hint,
+            font(13.),
+            tint,
+            rows,
         );
+        if live && !list {
+            let tool = field(job, "tool");
+            let detail = if tool.is_empty() {
+                field(job, "phase").to_owned()
+            } else {
+                tool.replace('_', " ")
+            };
+            g.hline(x..=right, y + 94., (1., p.line));
+            design::text_rect(
+                &g,
+                design::rect(x, y + 102., width, 19.),
+                &detail,
+                egui::FontId::monospace(12.),
+                color,
+                1,
+            );
+        }
     }
-    res.on_hover_text(heading).clicked()
+    if res.dragged()
+        && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+    {
+        let preview = egui::Rect::from_center_size(at, egui::vec2(b.width().min(240.), 54.));
+        let g = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Tooltip, res.id));
+        g.rect(
+            preview,
+            8.,
+            p.layer(),
+            (1.4, color),
+            egui::StrokeKind::Inside,
+        );
+        design::text_rect(&g, preview.shrink(9.), name, design::bold(14.), ink, 2);
+    }
+    let clicked = res.clicked();
+    res.on_hover_ui(|ui| {
+        ui.strong(name);
+        if !sealed && let Some(text) = job["draft"].as_str() {
+            ui.label(text);
+        }
+        if !field(t, "details").is_empty() && !active {
+            ui.label(field(t, "details"));
+        }
+    });
+    clicked
 }
 impl Studio {
     fn run_banner(&mut self, ui: &mut egui::Ui, p: Paint) {
@@ -280,75 +361,44 @@ impl Studio {
         }
         ui.add_space(11.);
     }
-    fn board_welcome(&mut self, ui: &mut egui::Ui, p: Paint) {
-        use super::design::*;
-        let people = self.runtime["agents"].as_object();
-        let n = people.map_or(0, |m| m.len().min(5));
-        let waiting = items(&self.runtime, "jobs")
-            .iter()
-            .filter(|j| j["chat"] == 1)
-            .count();
-        let recent = items(&self.admin.value, "receipts")
-            .iter()
-            .any(|r| r["question"].is_string());
-        Frame::new()
-            .fill(p.surface())
-            .corner_radius(18.)
-            .stroke((1., p.line))
-            .inner_margin(22)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    if let Some(m) = people.filter(|_| n > 0) {
-                        let r = block(ui, 94.);
-                        let g = ui.painter().with_clip_rect(r);
-                        let gap = (r.width() / n as f32).min(65.);
-                        let mid = (n - 1) as f32 * 0.5;
-                        for (i, key) in m.keys().take(n).enumerate() {
-                            let look = self.crew.look(key);
-                            let at = r.center()
-                                + egui::vec2(
-                                    (i as f32 - mid) * gap,
-                                    if i % 2 == 0 { 3. } else { -4. },
-                                );
-                            glow(&g, at, gap * 0.8, look.hue(p.light), 40);
-                            look.draw(&g, self.cast.frame(0), at, gap * 1.08);
-                        }
-                    }
-                    ui.label(title("No tasks yet", 23.));
-                    ui.colored_label(
-                        p.quiet,
-                        "Create a task here or choose Draft task on a message in Chat.",
-                    );
-                    ui.add_space(10.);
-                    if text_button(ui, "Open chat", true, p, true) {
-                        self.page = Page::Chat;
-                    }
-                    if waiting > 0 {
-                        if ui
-                            .button(format!("Pending replies   ·   {waiting}"))
-                            .clicked()
-                        {
-                            self.page = Page::Rooms;
-                            self.admin.tab = 4;
-                        }
-                    } else if recent && ui.link("View past replies").clicked() {
-                        self.page = Page::Rooms;
-                        self.admin.tab = 10;
-                        self.desk.filter.clear();
-                    }
-                });
-            });
-        ui.add_space(18.);
-    }
     pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        let total = self.board.all.len();
-        let compact = ui.available_width() < 960.;
-        let occupied = self.board.lanes.iter().filter(|q| !q.is_empty()).count();
-        let fit_possible = self.native && !compact && (1..=3).contains(&occupied);
-        ui.horizontal(|ui| {
-            ui.label(design::title("Tasks", 25.));
-            ui.label(T::new(format!("{total}")).size(19.).color(p.quiet));
+        let compact = ui.available_width() < 866.;
+        let narrow = ui.available_width() < 535.;
+        if self.native {
+            egui::TopBottomPanel::bottom("board-goal")
+                .frame(
+                    Frame::new()
+                        .fill(p.base)
+                        .inner_margin(Margin::symmetric(0, 6)),
+                )
+                .resizable(false)
+                .show_inside(ui, |ui| {
+                    self.goal_input(ui, p, true);
+                });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !narrow {
+                ui.label(design::title("Board", 23.));
+                ui.add_space(10.);
+            }
+            let width = (ui.available_width() - 335.).clamp(110., 300.);
+            let edit = ui
+                .add(
+                    TextEdit::singleline(&mut self.filter)
+                        .hint_text("Filter tasks")
+                        .desired_width(width),
+                )
+                .on_hover_text("Task, owner or path    Ctrl F");
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                edit.request_focus();
+            }
+            if edit.changed() {
+                self.board.set_filter(&self.filter);
+            }
+            if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
+                self.filter.clear();
+                self.board.set_filter("");
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if text_button(
                     ui,
@@ -357,81 +407,46 @@ impl Studio {
                     p,
                     self.available() && self.note.is_empty(),
                 ) {
-                    self.modal_project = self.board.project.clone();
-                    self.creating = true;
+                    self.new_task();
                 }
                 if ui
-                    .selectable_label(self.list, if self.list { "Columns" } else { "List" })
+                    .button(if self.list { "Columns" } else { "List" })
                     .clicked()
                 {
                     self.list = !self.list;
                 }
-                if fit_possible
+                if !narrow
                     && !self.list
                     && ui
-                        .button(if self.all_lanes {
-                            "Fit lanes"
-                        } else {
-                            "All lanes"
-                        })
-                        .on_hover_text("Switch between populated lanes and the whole workflow")
+                        .selectable_label(self.following, "Follow")
+                        .on_hover_text("Follow active cards")
                         .clicked()
                 {
-                    self.all_lanes = !self.all_lanes;
-                }
-                let w = (ui.available_width() - 125.).clamp(100., 315.);
-                let edit = ui.add(
-                    TextEdit::singleline(&mut self.filter)
-                        .hint_text("Task, owner or path")
-                        .desired_width(w),
-                );
-                let edit = edit.labelled_by(ui.small("Filter tasks").id);
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-                    edit.request_focus();
-                }
-                if edit.changed() {
-                    self.board.set_filter(&self.filter);
-                }
-                if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
-                    self.filter.clear();
-                    self.board.set_filter("");
+                    self.following = !self.following;
+                    self.followed.clear();
                 }
             });
         });
-        ui.add_space(8.);
-        self.band(ui, p);
-        self.run_banner(ui, p);
-        if self.native
-            && total == 0
-            && self.connected
-            && self.filter.is_empty()
-            && self.selected.is_empty()
-        {
-            if ui.available_height() > 340. {
-                self.board_welcome(ui, p);
-            } else {
-                ui.label("No tasks yet");
-                if ui.button("Open chat").clicked() {
-                    self.page = Page::Chat;
-                }
-            }
-            return;
+        ui.add_space(4.);
+        if !self.native {
+            self.band(ui, p);
         }
+        self.run_banner(ui, p);
         if self.list {
             self.views.controls(ui, &self.board, &self.filter);
         }
-        let fitted = fit_possible && !self.all_lanes;
         let mut clicked = None;
+        let mut dropped = None;
+        let mut restore_card = None;
         let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str| {
             use super::design::*;
-            let r = block(ui, 44.);
+            let r = block(ui, 37.);
             let g = ui.painter();
             let y = r.center().y;
             let c = p.stages[i];
-            g.circle_filled(egui::pos2(r.left() + 10., y), 5., c);
-            label(g, r.left() + 25., y, name, bold(16.), p.ink);
-            g.rect_filled(rect(r.right() - 36., y - 11., 31., 22.), 7., alpha(c, 29));
-            center(g, r.right() - 20., y, n, bold(13.), c);
+            g.circle_filled(egui::pos2(r.left() + 10., y), 4., c);
+            label(g, r.left() + 23., y, name, bold(15.), p.ink);
+            center(g, r.right() - 17., y, n, bold(13.), p.quiet);
         };
         if self.list {
             ScrollArea::vertical().id_salt("task-list").show(ui, |ui| {
@@ -473,122 +488,199 @@ impl Studio {
                     ui.colored_label(p.quiet, "No matching tasks");
                 }
             });
-        } else if fitted && occupied == 1 {
-            if let Some((i, lane)) = self
-                .board
-                .lanes
-                .iter()
-                .enumerate()
-                .find(|(_, lane)| !lane.is_empty())
-            {
-                heading(ui, i, lane.len(), TITLES[i]);
-                let columns = (ui.available_width() / 305.).floor().clamp(1., 5.) as usize;
-                ScrollArea::vertical()
-                    .id_salt(("cards", i, columns))
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 163., lane.len().div_ceil(columns), |ui, range| {
-                        for row in range {
-                            ui.columns(columns, |cells| {
-                                for (col, cell) in cells.iter_mut().enumerate() {
-                                    if let Some(card) = lane.get(row * columns + col)
-                                        && task_row(
-                                            cell,
-                                            card,
-                                            self.selected == card.id(),
-                                            p,
-                                            false,
-                                            &self.crew,
-                                        )
-                                    {
-                                        clicked = Some(card.id().to_owned());
-                                    }
-                                }
-                            });
-                        }
-                    });
-            }
         } else {
+            let follow = if self.following {
+                items(&self.runtime, "runs").first().and_then(|j| {
+                    let id = field(j, "task_id");
+                    let stamp = format!("{}:{}:{}", id, field(j, "id"), j["step"]);
+                    if !id.is_empty() && stamp != self.followed {
+                        Some((id.to_owned(), stamp))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some((id, stamp)) = &follow
+                && let Some(c) = self.board.all.get(id)
+            {
+                self.lane = c.lane;
+                self.followed = stamp.clone();
+            }
             if compact {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, title) in TITLES.iter().enumerate() {
-                        let text = format!("{}  {}", title, self.board.lanes[i].len());
-                        ui.selectable_value(&mut self.lane, i, T::new(text).color(p.stages[i]));
+                    ui.spacing_mut().button_padding.x = 6.;
+                    for (i, name) in TITLES.iter().enumerate() {
+                        let s = format!("{name}  {}", self.board.lanes[i].len());
+                        ui.selectable_value(&mut self.lane, i, T::new(s).color(p.stages[i]));
                     }
                 });
             }
-            let mut used = (0..5).filter(|&idx| !self.board.lanes[idx].is_empty());
-            ui.columns(
-                if compact {
-                    1
-                } else if fitted {
-                    occupied
-                } else {
-                    5
-                },
-                |cols| {
-                    for (j, ui) in cols.iter_mut().enumerate() {
-                        let i = if compact {
-                            self.lane
-                        } else if fitted {
-                            let Some(index) = used.next() else { break };
-                            index
-                        } else {
-                            j
-                        };
-                        let lane = &self.board.lanes[i];
-                        if !compact {
-                            heading(ui, i, lane.len(), TITLES[i]);
-                        }
-                        if lane.is_empty() {
-                            ui.add_space(1.);
-                            if i == 0 && total == 0 && self.connected && !self.native {
-                                ui.label("Create a task to open the board.");
-                            } else if i == 0 && !self.filter.is_empty() {
-                                ui.colored_label(p.quiet, "No matches");
-                            } else {
-                                let r = design::block(ui, 65.);
-                                let g = ui.painter();
-                                g.rect_stroke(
-                                    r.shrink(2.),
-                                    11.,
-                                    (1., p.line),
-                                    egui::StrokeKind::Inside,
-                                );
-                                design::center(
-                                    g,
-                                    r.center().x,
-                                    r.center().y,
-                                    "No tasks",
-                                    egui::FontId::proportional(13.),
-                                    p.quiet,
-                                );
-                            }
-                            continue;
-                        }
-                        ScrollArea::vertical()
-                            .id_salt(("lane", i))
-                            .auto_shrink([false, false])
-                            .show_rows(ui, 163., lane.len(), |ui, range| {
-                                for n in range {
-                                    let c = &lane[n];
-                                    if task_row(
-                                        ui,
-                                        c,
-                                        self.selected == c.id(),
-                                        p,
-                                        false,
-                                        &self.crew,
-                                    ) {
-                                        clicked = Some(c.id().to_owned());
-                                    }
-                                }
-                            });
+            let height = ui.available_height();
+            let mut create = false;
+            let can_create = self.available();
+            ui.columns(if compact { 1 } else { 5 }, |cols| {
+                for (j, cell) in cols.iter_mut().enumerate() {
+                    let i = if compact { self.lane } else { j };
+                    let lane = &self.board.lanes[i];
+                    let zone = egui::Rect::from_min_size(
+                        cell.cursor().min,
+                        Vec2::new(cell.available_width(), height.max(1.)),
+                    );
+                    cell.set_clip_rect(cell.clip_rect().intersect(zone));
+                    cell.set_max_height(height.max(1.));
+                    let hit = cell.interact(zone, cell.id().with(("drop", i)), Sense::hover());
+                    let over = hit.dnd_hover_payload::<String>().is_some();
+                    if let Some(id) = hit.dnd_release_payload::<String>() {
+                        dropped = Some((id.to_string(), i));
                     }
-                },
-            );
+                    let g = cell.painter();
+                    g.rect_filled(
+                        zone,
+                        10.,
+                        if over {
+                            design::alpha(p.stages[i], 36)
+                        } else {
+                            design::alpha(p.ink, if p.light { 10 } else { 6 })
+                        },
+                    );
+                    if over {
+                        g.rect_stroke(zone, 10., (1., p.stages[i]), egui::StrokeKind::Inside);
+                    }
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(cell, |ui| {
+                            ui.set_width(ui.available_width());
+                            if !compact {
+                                heading(ui, i, lane.len(), TITLES[i]);
+                            }
+                            if i == 4 && !items(&self.settings, "archived_tasks").is_empty() {
+                                ui.menu_button("Archived", |ui| {
+                                    ScrollArea::vertical().show(ui, |ui| {
+                                        for task in items(&self.settings, "archived_tasks") {
+                                            if ui
+                                                .button(format!(
+                                                    "Restore   {}",
+                                                    field(task, "title")
+                                                ))
+                                                .clicked()
+                                            {
+                                                restore_card = Some(task["id"].clone());
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            if i == 4 && !lane.is_empty() {
+                                let name = if self.show_done {
+                                    "Collapse"
+                                } else {
+                                    "Show completed"
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(name).clicked() {
+                                        self.show_done = !self.show_done;
+                                    }
+                                });
+                                if !self.show_done {
+                                    return;
+                                }
+                            }
+                            if lane.is_empty() {
+                                if i == 0 && self.filter.is_empty() {
+                                    if ui
+                                        .add_enabled(
+                                            can_create,
+                                            Button::new("+  Add task")
+                                                .min_size(Vec2::new(ui.available_width(), 42.)),
+                                        )
+                                        .clicked()
+                                    {
+                                        create = true;
+                                    }
+                                } else if !self.filter.is_empty() {
+                                    ui.weak("No matches");
+                                }
+                                return;
+                            }
+                            ScrollArea::vertical()
+                                .id_salt(("lane", i))
+                                .max_height((zone.bottom() - ui.cursor().top() - 4.).max(1.))
+                                .auto_shrink([false, false])
+                                .show_viewport(ui, |ui, view| {
+                                    let gap = ui.spacing().item_spacing.y;
+                                    let top = ui.cursor().min;
+                                    let width = ui.available_width();
+                                    let mut y = 0.;
+                                    for c in lane {
+                                        let h = card_height(c, false);
+                                        let target =
+                                            follow.as_ref().is_some_and(|(id, _)| id == c.id());
+                                        if target || y + h >= view.top() && y <= view.bottom() {
+                                            let rect = egui::Rect::from_min_size(
+                                                top + Vec2::new(0., y),
+                                                Vec2::new(width, h),
+                                            );
+                                            if target {
+                                                ui.scroll_to_rect(rect, Some(Align::Center));
+                                            }
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new().max_rect(rect),
+                                                |ui| {
+                                                    if task_row(
+                                                        ui,
+                                                        c,
+                                                        self.selected == c.id(),
+                                                        p,
+                                                        false,
+                                                        &self.crew,
+                                                    ) {
+                                                        clicked = Some(c.id().to_owned());
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        y += h + gap;
+                                    }
+                                    ui.set_min_height(y);
+                                });
+                        });
+                }
+            });
+            if create {
+                self.new_task();
+            }
+        }
+        if let Some(id) = restore_card {
+            self.control("restore_card", "", json!({"task_id":id}));
         }
         if let Some(id) = clicked {
-            self.select(&id);
+            self.open_task(&id, 4);
+        }
+        if let Some((id, i)) = dropped
+            && let Some(c) = self.board.all.get(&id).cloned()
+            && c.lane != i
+        {
+            self.lane = i;
+            if self.native
+                && c.data["edit"].is_null()
+                && self.note.is_empty()
+                && c.data["job"]["state"] != "running"
+            {
+                self.control("move_card", "", json!({"task_id":id,"status":LANES[i]}));
+            } else if c.lane == 4
+                || c.lane == 3 && !(i == 4 && c.data["approved"].is_string())
+                || i == 3
+                || i == 4 && !c.data["approved"].is_string()
+                || i == 1 && c.owner().is_empty()
+                || !self.note.is_empty()
+            {
+                self.open_task(&id, 4);
+            } else {
+                self.change(json!({"action":"update","task_id":id,"status":LANES[i],"update":format!("Moved to {}",TITLES[i])}));
+            }
         }
     }
 
@@ -627,11 +719,26 @@ impl Studio {
             }
             if !field(t,"execution_state").is_empty(){ui.label(field(t,"execution_state").replace('_'," "));}
             let recorded=!items(&self.inspected,"turns").is_empty();
-            if recorded && self.tab==4 && ui.button("View run details").clicked(){self.tab=6;}
+if self.tab==4 && ui.button(if recorded{"View run"}else{"Activity"}).clicked(){self.tab=6;}
+if self.native{
+    if let Some(draft)=t["job"]["draft"].as_str(){ui.colored_label(p.focus,draft);}
+    if let Some(warning)=t["job"]["scope_warning"].as_str(){ui.colored_label(p.stages[2],warning);}
+    if let Some(state)=t["job"]["state"].as_str(){
+        ui.horizontal_wrapped(|ui|{
+            if matches!(state,"running"|"queued"){
+                if text_button(ui,"Pause task",false,p,self.available()){self.control("pause_task","",json!({"task_id":c.id()}));}
+            }else{
+                if text_button(ui,if state=="interrupted"{"Resume"}else{"Retry"},true,p,self.available()){self.control("retry","",json!({"task_id":c.id(),"run":true}));}
+                if text_button(ui,"Cancel run",false,p,self.available()){self.control("drop_job","",json!({"task_id":c.id()}));}
+            }
+        });
+    }
+    self.exception(ui,p,c.id());
+}
             let expanded_review=self.native&&c.lane==3&&c.owner()!="team"&&ui.ctx().content_rect().width()>=1030.;
             let brief=field(t,"details");
             if !brief.is_empty(){
-                ui.strong("What the team was asked to do");
+                ui.strong("Brief");
                 if let Some((index,_))=brief.char_indices().nth(170){
                     let head=&brief[..index];
                     ui.label(format!("{}…",&brief[..head.rfind(char::is_whitespace).unwrap_or(index)]));
@@ -654,14 +761,7 @@ impl Studio {
             ui.separator();
             let active_team=(!self.hosted||self.native) && c.lane==1 && c.owner()=="team";
             if (!self.hosted||self.native) && (active_team || (matches!(c.lane,0|2) && (c.owner().is_empty()||c.owner()=="team") && field(t,"recipient").is_empty())) {
-                ui.add_space(4.);
-                Frame::new().fill(p.base).corner_radius(8).inner_margin(12).show(ui,|ui|{
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui|{
-                        for k in design::IDS{handoff::emblem(ui,p,&self.crew,k,32.);}
-                        ui.label(design::title("Team run",16.));
-                    });
-                    ui.small("Astra 6.3   /   Neon 4   /   Opus 5.5");
+egui::CollapsingHeader::new(if active_team{"Team run"}else{"Team options"}).default_open(active_team).show(ui,|ui|{
                     if active_team {
                         if self.team["id"]==c.id(){
                             ui.label(field(&self.team,"phase"));
@@ -680,8 +780,7 @@ impl Studio {
                         let ready=self.available() && self.team.is_null() && self.note.is_empty() && !self.board.paused;
                         let entry=if self.native{V::Null}else{self.attach_note(ui,p)};
                         if let Some(project)=&mut self.lab_project {
-                            ui.label("Rust lab  ·  Six turns at High in a paired Windows VM");
-                            ui.small("Shares this brief, solution.rs, cases.json and test feedback. Compiles Rust to Wasm here. Keeps holdout.json private. Writes a separate candidate for review.");
+ui.label("Paired Rust lab");
                             if let Some(base) = std::env::var_os("LOCALAPPDATA") {
                                 ui.monospace(crate::data_root(base).join("Labs").display().to_string());
                             }
@@ -695,11 +794,10 @@ impl Studio {
                                 if ui.button("Discussion only").clicked(){self.lab_project=None;}
                             });
                         }else if self.native{
-                            ui.small("Six turns in a paired Rust lab use this brief and lab files. Project pins stay out of lab runs.");
+
                             if text_button(ui,"Rust lab",false,p,ready&&self.runtime["link"]["used"].is_null()){self.lab_project=Some(String::new());}
                         }else{
-                            ui.label("Share the title, details and next action with the team. You review the result.");
-                            ui.small("Discussion  ·  4–6 turns on this computer or a paired host.");
+
                             ui.add_space(4.);
                             ui.horizontal_wrapped(|ui|{
                                 for (label,paired) in [("Run team",false),("Pair worker",true)]{
@@ -717,11 +815,28 @@ impl Studio {
             }
             if self.native && t["edit"].is_object() && matches!(c.lane,3|4){
                 ui.strong(field(&t["edit"],"path"));
-                ui.small("Compare the exact files and inspect the peer review before creating a branch.");
+
                 if text_button(ui,"Inspect file change",true,p,self.available() && !self.files.dirty()){
                     self.change(json!({"action":"files","op":"review","task_id":c.id()}));
                 }
                 return;
+            }
+            if self.native && !active_team && t["edit"].is_null() && self.note.is_empty() && t["job"]["state"]!="running"{
+                ui.horizontal_wrapped(|ui|{
+                    if c.lane==4{
+                        if ui.button("Reopen").clicked(){self.control("move_card","",json!({"task_id":c.id(),"status":"open"}));}
+                        if ui.button("Archive").clicked(){self.control("archive_card","",json!({"task_id":c.id()}));}
+                    }else{
+                        ui.menu_button("Move to",|ui|{
+                            for (i,stage) in TITLES.iter().enumerate(){
+                                if i!=c.lane && ui.button(*stage).clicked(){
+                                    self.control("move_card","",json!({"task_id":c.id(),"status":LANES[i]}));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
             }
             if c.lane!=4 && !active_team{
                 let reviewing=(!self.hosted||self.native) && c.lane==3;
@@ -730,14 +845,14 @@ impl Studio {
                     ui.strong("Submitted evidence");
                     if let Some(body)=t["evidence"].as_str(){
                         if expanded_review{
-                            ui.label("Check the deliverable and the review in the main pane. Record your decision here.");
+
                             ui.small(format!("Submission   {}",field(t,"submitted").chars().take(12).collect::<String>()));
                         }else if recorded{
-                            ui.small("Review the checks in the lab report. You can open the complete submission below.");
+
                             ui.collapsing("Full submission",|ui|ui.label(body));
                         }else{ui.label(body);}
                     }
-                    else{ui.colored_label(p.stages[2],"The original evidence is missing or changed. Review is unavailable.");}
+                    else if t["submitted"].is_null(){ui.label("Manual review");}else{ui.colored_label(p.stages[2],"The original evidence is missing or changed. Review is unavailable.");}
                     ui.separator();
                 }
                 let current_digest=if reviewing {field(t,"submitted")} else {""};
@@ -748,9 +863,12 @@ impl Studio {
                 let caption = ui.strong(if reviewing && !t["approved"].is_string() {"Review decision"} else {"Task note"});
                 ui.add_enabled(active||stale,TextEdit::multiline(&mut self.note).hint_text(if reviewing{"Explain your decision or describe the change you need"}else{"Add a note or record evidence"}).desired_rows(3).desired_width(f32::INFINITY)).labelled_by(caption.id);
                 let note=!self.note.trim().is_empty();
-                if reviewing && !t["approved"].is_string(){ui.small("Add a note to enable the review buttons.");}
+
                 ui.horizontal_wrapped(|ui|{
                     if note&&ui.small_button("Discard note").clicked(){self.note.clear();return;}
+                    if self.native && t["job"].is_object() && text_button(ui,"Steer",true,p,active&&note){
+                        self.control("steer_task","",json!({"task_id":c.id(),"text":self.note}));return;
+                    }
                     let mut command=None;
                     if self.hosted&&!self.native {
                         if text_button(ui,"Save note",false,p,active&&note){command=Some(json!({"action":"update"}));}
@@ -793,8 +911,12 @@ impl Studio {
                 if self.hosted && !reviewing && c.owner()!="team" {
                     self.assignment(ui,p,t);
                     if self.native && c.lane != 2 && !c.owner().is_empty() && t["job"].is_null() {
-                        ui.horizontal_wrapped(|ui|{ for (k,direct) in [("Delegate and review",false),("Ask once",true)] {
-                            if text_button(ui,k,!direct,p,active&&!note){ self.change(json!({"action":"update","start":true,"direct":direct,"task_id":c.id()})); }
+                        ui.horizontal_wrapped(|ui|{
+                            if let Some(path)=self.settings["repository"].as_str().filter(|s|!s.is_empty()) && text_button(ui,"Run in project",true,p,active&&!note){
+                                self.change(json!({"action":"update","start":true,"task_id":c.id(),"folder":path,"run":true}));
+                            }
+                            for (k,direct) in [("Delegate and review",false),("Ask once",true)] {
+                            if text_button(ui,k,!direct,p,active&&!note){ self.change(json!({"action":"update","start":true,"run":true,"direct":direct,"task_id":c.id()})); }
                         }});
                     }
                 }
@@ -824,20 +946,7 @@ impl Studio {
         let active = self.available() && self.modal_project == self.board.project;
         let mut open = true;
         egui::Window::new("New task").title_bar(false).collapsible(false).resizable(true).default_width(512.).max_height((ctx.content_rect().height()-70.).max(180.)).vscroll(true).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
-            use design::{block,label,bold,glow,portrait};
-            let r=block(ui,82.);
-            let g=ui.painter().with_clip_rect(r);
-            g.rect_filled(r,12.,p.base);
-            label(&g,r.left()+18.,r.top()+27.,"New task",bold(23.),p.ink);
-            label(&g,r.left()+18.,r.top()+56.,"Define a result and its first step",egui::FontId::proportional(14.),p.quiet);
-            if r.width()>388. {
-                for i in [0,2,1]{
-                    let point=r.right_center()+egui::vec2(-93.+(i as f32-1.)*49.,if i==1{-5.}else{6.});
-                    glow(&g,point,54.,p.crew(i),55);
-                    portrait(&g,self.cast.frame(0),point,62.,i);
-                }
-            }
-            ui.add_space(8.);
+ui.label(design::title("New task",22.));
             ui.add_enabled_ui(active,|ui|{
                 let starts=[("Blank",""),("Research","State a testable claim, find contrary evidence and cite primary sources."),("Development","Reproduce the issue, implement the change and report the tests."),("Creative","Sketch two directions, compare tradeoffs and develop the stronger one.")];
                 let standard=starts.iter().any(|(_,s)|*s==self.draft.step);
@@ -849,7 +958,15 @@ impl Studio {
                 line(ui,"Title",&mut self.draft.title,"A concrete deliverable");
                 let details=ui.label("Details");
                 ui.add(TextEdit::multiline(&mut self.draft.details).desired_rows(4).desired_width(f32::INFINITY).hint_text("Describe the goal and the evidence you want back.")).labelled_by(details.id);
-                line(ui,"Owner",&mut self.draft.owner,if self.hosted{"Optional handle"}else{"Leave empty to run a team or claim later"});
+                if self.native{
+ui.horizontal_wrapped(|ui|{
+    ui.label("Owner");
+    ui.selectable_value(&mut self.draft.owner,String::new(),"Unassigned");
+    for (key,m) in self.runtime["agents"].as_object().into_iter().flatten(){
+        if m["archived"]!=true{ui.selectable_value(&mut self.draft.owner,key.clone(),key);}
+    }
+});
+}else{line(ui,"Owner",&mut self.draft.owner,"Optional handle");}
                 line(ui,"Next action",&mut self.draft.step,"First step");
                 ui.horizontal_wrapped(|ui|{
                     ui.label("Priority");
@@ -857,7 +974,7 @@ impl Studio {
                     for level in 1..=5{
                         ui.selectable_value(value,level,format!("P{level}"));
                     }
-                    ui.small("P1 is highest");
+
                 });
                 ui.collapsing("Files and prerequisites",|ui|{
                     if self.native{line(ui,"Areas",&mut self.draft.area,"Research, UX, Runtime");}
@@ -867,14 +984,19 @@ impl Studio {
             });
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}
             ui.horizontal(|ui|{
-                if text_button(ui,"Create task",true,p,active&&!self.draft.title.trim().is_empty()){
+                let ready=active&&!self.draft.title.trim().is_empty();
+                let run=self.native&&!self.draft.owner.is_empty()&&text_button(ui,"Create and run",true,p,ready);
+                if text_button(ui,"Create task",self.draft.owner.is_empty()||!self.native,p,ready)||run{
                     let d=&self.draft;
-                    self.change(json!({"action":"create","title":d.title,"owner":d.owner,"details":d.details,
+                    self.change(json!({"action":"create","start":run,"run":run,"folder":self.settings["repository"].as_str().filter(|s|run && !s.is_empty()),"title":d.title,"owner":d.owner,"details":d.details,
                         "priority":d.priority.unwrap_or(3),"labels":split(&d.area),"paths":split(&d.paths),"depends_on":split(&d.depends),"next_action":d.step}));
                 }
                 if ui.add_enabled(!self.pending,Button::new("Discard")).clicked(){open=false;}
             });
         });
+        if !self.pending && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.creating = false;
+        }
         if !open {
             self.creating = false;
             self.draft = Draft::default();

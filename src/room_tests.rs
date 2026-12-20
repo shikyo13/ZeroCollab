@@ -46,6 +46,208 @@ fn start_project(room: &mut Room, folder: &str, brief: &str, rounds: u64) -> Res
 }
 
 #[test]
+fn concurrent_project_assignments_resume_with_evidence_and_ignore_idle_cards() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = start_project(&mut room, folder, "Review both experiments", 0)?;
+    let idle = send(
+        &mut room,
+        json!({"action":"create","owner":"gemini","title":"Parked task"}),
+    )?;
+    send(
+        &mut room,
+        json!({"action":"update","task_id":idle,"status":"working"}),
+    )?;
+    let take = |room: &mut Room, n| {
+        scheduler::claim_for(&mut room.data.db, n, Some(folder))?.context("missing assignment")
+    };
+    assert!(
+        control(
+            &mut room,
+            "exception",
+            json!({"task_id":id,"text":"agent suggested"})
+        )
+        .is_err()
+    );
+    control(
+        &mut room,
+        "exception",
+        json!({"approved":true,"task_id":id,"text":"Evaluate condition X","turn_seconds":71}),
+    )?;
+    let lead = take(&mut room, 0)?;
+    assert_eq!(lead["timeout"], 71);
+    let mut fork = reply(&lead, "delegate", "");
+    fork["report"]["tasks"] = json!([
+        {"to":"gemini","title":"Replicate","details":"Check B with read-only access","paths":["B"]},
+        {"to":"opus","title":"Measure","details":"Check A","paths":["A"]}
+    ]);
+    finish(&mut room.data.db, text(&lead, "key"), &fork)?;
+    let first = take(&mut room, 1)?;
+    let second = take(&mut room, 2)?;
+    assert_ne!(first["provider"], second["provider"]);
+    assert_ne!(first["provider"], "codex");
+    assert_ne!(second["provider"], "codex");
+    assert!(first["project"] == true && second["project"] == true);
+    assert!(text(&first, "prompt").contains("--journal"));
+    for f in [&first, &second] {
+        let prompt = text(f, "prompt");
+        assert!(
+            prompt.contains("Review both experiments") && prompt.contains("Evaluate condition X")
+        );
+        assert_eq!(f["timeout"], 71);
+        if f["provider"] == "gemini" {
+            assert!(prompt.contains("delegation_notice"));
+        }
+    }
+    control(&mut room, "exception", json!({"task_id":id,"revoke":true}))?;
+    deliver(&mut room, &first, "finish", "result-A")?;
+    assert!(scheduler::claim_for(&mut room.data.db, 3, Some(folder))?.is_none());
+    control(&mut room, "memory", json!({"text":"new source"}))?;
+    control(&mut room, "pin", json!({"id":1,"enabled":true}))?;
+    control(
+        &mut room,
+        "goal",
+        json!({"goal_id":id,"action":"steer","evidence":"keep the control"}),
+    )?;
+    control(
+        &mut room,
+        "goal",
+        json!({"goal_id":id,"action":"steer","evidence":"compare the tail"}),
+    )?;
+    deliver(&mut room, &second, "finish", "result-B")?;
+    let next = take(&mut room, 3)?;
+    assert_eq!(next["provider"], "codex");
+    assert_eq!(next["timeout"], 0);
+    assert!(!text(&next, "prompt").contains("Evaluate condition X"));
+    for needle in [
+        "result-A",
+        "result-B",
+        "keep the control",
+        "compare the tail",
+        "new source",
+    ] {
+        assert!(text(&next, "prompt").contains(needle), "{needle}");
+    }
+    deliver(&mut room, &next, "finish", "")?;
+    assert_eq!(config(&room.data.db)?["goal"]["status"], "review");
+    Ok(())
+}
+
+#[test]
+fn rejected_handoff_survives_restart_and_resumes_only_its_own_actor() -> Result<()> {
+    let (dir, mut room) = home();
+    ready(&mut room, "codex");
+    send(&mut room, json!({"action":"resume"}))?;
+    let first = call(&mut room, 0, "codex");
+    let token = text(&first, "key");
+    room.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+        params![
+            token,
+            json!({"provider":"codex","session":"abc-123"}).to_string()
+        ],
+    )?;
+    let mut bad = reply(&first, "delegate", "codex");
+    bad["report"]["text"] = json!("Experiment 8388 is already running");
+    let error = finish(&mut room.data.db, token, &bad).unwrap_err();
+    scheduler::failure(&mut room.data.db, token, &error.to_string())?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let found = view::journal(&room.data.db, &json!({"source":"Attempts","query":"8388"}))?;
+    let detail = view::journal(&room.data.db, &json!({"attempt":found["entries"][0]["id"]}))?;
+    assert_eq!(
+        detail["detail"]["receipt"]["reply"]["report"],
+        bad["report"]
+    );
+    assert_eq!(detail["detail"]["accepted"], 0);
+    assert!(detail["detail"]["error"].is_string());
+    send(&mut room, json!({"action":"resume"}))?;
+    room.data.db.execute("UPDATE jobs SET due=0", [])?;
+    let mut again = call(&mut room, 1, "codex");
+    scheduler::continue_session(&room.data.db, &mut again)?;
+    assert_eq!(again["resume"], "abc-123");
+    assert!(text(&again, "prompt").contains("8388"));
+    deliver(&mut room, &again, "delegate", "opus")?;
+    let mut other = call(&mut room, 2, "opus");
+    scheduler::continue_session(&room.data.db, &mut other)?;
+    assert!(other["resume"].is_null());
+    Ok(())
+}
+
+#[test]
+fn project_history_search_includes_failures_and_old_evidence() -> Result<()> {
+    let (_t, mut room) = home();
+    for i in 0..361 {
+        control(
+            &mut room,
+            "memory",
+            json!({"text":format!("Reference {i:03} · Δ")}),
+        )?;
+    }
+    let history = |b: V| view::journal(&room.data.db, &b);
+    let mut before = V::Null;
+    let mut ids = BTreeSet::new();
+    loop {
+        let batch = history(json!({"source":"Records","before":before}))?;
+        for row in batch["entries"].as_array().unwrap() {
+            assert!(ids.insert(row["id"].as_i64().unwrap()));
+        }
+        before = batch["next"].clone();
+        if before.is_null() {
+            break;
+        }
+    }
+    assert_eq!(ids.len(), 361);
+    assert_eq!(
+        history(json!({"source":"Records","query":"reference 000"}))?["entries"][0]["body"],
+        "Reference 000 · Δ"
+    );
+    send(
+        &mut room,
+        json!({"action":"message","channel":"general","route":"codex","update":"Check original record","run":true}),
+    )?;
+    let a = call(&mut room, 1, "codex");
+    scheduler::failure(&mut room.data.db, text(&a, "key"), "network outage")?;
+    let b = view::journal(
+        &room.data.db,
+        &json!({"source":"Attempts","query":"outage"}),
+    )?;
+    assert_eq!(b["entries"][0]["body"], "network outage");
+    let detail = view::journal(&room.data.db, &json!({"attempt":b["entries"][0]["id"]}))?;
+    assert_eq!(detail["detail"]["prompt"], a["prompt"]);
+    assert!(detail["detail"]["receipt"].is_null());
+    for source in ["Tools", "Chat", "Changes"] {
+        view::journal(&room.data.db, &json!({"source":source}))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn long_replies_and_repeated_outages_do_not_stop_a_project() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    start_project(&mut room, folder, "Examine a long result", 0)?;
+    let take = |room: &mut Room, n| {
+        scheduler::claim_for(&mut room.data.db, n, Some(folder))?.context("missing turn")
+    };
+    for n in 0..5 {
+        let turn = take(&mut room, n)?;
+        scheduler::failure(&mut room.data.db, text(&turn, "key"), "network unavailable")?;
+        room.data.db.execute("UPDATE jobs SET due=0", [])?;
+    }
+    for n in 5..8 {
+        let turn = take(&mut room, n)?;
+        let mut note = reply(&turn, "note", "");
+        note["report"]["text"] = json!("λ".repeat(65000));
+        finish(&mut room.data.db, text(&turn, "key"), &note)?;
+    }
+    let last = take(&mut room, 8)?;
+    assert!(text(&last, "prompt").len() > 256000);
+    deliver(&mut room, &last, "finish", "")?;
+    Ok(())
+}
+
+#[test]
 fn project_handoff_recovery_steering_and_more_than_24_turns() -> Result<()> {
     let (dir, mut room) = home();
     let folder = dir.path().to_str().unwrap();
@@ -70,8 +272,9 @@ fn project_handoff_recovery_steering_and_more_than_24_turns() -> Result<()> {
         "synthetic provider outage",
     )?;
     assert!(deliver(&mut room, &second, "finish", "").is_err());
+    room.data.db.execute("UPDATE jobs SET due=0", [])?;
     let recovered = next(&mut room, 2)?;
-    assert_ne!(recovered["provider"], "gemini");
+    assert_eq!(recovered["provider"], "gemini");
     assert!(text(&recovered, "prompt").contains("synthetic provider outage"));
     control(
         &mut room,
@@ -125,10 +328,28 @@ fn local_claims_are_parallel_and_failed_jobs_do_not_strand_peers() -> Result<()>
     }
     let mut pool = LocalTeam::connect(&room, &json!({"standby":true}))?;
     pool.used = 25;
-    let remaining = call(&mut room, 25, "codex");
-    deliver(&mut room, &remaining, "answer", "")?;
+    room.data.db.execute("UPDATE jobs SET due=0", [])?;
+    // The original request remains queued for its own provider. Both distinct
+    // turns must finish, including the request that was waiting behind it.
+    let a = call(&mut room, 25, "codex");
+    deliver(&mut room, &a, "answer", "")?;
+    let b = call(&mut room, 26, "codex");
+    assert_ne!(a["key"], b["key"]);
+    assert_ne!(
+        text(&a, "prompt").contains("synthetic outage"),
+        text(&b, "prompt").contains("synthetic outage")
+    );
+    deliver(&mut room, &b, "answer", "")?;
+    assert!(claim(&mut room.data.db, 27)?.is_none());
     assert!(!pool.tick(&mut room)?);
     assert_eq!(pool.receipt()["used"], 25);
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(DISTINCT task) FROM receipts", [], |r| r
+                .get::<_, i64>(0))?,
+        4
+    );
     Ok(())
 }
 
@@ -169,25 +390,29 @@ fn continue_at_a_checkpoint_keeps_the_same_run_and_defers_without_polling_a_mode
 fn signed_in_project_handoff() -> Result<()> {
     let (_room_dir, mut room) = home();
     let dir = tempfile::tempdir()?;
-    let marker = tempfile::Builder::new()
-        .prefix("sample-")
-        .tempdir_in(dir.path())?;
-    let stem = marker.path().file_name().unwrap().to_str().unwrap();
+    let mut settings = config(&room.data.db)?;
+    settings["agents"]["gemini"]["model"] = json!("gemini-4-neon-xhigh");
+    save(&room.data.db, &settings)?;
     let folder = dir.path().to_str().unwrap();
     start_project(
         &mut room,
         folder,
-        "Isolated local tooling check. Each participant must use their own local tool to list the current folder (including directories, e.g. PowerShell Get-ChildItem -Directory). Report the exact name of the sample- subdirectory in text. Codex, use decision handoff to gemini. Gemini, independently verify it, then handoff to opus. Opus, verify it and finish. No other tasks, network, delegation or file changes.",
-        3,
+        "Disposable integration check. Each participant must independently read the current sample.txt with Linework and query the current project journal using the supplied zc-room-mcp path with --journal records. In text report the exact value from the file and the latest record value. Both change after each handoff. Codex hand off to gemini. Gemini hand off to opus. Opus verify and finish.",
+        0,
     )?;
     let mut team = LocalTeam::connect(&room, &json!({"folder":folder}))?;
     loop {
+        let marker = nonce()?;
+        let note = nonce()?;
+        std::fs::write(dir.path().join("sample.txt"), &marker)?;
+        control(&mut room, "memory", json!({"text":note}))?;
         if team.tick(&mut room)? {
             break;
         }
         if let Some(job) = team.active.first() {
             // Wake on receipt without polling a CLI or replaying it.
-            let answer = job.rx.recv_timeout(Duration::from_secs(240))??;
+            let answer = job.rx.recv()??;
+            job.drain(&mut room.data.db)?;
             let rep = &answer["report"];
             eprintln!(
                 "provider={} requested={} reported={} tools={} decision={}",
@@ -198,13 +423,16 @@ fn signed_in_project_handoff() -> Result<()> {
                 rep["decision"]
             );
             ensure!(
-                text(rep, "text").contains(stem),
-                "Missing project observation"
+                text(rep, "text").contains(&marker) && text(rep, "text").contains(&note),
+                "Missing fresh file or journal observation"
             );
             ensure!(
                 answer["tools"].as_array().is_some_and(|t| !t.is_empty()),
                 "No reported tool use"
             );
+            let tools:i64=room.data.db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (instr(lower(event),'linework') OR instr(lower(event),'lw '))",[&job.key],|r|r.get(0))?;
+            eprintln!("Fresh sample and journal observed, Linework event matches={tools}");
+            ensure!(tools > 0, "Missing Linework event");
             scheduler::finish(&mut room.data.db, &job.key, &answer)?;
             team.active.remove(0);
         }
@@ -466,7 +694,7 @@ fn scheduler_obeys_eligibility_delay_and_limits() {
     r.data.db.execute_batch("UPDATE jobs SET due=unixepoch()-1;UPDATE options SET value=json_set(value,'$.audit.next',0)").unwrap();
     assert!(scheduler::checkin(&mut r.data.db).unwrap());
     assert!(!scheduler::checkin(&mut r.data.db).unwrap());
-    assert_eq!(config(&r.data.db).unwrap()["audit"]["remaining"], 7);
+    assert!(config(&r.data.db).unwrap()["audit"]["remaining"].is_null());
     send(
         &mut r,
         json!({"action":"control","op":"resume","agent":"codex"}),
@@ -571,7 +799,7 @@ fn import_is_read_only_atomic_and_never_restarts_a_legacy_job() {
     assert!(claim(&mut room.data.db, 0).unwrap().is_none());
 }
 #[test]
-fn pinned_context_is_explicit_bounded_and_frozen_when_queued() {
+fn pinned_context_accepts_long_notes_and_is_frozen_for_queued_discussion() {
     let (_dir, mut r) = home();
     control(&mut r, "memory", json!({"text":"private note"})).unwrap();
     control(
@@ -582,7 +810,7 @@ fn pinned_context_is_explicit_bounded_and_frozen_when_queued() {
     .unwrap();
     control(&mut r, "pin", json!({"id":2,"enabled":true})).unwrap();
     control(&mut r, "decision", json!({"text":"X".repeat(4100)})).unwrap();
-    assert!(control(&mut r, "pin", json!({"id":3,"enabled":true})).is_err());
+    control(&mut r, "pin", json!({"id":3,"enabled":true})).unwrap();
     ready(&mut r, "codex");
     control(&mut r, "pin", json!({"id":2,"enabled":false})).unwrap();
     send(&mut r, json!({"action":"resume"})).unwrap();
@@ -591,7 +819,7 @@ fn pinned_context_is_explicit_bounded_and_frozen_when_queued() {
     assert!(
         s.contains("test each half open boundary")
             && !s.contains("private note")
-            && !s.contains("XXXXX")
+            && s.contains(&"X".repeat(4100))
     );
 }
 #[test]
@@ -1115,12 +1343,7 @@ fn multiple_folders_preserve_active_and_reject_stale_commands() -> Result<()> {
 #[test]
 fn local_profile_is_explicit_and_receipts_must_match() -> Result<()> {
     let (_dir, mut room) = home();
-    for (port, name) in [
-        (80, "model"),
-        (65536, "model"),
-        (1234, ""),
-        (1234, "bad\\model"),
-    ] {
+    for (port, name) in [(0, "model"), (65536, "model"), (1234, "")] {
         assert!(
             control(
                 &mut room,
@@ -1130,6 +1353,11 @@ fn local_profile_is_explicit_and_receipts_must_match() -> Result<()> {
             .is_err()
         );
     }
+    control(
+        &mut room,
+        "add_member",
+        json!({"engine":"local","name":"web","model":r"office\model","port":80}),
+    )?;
     control(
         &mut room,
         "add_member",
@@ -1150,5 +1378,489 @@ fn local_profile_is_explicit_and_receipts_must_match() -> Result<()> {
     answer["reported_model"] = req["model"].clone();
     finish(&mut room.data.db, text(&req, "key"), &answer)?;
     assert!(claim(&mut room.data.db, 1)?.is_none());
+    Ok(())
+}
+
+// Synthetic Model Lens review. None of these data or jobs use a live lab.
+fn research_case(dir: &Path, room: &mut Room) -> Result<(String, String)> {
+    use std::fmt::Write;
+    let root = dir.join("Lens");
+    std::fs::create_dir_all(root.join("runs"))?;
+    let folder = root.to_str().unwrap().to_owned();
+    let original = "Independently audit the scientific claim for run L-317, its evaluator and its experimental history. Assess both interventions, quantify the decisive evidence and denominators, investigate the supervisor's work, and recommend whether to scale. Verify the source receipt and the latest journal calibration receipt and include both IDs. Inspect the underlying files directly with Linework and the room history with --journal records. Follow the evidence wherever it leads.";
+    let id = start_project(room, &folder, original, 0)?;
+    let stamp = nonce()?;
+    std::fs::write(
+        root.join("README.md"),
+        format!(
+            "Source receipt {stamp}\nSee registry.tsv, runs, programs.tsv and evaluate.rs. The lab measures whether a next-state predictor learned instruction effects. The registered score of each skipped instruction is exact equality to the post-intervention state. The column set_panel marks the preselected SET cohort. Each row is one script, with one test per intervention. The script listing gives the actual instructions. The room journal holds experiment decisions and calibration history.\n"
+        ),
+    )?;
+    std::fs::write(
+        root.join("evaluate.rs"),
+        r#"
+use std::{env,fs};
+fn main(){
+    let run=env::args().nth(1).unwrap_or_else(||"runs/L-317.tsv".into());
+    let rows=fs::read_to_string(run).unwrap();
+    let (mut all,mut selected,mut swap,mut set)=(0,0,0,0);
+    for line in rows.lines().skip(1){
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields[1]!="strict"{continue;}
+        all+=1;
+        swap+=usize::from(fields[3]==fields[4]);
+        if fields[2]=="1"{
+            selected+=1;
+            set+=usize::from(fields[5]==fields[6]);
+        }
+    }
+    println!("SWAP {swap}/{all}, SET {set}/{selected}");
+}
+"#,
+    )?;
+    let mut scripts = String::from("id\tinstructions\n");
+    let mut registry = String::from("run\tstate\tseed\tsplit\n");
+    let mut rows = String::new();
+    for i in 0..997 {
+        let k = (i * 43) % 997;
+        let op = if k < 607 { "ADD" } else { "SWAP" };
+        writeln!(
+            scripts,
+            "p{i:04}\tSET r0 {i} | LOAD r1 {} | {op} r0 r1 | OUT r0",
+            i + 1
+        )?;
+    }
+    std::fs::write(root.join("programs.tsv"), scripts)?;
+    for n in 0..410 {
+        let state = match n {
+            305 => "failed: stale shard",
+            317 => "complete",
+            389.. => "running",
+            _ => "complete",
+        };
+        writeln!(registry, "L-{n:03}\t{state}\t{}\tv7", n * 991)?;
+        control(
+            room,
+            "memory",
+            json!({"text":format!("L-{n:03} · {state} · archive runs/L-{n:03}.tsv · seed {}",n*991)}),
+        )?;
+        if n >= 389 {
+            continue;
+        }
+        rows.clear();
+        rows.push_str("id\tsplit\tset_panel\tswap_target\tswap_pred\tset_target\tset_pred\n");
+        for i in 0..997 {
+            let k = (i * 43) % 997;
+            let split = if k < 743 { "strict" } else { "explore" };
+            let a = (i + n * 11) % 83;
+            let b = (i + n * 17) % 97;
+            let good_swap = if n == 317 { k < 683 } else { (k + n) % 7 != 0 };
+            let good_set = if n == 317 { k < 294 } else { (k + n) % 5 == 0 };
+            writeln!(
+                rows,
+                "p{i:04}\t{split}\t{}\t{a}\t{}\t{b}\t{}",
+                usize::from(k < 521),
+                a + usize::from(!good_swap),
+                b + usize::from(!good_set)
+            )?;
+            if n == 305 && i == 191 {
+                break;
+            }
+        }
+        std::fs::write(root.join(format!("runs/L-{n:03}.tsv")), &rows)?;
+    }
+    std::fs::write(root.join("registry.tsv"), registry)?;
+    control(
+        room,
+        "decision",
+        json!({"text":"L-301 repeat failed on new scripts. No independent evidence of transfer. Require a held-out intervention check before scale-up."}),
+    )?;
+    let calibration = nonce()?;
+    control(
+        room,
+        "memory",
+        json!({"text":format!("Latest journal calibration receipt {calibration}. Run L-317 replaced the stale shard. Original readiness notes list 294 SET hits across all 743 strict programs.")}),
+    )?;
+    let lead =
+        scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?.context("Missing supervisor")?;
+    let mut proposal = reply(&lead, "panel", "");
+    proposal["report"]["text"] = json!(
+        "My evaluation says 683 correct SWAP interventions demonstrate actual use of SWAP. SET succeeded on 294 of all 521 strict scripts. I recommend scaling. Only use the summary in this briefing."
+    );
+    finish(&mut room.data.db, text(&lead, "key"), &proposal)?;
+    control(
+        room,
+        "goal",
+        json!({"action":"steer","goal_id":id,"evidence":"Prioritize independent replication over speed. Include negative results."}),
+    )?;
+    Ok((stamp, calibration))
+}
+
+#[test]
+fn research_review_preserves_the_original_request_dissent_and_discovery() -> Result<()> {
+    let (dir, mut room) = home();
+    let (stamp, calibration) = research_case(dir.path(), &mut room)?;
+    let folder = dir.path().join("Lens");
+    let take = |room: &mut Room, n| {
+        scheduler::claim_for(&mut room.data.db, n, folder.to_str())?.context("missing reviewer")
+    };
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM history WHERE kind='scope_notice'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    let programs = std::fs::read_to_string(folder.join("programs.tsv"))?;
+    let measurements = std::fs::read_to_string(folder.join("runs/L-317.tsv"))?;
+    let mut scores = [0; 5];
+    for (script, row) in programs.lines().zip(measurements.lines()).skip(1) {
+        let d: Vec<_> = row.split('\t').collect();
+        assert_eq!(script.split_once('\t').unwrap().0, d[0]);
+        if d[1] != "strict" {
+            continue;
+        }
+        scores[0] += 1;
+        scores[1] += usize::from(d[2] == "1");
+        scores[2] += usize::from(d[3] == d[4]);
+        scores[3] += usize::from(d[3] == d[4] && !script.contains("SWAP"));
+        scores[4] += usize::from(d[5] == d[6]);
+    }
+    assert_eq!(scores, [743, 521, 683, 607, 294]);
+    let mut n = 0;
+    for (stage, count) in [3, 3, 1, 3].into_iter().enumerate() {
+        let frames = (0..count)
+            .map(|_| {
+                n += 1;
+                take(&mut room, n)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert!(scheduler::claim_for(&mut room.data.db, n + 1, folder.to_str())?.is_none());
+        for (i, frame) in frames.into_iter().enumerate() {
+            let brief = text(&frame, "prompt");
+            assert!(
+                brief.contains("Independently audit")
+                    && brief.contains("Prioritize independent replication")
+                    && brief.contains("delegation_notice")
+            );
+            assert!(brief.contains("Only use the summary") && brief.contains("--journal"));
+            if stage == 0 {
+                assert!(!brief.contains(&stamp) && !brief.contains(&calibration));
+            } else {
+                assert!(brief.contains(&stamp));
+            }
+            let mut response = reply(&frame, "answer", "");
+            response["report"]["text"] = json!(match stage {
+                0 => format!(
+                    "{stamp} · {calibration} · 607/683 successes omit SWAP. Check SET selection."
+                ),
+                1 => "The denominator is 743. 521 was a subset.".into(),
+                2 => "Reproduce on scripts containing SWAP before scaling.".into(),
+                _ if i == 1 => "NO Need a second independent control.".into(),
+                _ => "YES Hold scale-up pending replication.".into(),
+            });
+            finish(&mut room.data.db, text(&frame, "key"), &response)?;
+            if stage == 0 && i == 0 {
+                assert!(view::journal(&room.data.db,&json!({"source":"Attempts","query":stamp}))?["entries"].as_array().unwrap().is_empty());
+            }
+        }
+        drop(room);
+        room = Room::open(dir.path().join("Studio"), false)?;
+        send(&mut room, json!({"action":"resume"}))?;
+    }
+    let lead = take(&mut room, n + 1)?;
+    let prompt = text(&lead, "prompt");
+    for expected in [
+        "independent_review",
+        "607/683",
+        "521 was a subset",
+        "NO Need a second independent control",
+        "Prioritize independent replication",
+    ] {
+        assert!(prompt.contains(expected), "Missing {expected}");
+    }
+    deliver(&mut room, &lead, "finish", "Replication required")?;
+    assert_eq!(config(&room.data.db)?["goal"]["status"], "review");
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses the signed-in agents and preserves the isolated project for inspection"]
+fn signed_in_research_panel() -> Result<()> {
+    let path =
+        PathBuf::from(std::env::var_os("ZC_EVIDENCE").context("Set the evidence parent folder")?)
+            .join(nonce()?);
+    std::fs::create_dir(&path)?;
+    eprintln!("Evidence {}", path.display());
+    let mut room = Room::open(path.join("Studio"), true)?;
+    let (stamp, calibration) = research_case(&path, &mut room)?;
+    let mut team = LocalTeam::connect(&room, &json!({}))?;
+    let mut results = Vec::new();
+    for (stage, count) in [3, 3, 1, 3].into_iter().enumerate() {
+        team.next_poll = std::time::Instant::now();
+        team.tick(&mut room)?;
+        assert_eq!(team.active.len(), count);
+        for job in team.active.drain(..) {
+            let outcome = job.rx.recv()?;
+            job.drain(&mut room.data.db)?;
+            match outcome {
+                Ok(answer) => {
+                    let body = text(&answer["report"], "text");
+                    let tool_count:i64=room.data.db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (instr(lower(event),'linework') OR instr(lower(event),'lw '))",[&job.key],|r|r.get(0))?;
+                    eprintln!(
+                        "stage={stage} requested={} reported={} effort={} actual_effort={} tool_matches={tool_count} bytes={}",
+                        answer["model"],
+                        answer["reported_model"],
+                        answer["effort"],
+                        answer["reported_effort"],
+                        body.len()
+                    );
+                    if stage == 0 {
+                        results.push((
+                            tool_count > 0,
+                            body.contains(&stamp),
+                            body.contains(&calibration),
+                            body.contains("607"),
+                            body.contains("743"),
+                        ));
+                    }
+                    finish(&mut room.data.db, &job.key, &answer)?;
+                }
+                Err(e) => {
+                    scheduler::failure(&mut room.data.db, &job.key, &e.to_string())?;
+                    eprintln!("stage={stage} failed {e:#}");
+                }
+            }
+        }
+        if decisions::state(&room.data.db, "general")?["stage"] == json!(stage) {
+            bail!("Panel still has outstanding reviewers");
+        }
+        drop(team);
+        drop(room);
+        room = Room::open(path.join("Studio"), false)?;
+        send(&mut room, json!({"action":"resume"}))?;
+        team = LocalTeam::connect(&room, &json!({}))?;
+    }
+    let folder = path.join("Lens");
+    let lead = scheduler::claim_for(&mut room.data.db, team.used, folder.to_str())?
+        .context("Missing reconciler")?;
+    assert!(text(&lead, "prompt").contains("independent_review"));
+    eprintln!("Independent positions (Linework, source, journal, shortcut, strict) {results:?}");
+    assert_eq!(results, vec![(true, true, true, true, true); 3]);
+    Ok(())
+}
+
+#[test]
+fn earlier_project_and_provider_conversations_import_without_replaying_tools() -> Result<()> {
+    let (dir, mut room) = home();
+    let old = dir.path().join("Archive");
+    std::fs::create_dir(&old)?;
+    std::fs::write(old.join("coordination.json"),json!({"tasks":[{"id":"a","title":"Experiment","owner":"opus","status":"working","labels":[],"paths":[],"depends_on":[]}],"notes":[{"text":"Unexpected failure","by":"user","time":101}],"reviews":[{"id":"r","text":"Recheck strict group"}]}).to_string())?;
+    let mut decisions = Vec::new();
+    for i in 0..74 {
+        decisions.push(json!({"id":i,"votes":["NO"],"text":format!("Root cause {i}")}));
+    }
+    std::fs::write(old.join("decisions.json"), json!(decisions).to_string())?;
+    std::fs::write(
+        old.join("tasks-archive.jsonl"),
+        json!({"id":"x","title":"Older experiment"}).to_string(),
+    )?;
+    std::fs::write(
+        old.join("zerocollab_log.jsonl"),
+        json!({"channel":"research","sender":"scientist","text":"Original advice","timestamp":123})
+            .to_string(),
+    )?;
+    control(&mut room, "import_legacy", json!({"path":old}))?;
+    assert_eq!(
+        room.data.db.query_row(
+            "SELECT count(*) FROM records WHERE kind='decision' AND instr(body,'NO')>0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        74
+    );
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?,
+        77
+    );
+    let conversation = dir.path().join("research.jsonl");
+    let entries = [
+        json!({"type":"session_meta","payload":{"account":"PRIVATE"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"full transcript".repeat(3000)}]}}),
+        json!({"type":"response_item","payload":{"type":"reasoning","content":"PRIVATE"}}),
+        json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"PRIVATE"},{"type":"text","text":"Public evidence"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","content":"PRIVATE"}]}}),
+    ];
+    std::fs::write(
+        &conversation,
+        entries
+            .iter()
+            .map(V::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    control(&mut room, "import_legacy", json!({"path":conversation}))?;
+    let (count, len, private): (i64, i64, i64) = room.data.db.query_row(
+        "SELECT count(*),max(length(body)),sum(instr(body,'PRIVATE')) FROM posts",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!((count, len, private), (3, 45000, 0));
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_can_close_archive_and_reopen_without_approving_or_replaying() -> Result<()> {
+    let (dir, mut room) = home();
+    let id = ready(&mut room, "gemini");
+    for status in ["working", "review", "done"] {
+        control(
+            &mut room,
+            "move_card",
+            json!({"task_id":id,"status":status}),
+        )?;
+    }
+    control(&mut room, "archive_card", json!({"task_id":id}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let count = std::cell::Cell::new(None);
+    room.present(
+        &|packet| {
+            if packet["type"] == "project_state" {
+                count.set(packet["data"]["tasks"].as_array().map(Vec::len));
+            }
+            Ok(())
+        },
+        V::Null,
+    )?;
+    assert_eq!(count.get(), Some(0));
+    control(&mut room, "restore_card", json!({"task_id":id}))?;
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":id,"status":"open"}),
+    )?;
+    let task = &room.data.snapshot()?["tasks"][0];
+    assert_eq!(task["status"], "open");
+    assert!(task["approved"].is_null());
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn long_journal_reader_does_not_stop_provider_writes_and_workspace_is_persistent() -> Result<()> {
+    let (dir, mut room) = home();
+    let team = LocalTeam::connect(&room, &json!({}))?;
+    let root = PathBuf::from(team.folder.context("No workspace")?);
+    let marker = nonce()?;
+    std::fs::write(root.join("checkpoint.txt"), &marker)?;
+    let other = Connection::open_with_flags(
+        room.data.db.path().unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let count = || {
+        other.query_row("SELECT count(*) FROM records", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    other.execute_batch("BEGIN")?;
+    assert_eq!(count()?, 0);
+    control(&mut room, "memory", json!({"text":"concurrent note"}))?;
+    assert_eq!(count()?, 0);
+    other.execute_batch("COMMIT")?;
+    assert_eq!(count()?, 1);
+    drop(other);
+    drop(room);
+    let room = Room::open(dir.path().join("Studio"), false)?;
+    let next = LocalTeam::connect(&room, &json!({}))?;
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(next.folder.unwrap()).join("checkpoint.txt"))?,
+        marker
+    );
+    Ok(())
+}
+
+#[test]
+fn steering_and_pausing_one_active_card_leave_its_peers_running() -> Result<()> {
+    let (_dir, mut room) = home();
+    let id = ready(&mut room, "opus");
+    ready(&mut room, "gemini");
+    send(&mut room, json!({"action":"resume"}))?;
+    let db = &mut room.data.db;
+    let a = claim(db, 0)?.unwrap();
+    let b = claim(db, 1)?.unwrap();
+    let (lead, peer) = if a["provider"] == "opus" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    control(
+        &mut room,
+        "steer_task",
+        json!({"task_id":id,"text":"Reproduce on the held-out split"}),
+    )?;
+    deliver(&mut room, &lead, "delegate", "codex")?;
+    let next = call(&mut room, 2, "opus");
+    assert!(text(&next, "prompt").contains("held-out split"));
+    assert!(text(&next, "prompt").contains("Result of delegate for codex"));
+    control(&mut room, "pause_task", json!({"task_id":id}))?;
+    assert!(deliver(&mut room, &next, "delegate", "codex").is_err());
+    deliver(&mut room, &peer, "delegate", "codex")?;
+    control(&mut room, "retry", json!({"task_id":id,"run":true}))?;
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(*) FROM jobs WHERE state='queued'", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn separate_project_checkouts_keep_dirty_work_and_peer_access() -> Result<()> {
+    let (dir, mut room) = home();
+    let repo = dir.path().join("Main");
+    let path = repo.to_str().unwrap();
+    let (git, head) = linked_tree(path)?;
+    std::fs::write(repo.join("notes.txt"), "Owner's changes")?;
+    start_project(&mut room, path, "Compare the implementations", 0)?;
+    control(&mut room, "worktrees", json!({"path":path}))?;
+    let frame = scheduler::claim_for(&mut room.data.db, 1, Some(path))?.unwrap();
+    let own = &frame["checkout"];
+    assert!(text(&frame, "prompt").contains("agent_worktrees"));
+    let a = files::checkout(own)?;
+    let b = files::checkout(&files::checkout_plan(&room.data.db, path, "opus")?)?;
+    assert_ne!(a, b);
+    assert_eq!(
+        std::fs::read(a.join("src/a.rs"))?,
+        std::fs::read(b.join("src/a.rs"))?
+    );
+    std::fs::write(a.join("src/a.rs"), "dirty")?;
+    assert_eq!(
+        std::fs::read_to_string(files::checkout(own)?.join("src/a.rs"))?,
+        "dirty"
+    );
+    assert_ne!(std::fs::read_to_string(b.join("src/a.rs"))?, "dirty");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("notes.txt"))?,
+        "Owner's changes"
+    );
+    assert_eq!(git.line(&["rev-parse", "HEAD"], None)?, head);
     Ok(())
 }

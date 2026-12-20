@@ -1,5 +1,5 @@
 # Run on the signed-in PC with a PowerShell Direct session to your own VM.
-# The VM owns the run. This transport only copies bounded opaque lines.
+# The VM owns the run. The trusted guest can direct agents with full tools on this PC.
 # Example: .\Connect-ZeroCollabTeam.ps1 -Session $guest
 [CmdletBinding()]
 param(
@@ -43,13 +43,9 @@ try {
     $started=$process.Start()
     if (!$started) {throw 'Cannot launch worker'}
     $process.StandardInput.AutoFlush=$true
-    $max=if($Room){24}else{6}
-    $idle=if($Room){1240000}else{28000}
-    for ($i=1; $i -le ($max+1); $i++) {
-        $line=Invoke-Command -Session $Session -ArgumentList $idle -ScriptBlock {
-            param($time)
+    for ($i=1; ; $i++) {
+        $line=Invoke-Command -Session $Session -ScriptBlock {
             $conn=$global:ZeroCollabWorkerLink
-            if (!$conn.Pending.Wait([int]$time)) {throw 'No request from the application'}
             $data=$conn.Pending.GetAwaiter().GetResult()
             if ($null -ne $data) { $conn.Pending=$conn.Reader.ReadLineAsync(); $data }
         }
@@ -59,18 +55,17 @@ try {
             else { 'Workspace committed the submission for human review.' }
             break
         }
-        if ($null -eq $line -or $i -gt $max) {throw 'No commit receipt. Check the task in ZeroCollab before retrying.'}
-        if ($line.Length -gt 1048576 -or $line -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') {throw 'Malformed frame'}
+        if ($null -eq $line) {throw 'No commit receipt. Check the task in ZeroCollab before retrying.'}
+        if ($line -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') {throw 'Malformed frame'}
         $timer=[Diagnostics.Stopwatch]::StartNew()
         $process.StandardInput.WriteLine([string]$line)
         $reply=$process.StandardOutput.ReadLineAsync()
         while (!$reply.Wait(800)) {
             $closed=Invoke-Command -Session $Session -ScriptBlock { $global:ZeroCollabWorkerLink.Pending.IsCompleted }
             if ($closed) {throw 'The application ended the run'}
-            if ($timer.Elapsed.TotalSeconds -gt 620) {throw 'Worker timeout'}
         }
         $answer=$reply.GetAwaiter().GetResult()
-        if (!$answer -or $answer.Length -gt 1048576) {throw 'The provider worker did not complete the frame'}
+        if (!$answer) {throw 'The provider worker did not complete the frame'}
         Invoke-Command -Session $Session -ArgumentList $answer -ScriptBlock {
             param($frame)
             $global:ZeroCollabWorkerLink.Writer.WriteLine($frame)

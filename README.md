@@ -6,17 +6,17 @@ ZeroCollab is a Windows desktop app for running research and development project
 
 ## Run a project
 
-1. Open **ZeroCollab**. In **Project settings → Projects**, create or choose a project and link its working folder.
-2. Sign in to the provider CLIs you want to use on this PC. ZeroCollab looks for Codex (`codex`), Claude Code (`claude`) and Antigravity (`agy`). Under **Agents**, add specialists with distinct handles, roles and optional model IDs. Availability depends on each account.
-3. Under **Goals**, choose an owner and describe the outcome, constraints, evidence and completion criteria. Select **Queue project goal**. Leave turns at zero to continue until completion, a blocker or a stop.
-4. In **Work queue**, select **Resume project** if paused, then **Run in folder**. Project turns can edit files, run commands, use configured tools and consume provider allowances. Choose a working folder you trust. Agents share that folder.
-5. Keep the app open to run the queue. Check **Activity** for turn history. Add direction as the work evolves, or use **Stop all**. After reopening, check the queue, retry interrupted work and reconnect in the original folder.
+1. Choose a project at the top of the board. Use **Link folder** to connect a working directory. Linked folders and project history are available to the team.
+2. Sign in to the provider CLIs on this PC. ZeroCollab uses Codex (`codex`), Claude Code (`claude`) and Antigravity (`agy`). Choose roles, models and effort in **Settings → Agents**. You can also connect a local chat server.
+3. Enter a goal at the bottom of **Board** and select **Start goal**. For an individual assignment, use **New task**. Agents run with their signed-in tools and can edit files, run commands, start other agents and use provider allowances. Choose **Separate Git worktree per agent** in **Settings → Projects** for persistent branches. Otherwise the team shares the selected folder.
+4. Open a card to inspect progress, steer the next turn, pause or retry. **History** shows the prompts, public answers and tool records the CLI provided. A requested model can differ from what the provider reports. Missing provider metadata stays unverified.
+5. Keep ZeroCollab open while the team works. After an interruption, choose **Resume** to recover queued work from the saved journal. Use **Pause** to stop the team.
 
-Use **Decisions** for independent positions and challenges when a conclusion needs review. Ordinary work can continue without a vote. **Start goal** under **Discussion only** is for collaboration without access to a project folder.
+Use a team decision in **Chat** for independent positions, critiques, a proposal and votes. A project supervisor can also call a panel for a consequential decision. The room withholds each round's submissions until reveal. This separates ordinary delivery between participants sharing your account and files. Anyone with direct access to the local database can read its contents.
 
 ## Existing projects
 
-Upgrades keep existing Rust workspace data in place. A new installation uses `%LOCALAPPDATA%\ZeroCollab`. To copy an older project's tasks and notes, open an empty, stopped project and choose **Projects → Import an earlier project**. Keep the original database. The importer leaves it unchanged and does not transfer logins, queued jobs or approvals.
+Upgrades retain Rust project data. The default location is `%LOCALAPPDATA%\ZeroCollab`. In **Settings → Projects → Import project or chat**, choose the earlier project folder to include its decision log and archived tasks, or select a database or coordination export. Use an empty, paused project for a project import. You can add a Codex or Claude JSONL conversation separately. Keep the original files. Import copies historical records and leaves old jobs, logins and approval rights inactive.
 
 ## Build on Windows x64
 
@@ -25,7 +25,7 @@ Use Rust 1.94 or later with the MSVC toolchain, Windows build tools, CMake and W
 ```powershell
 cargo test --locked --release
 cargo build --locked --release
-wix build -arch x64 -bindpath build/cargo/release -bindpath . -pdbtype none -o build/ZeroCollab-0.9.0-x64.msi installer.wxs
+wix build -arch x64 -bindpath build/cargo/release -bindpath . -pdbtype none -o build/ZeroCollab-0.10.0-x64.msi installer.wxs
 ```
 
 `cargo run --release --locked` starts the desktop during development. Build all binaries before using provider workers. Live account and installed UI checks are opt-in.

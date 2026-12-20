@@ -160,7 +160,9 @@ pub struct Studio {
     channel: String,
     lane: usize,
     list: bool,
-    all_lanes: bool,
+    show_done: bool,
+    following: bool,
+    followed: String,
     creating: bool,
     trail: Vec<V>,
     note: String,
@@ -238,7 +240,9 @@ impl Studio {
             channel: String::new(),
             lane: 0,
             list: false,
-            all_lanes: false,
+            show_done: true,
+            following: false,
+            followed: String::new(),
             creating: false,
             trail: Vec::new(),
             note: String::new(),
@@ -284,6 +288,7 @@ impl Studio {
             || self.hosted
                 && (self.admin.lead_dirty
                     || self.desk.dirty()
+                    || !self.admin.exceptions.is_empty()
                     || !self.admin.goal.is_empty()
                     || !self.admin.evidence.is_empty()
                     || !self.admin.review.is_empty()
@@ -417,6 +422,7 @@ impl Studio {
             self.voice = Default::default();
         }
         self.admin = rooms::RoomControls::default();
+        self.followed.clear();
         self.desk = workbench::Desk::default();
         self.views = views::Views::default();
         self.finder = finder::Finder::default();
@@ -592,23 +598,45 @@ impl Studio {
             "management" => {
                 if self.native {
                     let receipts = items(&data, "receipts");
-                    self.live.speech = receipts
-                        .iter()
-                        .take(48)
-                        .map(|r| crate::live::Speech {
+                    let drafts = items(&self.runtime, "runs").iter().filter_map(|j| {
+                        let sealed = j["sealed"] == 1;
+                        let draft = if sealed { "" } else { j["draft"].as_str()? };
+                        Some(crate::live::Speech {
+                            run: field(j, "id").into(),
+                            agent: field(j, "agent").into(),
+                            text: draft.into(),
+                            draft: true,
+                            sealed,
+                            ..Default::default()
+                        })
+                    });
+                    self.live.speech = drafts
+                        .chain(receipts.iter().map(|r| crate::live::Speech {
                             run: field(r, "run").into(),
                             message: r["id"].to_string(),
                             agent: field(r, "actor").into(),
                             text: field(&r["reply"]["report"], "text").into(),
                             ..Default::default()
-                        })
+                        }))
+                        .collect();
+                    self.live.tools = items(&data, "activity")
+                        .iter()
+                        .filter(|r| r["label"] != "Message")
+                        .cloned()
                         .collect();
                 }
                 self.room_sync(data)
             }
             "resource" => {
                 self.pending = false;
-                if v["stream"] == self.board.stream
+                if v["stream"] == self.board.stream && v["op"] == "journal" {
+                    if data["detail"].is_object() {
+                        self.desk.detail = data["detail"].clone();
+                    } else {
+                        self.desk.detail = V::Null;
+                        self.desk.history = data;
+                    }
+                } else if v["stream"] == self.board.stream
                     && let Err(e) = self.resources.receive(field(&v, "op"), data)
                 {
                     self.error = e.to_string();
@@ -626,7 +654,7 @@ impl Studio {
                     self.files = files::Files::default();
                 }
                 self.pending = false;
-                self.receipt = "Updated in the managed room".into();
+                self.receipt = "Saved".into();
                 match field(&v, "op") {
                     "annotate" => self.resources.saved_note(),
                     "panel_reveal" | "panel_end" | "panel_next" | "panel_save" => {
@@ -636,6 +664,7 @@ impl Studio {
                         }
                         self.scroll_to_end = true;
                     }
+                    "steer_task" => self.note.clear(),
                     "skill" => self.desk.skill_source.clear(),
                     "lead" => self.admin.lead_dirty = false,
                     "project_add" => {
@@ -647,11 +676,17 @@ impl Studio {
                         self.admin.review.clear();
                     }
                     "limits" => self.admin.limit = None,
+                    "exception" => {
+                        self.admin.exceptions.remove(&self.admin.saving_exception);
+                    }
+                    "edit_member" => self.desk.saved("role"),
                     "spec" | "memory" | "decision" | "reference" | "blocker" | "add_member"
                     | "role" | "channel" | "resolve" | "project_rename" | "repository"
                     | "rename_chat" | "import_legacy" => self.desk.saved(field(&v, "op")),
                     "goal" => {
                         self.admin.goal.clear();
+                        self.admin.rounds = 0;
+                        self.admin.verify = false;
                         self.admin.evidence.clear();
                     }
                     _ => {}
@@ -687,7 +722,7 @@ impl Studio {
                         self.review_digest.clear();
                         self.trail.clear();
                         self.inspected = Arc::new(V::Null);
-                        self.tab = 0;
+                        self.tab = if self.native { 4 } else { 0 };
                         self.turn = None;
                         self.page = Page::Board;
                         self.attached = None;
@@ -871,6 +906,7 @@ impl Studio {
         let mut p = Paint::new(self.light);
         p.face = self.cast.icon();
         self.theme(ctx, p);
+        ctx.style_mut(|s| s.animation_time = if self.reduced { 0. } else { 0.16 });
         let wide = ctx.content_rect().width() >= 1030.;
         let paused = if self.hosted {
             self.runtime["paused"] == true
@@ -897,34 +933,20 @@ impl Studio {
             "Local"
         };
         self.navigation(ctx, p, status, paused);
-        if !self.receipt.is_empty() || paused || self.hosted && self.connected {
-            egui::TopBottomPanel::bottom("receipt")
-                .frame(
-                    Frame::new()
-                        .fill(p.rail)
-                        .inner_margin(Margin::symmetric(18, 6)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if paused {
-                            ui.colored_label(p.stages[2], "Paused");
-                        }
-                        if !self.receipt.is_empty() {
-                            ui.colored_label(p.focus, &self.receipt);
-                        }
-                        if self.hosted {
-                            ui.label(field(&self.settings, "project_name"));
-                            ui.colored_label(
-                                p.quiet,
-                                format!(
-                                    "{} running   ·   {} awaiting review",
-                                    items(&self.runtime, "runs").len(),
-                                    items(&self.runtime, "approvals").len()
-                                ),
-                            );
-                        }
-                    });
+        if !self.receipt.is_empty()
+            && !matches!(
+                self.receipt.as_str(),
+                "Saved" | "Saved locally" | "Paused" | "Ready to connect"
+            )
+        {
+            egui::TopBottomPanel::bottom("receipt").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.focus, &self.receipt);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.receipt.clear();
+                    }
                 });
+            });
         }
         if !self.error.is_empty() {
             egui::TopBottomPanel::bottom("error")
@@ -950,12 +972,23 @@ impl Studio {
             .frame(
                 Frame::new()
                     .fill(p.base)
-                    .inner_margin(Margin::symmetric(if wide { 24 } else { 14 }, 18)),
+                    .inner_margin(Margin::symmetric(if wide { 16 } else { 9 }, 10)),
             )
             .show(ctx, |ui| match self.page {
                 Page::Rooms => self.rooms(ui, p),
                 Page::Crew => self.crew_page(ui, p),
                 Page::Overview => self.overview(ui, p),
+                Page::Board
+                    if wide
+                        && self.tab == 4
+                        && self
+                            .board
+                            .all
+                            .get(&self.selected)
+                            .is_some_and(|c| c.lane != 3) =>
+                {
+                    self.board_view(ui, p)
+                }
                 Page::Board
                     if !wide
                         && !self.selected.is_empty()

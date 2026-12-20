@@ -1,5 +1,5 @@
-//! A turn owns one process tree and one private working directory. Bound both
-//! pipes independently. Send no prompt until the lifetime guard is installed.
+//! A turn owns its child process tree. Drain both pipes concurrently and
+//! deliver provider events as they arrive, including for long-running jobs.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{Read, Write},
@@ -42,13 +42,9 @@ pub(crate) mod platform {
     }
 }
 
-fn collect(pipe: impl Read, max: u64) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(16384);
-    pipe.take(max + 1).read_to_end(&mut buf)?;
-    ensure!(
-        buf.len() as u64 <= max,
-        "Provider output exceeded the limit"
-    );
+fn collect(mut pipe: impl Read) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    pipe.read_to_end(&mut buf)?;
     Ok(buf)
 }
 pub fn run(cmd: Command, body: Vec<u8>, stop: &AtomicBool, timeout: Duration) -> Result<Output> {
@@ -59,12 +55,28 @@ pub fn run(cmd: Command, body: Vec<u8>, stop: &AtomicBool, timeout: Duration) ->
 }
 
 pub fn run_in(
-    mut cmd: Command,
+    cmd: Command,
     body: Vec<u8>,
     stop: &AtomicBool,
     timeout: Duration,
     cwd: &std::path::Path,
 ) -> Result<Output> {
+    let (status, stdout, stderr) = stream(cmd, body, stop, timeout, cwd, collect)?;
+    Ok(Output {
+        status,
+        stdout: stdout?,
+        stderr,
+    })
+}
+
+pub(crate) fn stream<T: Send>(
+    mut cmd: Command,
+    body: Vec<u8>,
+    stop: &AtomicBool,
+    timeout: Duration,
+    cwd: &std::path::Path,
+    consume: impl FnOnce(std::process::ChildStdout) -> T + Send,
+) -> Result<(std::process::ExitStatus, T, Vec<u8>)> {
     ensure!(!stop.load(Ordering::Acquire), "Team stopped");
     cmd.current_dir(cwd)
         .stdin(Stdio::piped())
@@ -92,8 +104,8 @@ pub fn run_in(
     let err = child.stderr.take().context("Missing diagnostic pipe")?;
     let start = Instant::now();
     thread::scope(|s| {
-        let stdout = s.spawn(move || collect(out, 8 << 20));
-        let stderr = s.spawn(move || collect(err, 1 << 20));
+        let stdout = s.spawn(move || consume(out));
+        let stderr = s.spawn(move || collect(err));
         let sent = s.spawn(move || input.write_all(&body));
         let status = loop {
             if stop.load(Ordering::Acquire) || start.elapsed() >= timeout {
@@ -125,10 +137,10 @@ pub fn run_in(
         if status.success() && write.is_err() {
             bail!("Provider closed its input");
         }
-        Ok(Output {
+        Ok((
             status,
-            stdout: stdout.join().map_err(joined)??,
-            stderr: stderr.join().map_err(joined)??,
-        })
+            stdout.join().map_err(joined)?,
+            stderr.join().map_err(joined)??,
+        ))
     })
 }

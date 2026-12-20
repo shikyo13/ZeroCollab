@@ -62,10 +62,6 @@ fn strings(data: &V, key: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let items = data[key].as_array().context("Expected a list")?;
-    ensure!(
-        items.len() <= 64,
-        "A task accepts at most 64 entries per field"
-    );
     items
         .iter()
         .map(|s| Ok(s.as_str().context("Expected text")?.trim().to_owned()))
@@ -74,14 +70,13 @@ fn strings(data: &V, key: &str) -> Result<Vec<String>> {
 fn scope(path: &str) -> Result<String> {
     let normalized = path.replace('\\', "/").to_lowercase();
     ensure!(
-        normalized.len() <= 512
-            && normalized
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | "..")
-                    && !part.ends_with(['.', ' '])
-                    && !part
-                        .chars()
-                        .any(|c| c.is_control() || ":?*<>|\"".contains(c))),
+        normalized
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..")
+                && !part.ends_with(['.', ' '])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || ":?*<>|\"".contains(c))),
         "Expected a relative file or folder path"
     );
     Ok(normalized)
@@ -164,13 +159,6 @@ impl Workspace {
         let mut id = text(input, "task_id").to_string();
         let title = text(input, "title");
         let mut note = text(input, "update").to_string();
-        ensure!(
-            title.len() <= 512
-                && note.len() <= 32768
-                && text(input, "details").len() <= 65536
-                && text(input, "next_action").len() <= 4096,
-            "Text exceeds the room limit"
-        );
         let changed = "UPDATE work SET changed=?1,updated=unixepoch('subsec') WHERE id=?2";
         match kind {
             "pause" | "resume" => {
@@ -522,7 +510,7 @@ impl Workspace {
         let Some((start,task))=self.db.prepare_cached(
             "SELECT id,task FROM history WHERE kind='team' AND (?1='' OR task=?1) ORDER BY id DESC LIMIT 1"
         )?.query_row([id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()? else {return Ok(V::Null)};
-        let mut stmt=self.db.prepare_cached("SELECT t.receipt,t.step,h.actor,t.run FROM history h JOIN team_receipts t ON t.event=h.id WHERE h.task=? AND h.id>? ORDER BY h.id LIMIT 7")?;
+        let mut stmt=self.db.prepare_cached("SELECT t.receipt,t.step,h.actor,t.run FROM history h JOIN team_receipts t ON t.event=h.id WHERE h.task=? AND h.id>? ORDER BY h.id")?;
         let mut rows = stmt.query(params![task, start])?;
         let mut data = json!({"id":task,"start":start});
         let mut turns = Vec::with_capacity(6);
@@ -533,9 +521,7 @@ impl Workspace {
             let actor: String = row.get(2)?;
             let run: String = row.get(3)?;
             ensure!(
-                step == turns.len() as i64 + 1
-                    && step <= 6
-                    && text.len() <= crate::providers::MAX_FRAME,
+                step == turns.len() as i64 + 1 && text.len() <= crate::providers::MAX_FRAME,
                 "Invalid turn"
             );
             let mut r: V = serde_json::from_str(&text)?;
@@ -625,11 +611,7 @@ impl Workspace {
         )?;
         let revision: i64 = tx.query_row("SELECT revision+1 FROM control", [], |r| r.get(0))?;
         record(&tx, revision, &task, owner, "acquire", &title)?;
-        // Context is bounded independently of lifetime room traffic.
-        let prompt = format!(
-            "{title}\n{step}\n{}",
-            details.chars().take(8000).collect::<String>()
-        );
+        let prompt = format!("{title}\n{step}\n{details}");
         tx.commit()?;
         Ok(Some(Grant {
             task,
@@ -639,10 +621,7 @@ impl Workspace {
     }
 
     pub fn deliver(&mut self, grant: &Grant, answer: &str) -> Result<()> {
-        ensure!(
-            !answer.trim().is_empty() && answer.len() <= 32768,
-            "Provide a bounded result"
-        );
+        ensure!(!answer.trim().is_empty(), "Provide a result");
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -1,5 +1,5 @@
 use super::{design::*, *};
-use egui::{FontId, ScrollArea, TextEdit, Ui, vec2};
+use egui::{ScrollArea, TextEdit, Ui, vec2};
 use std::sync::mpsc;
 #[derive(Default)]
 pub(super) struct RoomControls {
@@ -14,7 +14,10 @@ pub(super) struct RoomControls {
     pub goal: String,
     pub owner: String,
     pub rounds: u32,
-    pub project_turns: u32,
+    pub discussion: bool,
+    pub verify: bool,
+    pub exceptions: std::collections::HashMap<String, V>,
+    pub saving_exception: String,
     pub tab: u8,
     pub evidence: String,
     pub review: String,
@@ -77,12 +80,9 @@ impl Studio {
             let a = &self.admin.value["audit"];
             self.admin.every = a["config"]["interval_minutes"]
                 .as_u64()
-                .unwrap_or(30)
-                .clamp(15, 240) as u32;
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(30);
             self.admin.checks = a["enabled"] == true;
-        }
-        if self.admin.rounds == 0 {
-            self.admin.rounds = 12;
         }
     }
     pub(super) fn control(&mut self, kind: &str, agent: &str, body: V) {
@@ -161,181 +161,73 @@ impl Studio {
         });
     }
     pub(super) fn rooms(&mut self, ui: &mut Ui, p: Paint) {
-        if self.native && self.admin.tab == 4 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(title("Work queue", 25.));
-                ui.label(T::new(field(&self.settings, "project_name")).color(p.quiet));
-                if ui.button("Watch live").clicked() {
-                    self.page = Page::Live;
-                }
-                if ui.button("Turn history").clicked() {
-                    self.admin.tab = 10;
-                }
-                if ui.button("Session settings").clicked() {
-                    self.admin.tab = 3;
-                }
-            });
-            ui.add_space(8.);
-            ScrollArea::vertical().id_salt("queue-work").show(ui, |ui| {
-                ui.add_enabled_ui(self.available(), |ui| self.queue_panel(ui, p));
-            });
+        if !self.hosted {
+            ScrollArea::vertical().show(ui, |ui| self.room_entry(ui, p));
             return;
         }
+        let names = if self.native {
+            [
+                "Manager",
+                "Goals",
+                "Agents",
+                "Limits",
+                "Work queue",
+                "Projects",
+                "Decisions",
+                "Memory",
+                "Spec",
+                "Requests",
+                "Activity",
+                "Server",
+                "Backups",
+                "Connections",
+                "Tools",
+            ]
+            .as_slice()
+        } else {
+            ["Manager", "Goals", "Agents", "Limits", "Tools", "Projects"].as_slice()
+        };
+        let index = self.admin.tab as usize;
+        let section = names.get(index).copied().unwrap_or("Settings");
         ui.horizontal_wrapped(|ui| {
-            ui.label(title(
-                if self.native {
-                    "Project settings"
-                } else if self.hosted {
-                    "Room controls"
-                } else {
-                    "Rooms"
-                },
-                25.,
-            ));
-            if self.hosted {
-                if ui.button("Refresh controls").clicked() {
-                    self.send(json!({"action":"management"}));
+            ui.menu_button(title(format!("{section}  ˅"), 22.), |ui| {
+                for (idx, name) in names.iter().enumerate() {
+                    if self.native && matches!(idx, 5 | 6 | 11) {
+                        ui.separator();
+                    }
+                    if ui
+                        .selectable_value(&mut self.admin.tab, idx as u8, *name)
+                        .clicked()
+                    {
+                        ui.close();
+                    }
                 }
-                if self.native && primary(ui, p, "Work queue", true) {
-                    self.admin.tab = 4;
+            });
+            if self.native {
+                for (idx, name) in if matches!(index, 6..=10) {
+                    [
+                        (10, "Activity"),
+                        (6, "Decisions"),
+                        (7, "Memory"),
+                        (9, "Requests"),
+                    ]
+                } else {
+                    [(5, "Projects"), (2, "Agents"), (3, "Limits"), (14, "Tools")]
+                } {
+                    if index != idx {
+                        ui.selectable_value(&mut self.admin.tab, idx as u8, name);
+                    }
                 }
             }
+            if ui.small_button("Refresh").clicked() {
+                self.send(json!({"action":"management"}));
+            }
         });
-        ui.add_space(9.);
+        ui.add_space(8.);
         ScrollArea::vertical()
             .id_salt(("room", self.admin.tab))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let r = block(ui, 135.);
-                let g = ui.painter().with_clip_rect(r);
-                g.rect_filled(r, 17., rgb(0x1b1b34));
-                let edge = if r.width() > 675. { 283. } else { 0. };
-                label(
-                    &g,
-                    r.left() + 23.,
-                    r.top() + 25.,
-                    if self.hosted {
-                        "SHARED WORKSPACE"
-                    } else {
-                        "MANAGED WORKSPACE"
-                    },
-                    bold(12.),
-                    rgb(0x92f1d7),
-                );
-                let name = field(&self.settings, "project_name");
-                let h = if !self.hosted {
-                    "Bring the team together"
-                } else if name.is_empty() {
-                    "Manage the room"
-                } else {
-                    name
-                };
-                text_rect(
-                    &g,
-                    rect(r.left() + 23., r.top() + 44., r.width() - 45. - edge, 42.),
-                    h,
-                    bold(26.),
-                    C::WHITE,
-                    1,
-                );
-                let detail = if self.native {
-                    format!(
-                        "{} working    /    {} queued    /    {} awaiting your review",
-                        items(&self.runtime, "runs").len(),
-                        items(&self.runtime, "jobs")
-                            .iter()
-                            .filter(|j| j["state"] == "queued")
-                            .count(),
-                        items(&self.runtime, "approvals").len()
-                    )
-                } else if self.hosted {
-                    format!(
-                        "{} working    /    {} pending approvals    /    {} coordination tools",
-                        items(&self.runtime, "runs").len(),
-                        items(&self.runtime, "approvals").len(),
-                        items(&self.admin.value, "tools").len()
-                    )
-                } else {
-                    "Shared plans, agents, tools and reviews".into()
-                };
-                text_rect(
-                    &g,
-                    rect(r.left() + 23., r.top() + 93., r.width() - 45. - edge, 28.),
-                    &detail,
-                    FontId::proportional(15.),
-                    rgb(0xcccde5),
-                    1,
-                );
-                if edge > 0. {
-                    for i in [0, 2, 1] {
-                        let c = r.right_center()
-                            + vec2(
-                                -154. + (i as f32 - 1.) * 77.,
-                                if i == 1 { -10. } else { 10. },
-                            );
-                        glow(&g, c, 86., p.crew(i), 94);
-                        portrait(&g, self.cast.frame(0), c, 95., i);
-                    }
-                }
-                ui.add_space(11.);
-                if !self.hosted {
-                    self.room_entry(ui, p);
-                    return;
-                }
-                if self.native {
-                    for (name, tabs) in [
-                        (
-                            "Team",
-                            &[
-                                (0, "Manager"),
-                                (2, "Agents"),
-                                (1, "Goals"),
-                                (3, "Limits"),
-                                (4, "Queue"),
-                                (10, "Activity"),
-                            ][..],
-                        ),
-                        (
-                            "Project",
-                            &[
-                                (5, "Projects"),
-                                (8, "Spec"),
-                                (6, "Decisions"),
-                                (7, "Memory"),
-                                (9, "Requests"),
-                            ][..],
-                        ),
-                        (
-                            "Setup",
-                            &[
-                                (13, "Connections"),
-                                (14, "Tools"),
-                                (12, "Backups"),
-                                (11, "Server"),
-                            ][..],
-                        ),
-                    ] {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_sized(
-                                vec2(76., 22.),
-                                egui::Label::new(T::new(name).color(p.quiet).strong()),
-                            );
-                            for &(id, label) in tabs {
-                                ui.selectable_value(&mut self.admin.tab, id, title(label, 15.));
-                            }
-                        });
-                    }
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, k) in ["Manager", "Goals", "Agents", "Limits", "Tools", "Projects"]
-                            .iter()
-                            .enumerate()
-                        {
-                            ui.selectable_value(&mut self.admin.tab, i as u8, title(*k, 15.));
-                        }
-                    });
-                }
-                ui.add_space(8.);
                 ui.add_enabled_ui(self.available(), |ui| match self.admin.tab {
                     0 => self.manager_panel(ui, p),
                     1 => self.goals_panel(ui, p),
@@ -352,34 +244,13 @@ impl Studio {
             });
     }
     fn manager_panel(&mut self, ui: &mut Ui, p: Paint) {
-        if self.native {
-            self.queue_bar(ui, p);
+        let mut wake = self.runtime["limits"]["ready_task_wakes"] == 1;
+        if ui
+            .checkbox(&mut wake, "Start ready tasks automatically")
+            .changed()
+        {
+            self.control("limits", "", json!({"ready_task_wakes":u8::from(wake)}));
         }
-        let wake = self.runtime["limits"]["ready_task_wakes"] == 1;
-        card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(title("Ready tasks", 18.));
-                ui.colored_label(
-                    if wake { p.high() } else { p.quiet },
-                    if wake {
-                        "Automatic wakeups on"
-                    } else {
-                        "Automatic wakeups off"
-                    },
-                );
-            });
-            ui.label("A ready owner can be woken once after an external change. Dependencies, waits, pauses and turn limits still apply.");
-            if ui
-                .button(if wake {
-                    "Turn off ready wakeups"
-                } else {
-                    "Turn on ready wakeups"
-                })
-                .clicked()
-            {
-                self.control("limits", "", json!({"ready_task_wakes":if wake{0}else{1}}));
-            }
-        });
         if self.admin.value.is_null() {
             ui.small("Waiting for the room’s manager settings");
             return;
@@ -424,13 +295,10 @@ impl Studio {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.admin.checks, "Automatic check-ins");
-                if self.native && self.admin.checks && ui.button("Every 15 minutes").clicked() {
-                    self.admin.every = 15;
-                }
                 ui.add_enabled(
                     self.admin.checks,
                     egui::DragValue::new(&mut self.admin.every)
-                        .range(15..=240)
+                        .range(1..=u32::MAX)
                         .suffix(" min"),
                 );
                 if !self.admin.lead.is_empty() && self.admin.lead == self.admin.backup {
@@ -448,20 +316,7 @@ impl Studio {
             if primary(ui, p, "Save manager", self.admin.lead_dirty && ok) {
                 self.control("lead","",json!({"lead":self.admin.lead,"backup":self.admin.backup,"checkins":{"enabled":self.admin.checks,"interval_minutes":self.admin.every}}));
             }
-            let audit = &self.admin.value["audit"];
-            if self.native {
-                ui.small("When a ready owner is stopped, a scheduled check can reassign their task to the lead or backup. A connected worker is required to start it.");
-            }
-            if let Some(remaining) = audit["budget"]["remaining"].as_u64() {
-                ui.label(format!(
-                    "{remaining} manager turns left    /    {} per hour",
-                    audit["budget"]["per_hour"]
-                ));
-                if !self.admin.lead_dirty && ui.button("Renew check-in budget").clicked() {
-                    let change = json!({"action":"renew","generation":audit["generation"]});
-                    self.control("checkins", "", change);
-                }
-            } else if let Some(reason) = audit["disabled_reason"].as_str() {
+            if let Some(reason) = self.admin.value["audit"]["disabled_reason"].as_str() {
                 ui.small(reason);
             }
         });
@@ -482,12 +337,8 @@ impl Studio {
                 });
                 ui.horizontal_wrapped(|ui| {
                     let cap = ui.label("New name");
-                    ui.add(
-                        TextEdit::singleline(&mut self.desk.project_edit)
-                            .desired_width(225.)
-                            .char_limit(60),
-                    )
-                    .labelled_by(cap.id);
+                    ui.add(TextEdit::singleline(&mut self.desk.project_edit).desired_width(225.))
+                        .labelled_by(cap.id);
                     if primary(
                         ui,
                         p,
@@ -528,7 +379,13 @@ impl Studio {
                         self.control("repository", "", json!({"path":""}));
                     }
                 });
-                ui.small("Link a trusted checkout to make it active. You can switch back here. Each review stays with its original folder.");
+                if linked {
+                    let root = field(&self.settings, "repository").to_owned();
+                    let mut separate = self.settings["worktree_root"] == root;
+                    if ui.checkbox(&mut separate,"Separate Git worktree per agent").on_hover_text("Starts at HEAD. Agents keep their own files and branches between turns.").changed(){
+                        self.control("worktrees","",json!({"path":if separate{&root}else{""}}));
+                    }
+                }
                 let mut switch = None;
                 for link in items(&self.settings, "folders") {
                     let folder = field(link, "path");
@@ -596,12 +453,37 @@ impl Studio {
             ui.label("Stop the room before switching projects.");
         }
         if self.native {
-            ui.collapsing("Import an earlier project",|ui|{
-                ui.label("Copy tasks, dependencies, paths, updates and saved notes into an empty, stopped project. Active or unreviewed work arrives blocked. No queued jobs, logins or approval rights are imported.");
-                let label=ui.strong("Project database");
-                ui.add(TextEdit::singleline(&mut self.desk.archive).desired_width(f32::INFINITY).hint_text("Absolute path to an earlier project .db")).labelled_by(label.id);
-                if primary(ui,p,"Import project",stopped&&self.board.all.is_empty()&&!self.desk.archive.is_empty()){self.control("import_legacy","",json!({"path":self.desk.archive}));}
-                if ui.button("Clear path").clicked(){self.desk.archive.clear();}
+            ui.collapsing("Import project or chat", |ui| {
+                let label = ui.strong("Folder or file");
+                ui.add(
+                    TextEdit::singleline(&mut self.desk.archive)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Project folder, .db, .json or conversation .jsonl"),
+                )
+                .labelled_by(label.id);
+                let chat = self.desk.archive.trim().to_lowercase().ends_with(".jsonl");
+                if !chat && !(stopped && self.board.all.is_empty()) {
+                    ui.label("Choose an empty, paused project.");
+                }
+                if primary(
+                    ui,
+                    p,
+                    if chat {
+                        "Import conversation"
+                    } else {
+                        "Import project"
+                    },
+                    (chat || stopped && self.board.all.is_empty()) && !self.desk.archive.is_empty(),
+                ) {
+                    self.control(
+                        "import_legacy",
+                        "",
+                        json!({"path":self.desk.archive.trim()}),
+                    );
+                }
+                if ui.button("Clear path").clicked() {
+                    self.desk.archive.clear();
+                }
             });
         }
         let mut toggle = None;
@@ -652,9 +534,7 @@ impl Studio {
     }
     fn goals_panel(&mut self, ui: &mut Ui, p: Paint) {
         let goal = self.runtime["goal"].clone();
-        if self.native {
-            self.queue_bar(ui, p);
-        }
+
         card(ui, p, |ui| {
             ui.label(title("Shared goal", 19.));
             if !field(&goal, "text").is_empty() {
@@ -699,70 +579,295 @@ impl Studio {
                     }
                 });
             } else {
-                let goal_caption = ui.label("Goal and success criteria");
-                ui.add(
-                    TextEdit::multiline(&mut self.admin.goal)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Goal, acceptance criteria and evidence you expect"),
-                )
-                .labelled_by(goal_caption.id);
-                if self.native && self.admin.owner.is_empty() {
-                    self.admin.owner = self.admin.lead.clone();
-                }
-                ui.horizontal_wrapped(|ui| {
-                    member(
-                        ui,
-                        "Goal owner",
-                        &mut self.admin.owner,
-                        &self.runtime,
-                        "Choose an agent",
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut self.admin.rounds)
-                            .range(1..=if self.native { 1_000_000 } else { 100 })
-                            .suffix(" rounds"),
-                    );
-                });
-                if self.native {
-                    let path = field(&self.settings, "repository").to_owned();
-                    ui.separator();
-                    ui.strong("Research and development in a project folder");
-                    if path.is_empty() {
-                        if ui.button("Link a project folder").clicked() {
-                            self.admin.tab = 5;
-                        }
-                    } else {
-                        ui.monospace(&path);
-                        ui.label("Agents can edit this folder directly, run commands and tests, and use their configured tools and web access. They share checkpoints and choose the next specialist. Run only in a workspace you trust.");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.admin.project_turns)
-                                    .suffix(" turns"),
-                            );
-                            ui.small("0 continues until finished, blocked or stopped.");
-                        });
-                        let ready =
-                            !self.admin.goal.trim().is_empty() && !self.admin.owner.is_empty();
-                        if primary(ui, p, "Queue project goal", ready) {
-                            self.control("goal","",json!({"action":"start","text":self.admin.goal,"owner":self.admin.owner,"folder":path,"max_rounds":self.admin.project_turns}));
-                        }
-                        ui.small("Resume the room and choose Run in folder above. Stop all cancels active turns.");
-                    }
-                    ui.separator();
-                    ui.strong("Discussion only");
-                }
-                ui.small("Starting a goal schedules real work in the selected chat.");
-                if primary(
-                    ui,
-                    p,
-                    "Start goal",
-                    !self.admin.goal.trim().is_empty() && !self.admin.owner.is_empty(),
-                ) {
-                    self.control("goal","",json!({"action":"start","text":self.admin.goal,"owner":self.admin.owner,"channel":self.channel,"max_rounds":self.admin.rounds}));
-                }
+                self.goal_input(ui, p, false);
             }
         });
+    }
+    pub(super) fn goal_input(&mut self, ui: &mut Ui, p: Paint, inline: bool) {
+        let goal = self.runtime["goal"].clone();
+        let active = matches!(field(&goal, "status"), "active" | "paused" | "blocked");
+        let folder = field(&self.settings, "repository").to_owned();
+        let linked = !folder.is_empty();
+        let in_folder = if active {
+            goal["folder"].is_string()
+        } else {
+            linked && !self.admin.discussion
+        };
+        let available = self.available();
+        if active && inline {
+            ui.horizontal(|ui| {
+                if ui.button("Goal").clicked() {
+                    self.page = Page::Rooms;
+                    self.admin.tab = 1;
+                }
+                ui.colored_label(p.focus, format!("@{}", field(&goal, "owner")));
+                let title = field(&goal, "text");
+                if ui
+                    .add(
+                        egui::Label::new(title)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(title)
+                    .clicked()
+                {
+                    self.open_task(field(&goal, "id"), 4);
+                }
+            });
+            if !in_folder {
+                return;
+            }
+        }
+        let lead = field(&self.runtime["responders"], "lead");
+        if !active && self.admin.owner.is_empty() {
+            self.admin.owner = if !lead.is_empty() {
+                lead.to_owned()
+            } else {
+                self.admin.lead.clone()
+            };
+            if self.admin.owner.is_empty()
+                && let Some((k, _)) = self.runtime["agents"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .find(|(_, v)| v["paused"] != true && v["archived"] != true)
+            {
+                self.admin.owner = k.clone();
+            }
+        }
+        let compact = ui.available_width() < 458.;
+        let mut send = false;
+        Frame::new()
+            .corner_radius(10)
+            .fill(p.surface())
+            .stroke((1., p.line))
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if !active {
+                        let selected = if self.admin.owner.is_empty() {
+                            "Lead".to_owned()
+                        } else {
+                            format!("@{}", self.admin.owner)
+                        };
+                        egui::ComboBox::from_id_salt("goal-owner")
+                            .width(88.)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (k, m) in
+                                    self.runtime["agents"].as_object().into_iter().flatten()
+                                {
+                                    if m["archived"] != true {
+                                        ui.selectable_value(&mut self.admin.owner, k.clone(), k);
+                                    }
+                                }
+                            });
+                        if self.native {
+                            if linked {
+                                let basename = std::path::Path::new(&folder)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&folder);
+                                ui.menu_button(
+                                    if in_folder {
+                                        if basename.chars().count() > 17 {
+                                            "Project"
+                                        } else {
+                                            basename
+                                        }
+                                    } else {
+                                        "Discuss"
+                                    },
+                                    |ui| {
+                                        ui.selectable_value(
+                                            &mut self.admin.discussion,
+                                            false,
+                                            &folder,
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.admin.discussion,
+                                            true,
+                                            "Discussion only",
+                                        );
+                                        if ui.button("Change folder").clicked() {
+                                            self.admin.tab = 5;
+                                            self.page = Page::Rooms;
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            } else if ui.button("Link folder").clicked() {
+                                self.admin.tab = 5;
+                                self.page = Page::Rooms;
+                            }
+                        }
+                    }
+                    let width = if !inline {
+                        ui.max_rect().width()
+                    } else if compact {
+                        (ui.max_rect().width() - 137.).max(120.)
+                    } else {
+                        (ui.max_rect().right() - ui.cursor().left() - 143.).max(120.)
+                    };
+                    let value = if active {
+                        &mut self.admin.evidence
+                    } else {
+                        &mut self.admin.goal
+                    };
+                    let hint = if active {
+                        "Steer the next turn"
+                    } else if in_folder {
+                        if width < 340. {
+                            "Project goal"
+                        } else {
+                            "What should the team build or investigate?"
+                        }
+                    } else {
+                        "Set a goal for the team"
+                    };
+                    let edit = ui.add_sized(
+                        [width, if inline { 34. } else { 74. }],
+                        TextEdit::multiline(value)
+                            .desired_width(width)
+                            .desired_rows(if inline { 1 } else { 3 })
+                            .hint_text(hint),
+                    );
+                    let ready = available
+                        && !value.trim().is_empty()
+                        && (active || !self.admin.owner.is_empty());
+                    send = primary(ui, p, if active { "Steer" } else { "Start goal" }, ready)
+                        || (ready
+                            && edit.has_focus()
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                            }));
+                });
+            });
+        if !inline && !active {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Turn limit");
+                ui.add(egui::DragValue::new(&mut self.admin.rounds));
+                if self.admin.rounds == 0 {
+                    ui.weak("Unlimited");
+                }
+                if in_folder {
+                    ui.checkbox(&mut self.admin.verify, "Peer review");
+                }
+            });
+        }
+        if send {
+            if active {
+                self.control(
+                    "goal",
+                    "",
+                    json!({"goal_id":goal["id"],"action":"steer","evidence":self.admin.evidence}),
+                );
+            } else {
+                self.control("goal","",json!({"action":"start","text":self.admin.goal,"owner":self.admin.owner,"channel":self.channel,"folder":in_folder.then_some(folder),"max_rounds":self.admin.rounds,"run":self.native,"verify":in_folder&&self.admin.verify}));
+            }
+        }
+    }
+    pub(super) fn exception(&mut self, ui: &mut Ui, p: Paint, id: &str) {
+        let scope = if id.is_empty() { "project" } else { id };
+        let current = self.runtime["exceptions"]
+            .get(scope)
+            .cloned()
+            .unwrap_or_default();
+        let name = if id.is_empty() {
+            "Project exception"
+        } else {
+            "Task exception"
+        };
+        let approved = current.is_object();
+        let title = if approved {
+            format!("{name} · Active")
+        } else {
+            name.to_owned()
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt(("exception", scope))
+            .default_open(self.admin.exceptions.contains_key(scope))
+            .show(ui, |ui| {
+                if approved {
+                    ui.strong(field(&current, "text"));
+                    for (key, label) in [
+                        ("agent_turns", "Turns"),
+                        ("turn_seconds", "Seconds"),
+                        ("input_chars", "Input characters"),
+                    ] {
+                        if let Some(n) = current[key].as_u64() {
+                            ui.label(format!("{label}  {n}"));
+                        }
+                    }
+                    if ui.button("Revoke").clicked() {
+                        self.admin.saving_exception = scope.into();
+                        self.control("exception", "", json!({"task_id":id,"revoke":true}));
+                    }
+                }
+                if !self.admin.exceptions.contains_key(scope)
+                    && ui
+                        .button(if approved { "Replace" } else { "Add exception" })
+                        .clicked()
+                {
+                    self.admin.exceptions.insert(
+                        scope.to_string(),
+                        if approved {
+                            current
+                        } else {
+                            json!({"text":""})
+                        },
+                    );
+                }
+                let ready = self.available();
+                let Some(draft) = self.admin.exceptions.get_mut(scope) else {
+                    return;
+                };
+                let mut text = field(draft, "text").to_owned();
+                if ui
+                    .add(
+                        TextEdit::multiline(&mut text)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(2)
+                            .hint_text("Exact exception and reason"),
+                    )
+                    .changed()
+                {
+                    draft["text"] = json!(text);
+                }
+                ui.collapsing("Numeric limits", |ui| {
+                    for (key, label) in [
+                        ("agent_turns", "Turns"),
+                        ("turn_seconds", "Seconds per turn"),
+                        ("input_chars", "Input characters"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            let mut on = draft[key].is_number();
+                            ui.checkbox(&mut on, label);
+                            if on {
+                                let mut n = draft[key].as_i64().unwrap_or(0);
+                                ui.add(egui::DragValue::new(&mut n).range(0..=i64::MAX));
+                                if n == 0 {
+                                    ui.weak("Unlimited");
+                                }
+                                draft[key] = json!(n);
+                            } else if let Some(m) = draft.as_object_mut() {
+                                m.remove(key);
+                            }
+                        });
+                    }
+                });
+                if primary(ui, p, "Approve exception", ready && !text.trim().is_empty()) {
+                    let mut body = draft.clone();
+                    body["task_id"] = json!(id);
+                    body["approved"] = json!(true);
+                    self.admin.saving_exception = scope.into();
+                    self.control("exception", "", body);
+                }
+                if ui.button("Discard draft").clicked() {
+                    self.admin.exceptions.remove(scope);
+                }
+            });
     }
     fn agents_panel(&mut self, ui: &mut Ui, p: Paint) {
         if self.native {
@@ -863,9 +968,10 @@ impl Studio {
     }
     fn limits_panel(&mut self, ui: &mut Ui, p: Paint) {
         if self.native {
+            self.exception(ui, p, "");
             card(ui, p, |ui| {
                 ui.label(title("Recorded room usage", 19.));
-                ui.small("Completed queue turns only. Interrupted calls may still be billed. Prompt bytes exclude provider overhead. Lab work is separate.");
+
                 let rows = items(&self.admin.value, "usage");
                 if rows.is_empty() {
                     ui.label("No completed turns yet.");
@@ -899,58 +1005,30 @@ impl Studio {
                         tint,
                     );
                 }
-                ui.small("Bar length shows elapsed provider time.");
             });
         }
         card(ui, p, |ui| {
-            ui.label(title("Work limits", 19.));
-            ui.small(
-                "These room settings govern real turns. A saved setting is applied by the runtime.",
-            );
+            ui.label(title("Project limits", 19.));
+            ui.small("0 = unlimited");
             let limits = self
                 .admin
                 .limit
                 .get_or_insert_with(|| self.runtime["limits"].clone());
-            for (id, name, low, high) in [
-                (
-                    "parallel_agents",
-                    "Concurrent agents",
-                    if self.native { 1 } else { 0 },
-                    if self.native { 32 } else { 64 },
-                ),
-                (
-                    "project_seconds",
-                    "Seconds per folder turn (0 for no timeout)",
-                    0,
-                    i64::from(u32::MAX),
-                ),
-                (
-                    "agent_turns",
-                    "Turns per chain",
-                    if self.native { 1 } else { 0 },
-                    if self.native { 1_000_000 } else { 32 },
-                ),
-                (
-                    "input_chars",
-                    "Context characters",
-                    4000,
-                    if self.native { 192000 } else { 48000 },
-                ),
-                (
-                    "turn_seconds",
-                    "Turn time in seconds",
-                    if self.native { 10 } else { 0 },
-                    if self.native { 600 } else { 3600 },
-                ),
-                ("turn_max_seconds", "Hard limit in seconds", 0, 14400),
-                ("native_tool_calls", "Provider tool calls", 0, 64),
-                ("local_tool_rounds", "Local tool rounds", 0, 4),
-                ("reported_token_budget", "Reported token budget", 0, 200000),
+            for (id, name) in [
+                ("parallel_agents", "Concurrent agents"),
+                ("project_seconds", "Seconds per project turn"),
+                ("agent_turns", "Turns per chain"),
+                ("input_chars", "Input characters"),
+                ("turn_seconds", "Seconds per turn"),
+                ("turn_max_seconds", "Hard limit in seconds"),
+                ("native_tool_calls", "Provider tool calls"),
+                ("local_tool_rounds", "Local tool rounds"),
+                ("reported_token_budget", "Reported token budget"),
             ] {
                 if let Some(mut n) = limits[id].as_i64() {
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add(egui::DragValue::new(&mut n).range(low..=high))
+                            .add(egui::DragValue::new(&mut n).range(0..=i64::MAX))
                             .changed()
                         {
                             limits[id] = json!(n);
@@ -972,7 +1050,7 @@ impl Studio {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             ui.horizontal_wrapped(|ui| {
-                if primary(ui, p, "Apply limits", !changed.is_empty()) {
+                if primary(ui, p, "Approve project limits", !changed.is_empty()) {
                     self.control("limits", "", V::Object(changed));
                 }
                 if ui.button("Reset draft").clicked() {

@@ -101,6 +101,10 @@ impl Studio {
                         .show(ui, |ui| {
                             if self.native {
                                 self.session_tape(ui, p);
+                                if !self.live.tools.is_empty() {
+                                    ui.heading("Tool activity");
+                                    self.activity(ui, p);
+                                }
                             } else {
                                 self.activity(ui, p)
                             }
@@ -127,6 +131,10 @@ impl Studio {
                     ScrollArea::vertical().id_salt("tools").show(ui, |ui| {
                         if self.native {
                             self.session_tape(ui, p);
+                            if !self.live.tools.is_empty() {
+                                ui.heading("Tool activity");
+                                self.activity(ui, p);
+                            }
                         } else {
                             self.activity(ui, p)
                         }
@@ -215,6 +223,10 @@ impl Studio {
                     ui.add_space(12.);
                     if self.native {
                         self.session_tape(ui, p);
+                        if !self.live.tools.is_empty() {
+                            ui.heading("Tool activity");
+                            self.activity(ui, p);
+                        }
                     } else {
                         ui.heading("Tool activity");
                         self.activity(ui, p);
@@ -343,7 +355,9 @@ impl Studio {
             }
         });
         if stage == 3 && shown {
-            ui.strong(field(panel, "votes"));
+            ui.strong(field(panel, "votes")).on_hover_text(
+                "Recorded votes. Check the evidence and any unresolved objections before deciding.",
+            );
             ui.horizontal_wrapped(|ui| {
                 let cap = ui.label("Your decision");
                 ui.add(
@@ -493,11 +507,7 @@ impl Studio {
                 } else {
                     let cap = ui.label("Chat name");
                     let edit = ui
-                        .add(
-                            TextEdit::singleline(&mut self.desk.channel)
-                                .desired_width(240.)
-                                .char_limit(90),
-                        )
+                        .add(TextEdit::singleline(&mut self.desk.channel).desired_width(240.))
                         .labelled_by(cap.id);
                     let save = can && !self.desk.channel.trim().is_empty();
                     if ui
@@ -557,13 +567,6 @@ impl Studio {
                 self.chat_query.clear();
                 self.chat_filter.clear();
             }
-            ui.small(if self.native {
-                "A leading @name, @manager or @all overrides your selection. One turn per recipient."
-            } else if self.hosted {
-                "Mentions can wake agents."
-            } else {
-                "Private to this workspace. Team runs only receive what you include."
-            });
         });
         ui.add_space(8.);
         let available = self.available()
@@ -588,7 +591,7 @@ impl Studio {
             .show_inside(ui, |ui| {
                 if self.native{
                     ui.horizontal_wrapped(|ui|{
-                        ui.small("Next message");
+
                         for (id,label) in ["Just post","Ask manager","Ask team","Team decision"].iter().enumerate(){
                             if ui.add_enabled(!self.pending && (id!=3||self.settings["panel"].is_null()),Button::selectable(self.desk.route==id,*label)).clicked(){
                                 if id==0{self.desk.quote=None;}
@@ -596,7 +599,7 @@ impl Studio {
                             }
                         }
                         if self.desk.route==3{
-                            ui.small("Answers stay hidden until reveal. You start each new round and record the outcome.");
+ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         }
                         if self.desk.route==1 && let Some(lead)=self.runtime["responders"]["lead"].as_str(){ui.colored_label(p.high(),format!("@{lead}"));}
                         if let Some(n)=self.desk.quote{
@@ -608,7 +611,7 @@ impl Studio {
                 if self.native{self.attachment_controls(ui,p);}
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - if self.native{226.}else{168.}).max(150.);
-                    let hint = if self.native{"Ask a question or leave a note. Quote one message to include it."}else if self.hosted {
+                    let hint = if self.native{"Message or @mention"}else if self.hosted {
                         "Message this room. Mentions can wake teammates."
                     } else {
                         "Save a local note about this workspace"
@@ -636,8 +639,8 @@ impl Studio {
                         .flat_map(|a|a.iter()).filter(|(_,a)|a["paused"]==false).map(|(n,_)|n.as_str()).collect();
                     let quote=self.desk.quote;
                     let panel=self.native&&self.desk.route==3;
-                    let ready=available&&!self.dictating()&&(!panel||broadcast&&(2..=12).contains(&roster.len()))&&(!self.resources.share||!address.is_empty())&&!self.message.trim().is_empty() && (!broadcast||!roster.is_empty()) && (quote.is_none()||!address.is_empty());
-                    let caption=if panel{format!("Start ({} turns)",roster.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty(){"Ask 1 agent".into()}else if self.hosted{"Send".into()}else{"Save".into()};
+                    let ready=available&&!self.dictating()&&(!panel||broadcast&&roster.len()>=2)&&(!self.resources.share||!address.is_empty())&&!self.message.trim().is_empty() && (!broadcast||!roster.is_empty()) && (quote.is_none()||!address.is_empty());
+                    let caption=if panel{format!("Start · {} agents",roster.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty(){"Ask 1 agent".into()}else if self.hosted{"Send".into()}else{"Save".into()};
                     let enter = edit.has_focus()
                         && ui.input_mut(|i| {
                             i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
@@ -670,7 +673,7 @@ impl Studio {
                             .into();
                         } else {
                             let packet=if self.native{
-                                let mut packet=json!({"action":"message","update":self.message,"route":address,"panel":panel,"confirmed_team":roster,"quote":quote});
+                                let mut packet=json!({"action":"message","update":self.message,"route":address,"panel":panel,"automatic":panel&&!self.desk.manual_rounds,"run":!address.is_empty(),"confirmed_team":roster,"quote":quote});
                                 if self.resources.draft.is_object(){
                                     packet["attachment"]=self.resources.draft.clone();
                                     packet["attachment"]["include"]=json!(self.resources.share);
@@ -751,7 +754,7 @@ impl Studio {
                             design::portrait(ui.painter(),self.cast.frame(0),center,69.,i);
                         }
                         ui.label(design::title(if !self.chat_filter.is_empty(){"No matches in recent messages"}else if self.hosted{"Start a conversation"}else{"Save an idea for the team"},20.));
-                        ui.colored_label(p.quiet,"Use Draft task to turn a message into an assignment.");
+
                     });
                 }
                 if let Some(anchor) = range {
