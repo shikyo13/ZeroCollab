@@ -600,6 +600,8 @@ pub(super) fn prepare(
         f["published"].is_null() && phase != "answer",
         "File changes need delegation and independent review."
     );
+    context["source_repository"] = f["root"].clone();
+    context["source_revision"] = f["base"].clone();
     info["file_hash"] = json!(stamp(&f, &info["replacement"]));
     if let Some(selection) = f["selection"].as_array() {
         context["files"] = V::Array(

@@ -244,7 +244,7 @@ fn project_prompt(
         context["direction"] = c["goal"]["direction"].clone();
         info["direction_id"] = c["goal"]["direction_id"].clone();
         let mut q = db.prepare_cached(
-            "SELECT body FROM history WHERE task=?1 AND kind='steer' ORDER BY id",
+            "SELECT body FROM history WHERE task=?1 AND actor='user' AND kind='steer' ORDER BY id",
         )?;
         context["instructions"] = json!(
             q.query_map([text(&c["goal"], "id")], |r| r.get::<_, String>(0))?
@@ -265,8 +265,14 @@ fn project_prompt(
                 .unwrap_or("Panel ended without a full decision. Do not claim agreement.")
         );
     }
-    let mut previous = db.prepare_cached("SELECT actor,json_extract(data,'$.reply.report.text'),turn FROM receipts WHERE task=?1 ORDER BY id")?;
-    context["journal"] = json!(previous.query_map([id],|r|Ok(json!({"by":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"turn":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    let since = context["resumed_at_receipt"].as_i64().unwrap_or_default();
+    if since > 0 {
+        context["earlier_turns"] = json!(format!(
+            "You are continuing an existing session. The journal below begins with your last result. All earlier turns for task {id} remain available via room_read or --journal turns."
+        ));
+    }
+    let mut previous = db.prepare_cached("SELECT actor,json_extract(data,'$.reply.report.text'),turn FROM receipts WHERE task=?1 AND id>=?2 ORDER BY id")?;
+    context["journal"] = json!(previous.query_map(params![id,since],|r|Ok(json!({"by":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"turn":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     let job = if info["check"].is_string() {
         "Independently test the result against the user's objective and primary evidence. Investigate the supervisor's choices too. Return finish with your reproduction and verdict if satisfied, otherwise handoff to the original worker with concrete findings."
     } else {
@@ -347,7 +353,8 @@ const READY:&str="SELECT j.task,j.id,j.actor,j.phase,j.info,w.title,w.details,w.
  AND NOT EXISTS(SELECT 1 FROM jobs a WHERE a.state='running' AND a.actor=j.actor)
  AND NOT EXISTS(SELECT 1 FROM project_panels link JOIN panels p ON p.id=link.panel WHERE link.parent=j.task AND p.closed=0)
  AND NOT EXISTS(SELECT 1 FROM subtasks s JOIN jobs sub ON sub.task=s.child WHERE s.parent=j.task AND sub.state IN ('queued','running'))
- AND NOT EXISTS(SELECT 1 FROM subtasks s JOIN options o ON o.id=1 WHERE s.child=j.task AND s.parent=json_extract(o.value,'$.goal.id') AND json_extract(o.value,'$.goal.status') IN ('paused','blocked'))
+ AND NOT EXISTS(WITH RECURSIVE ancestry(id) AS (SELECT parent FROM subtasks WHERE child=j.task UNION SELECT s.parent FROM subtasks s JOIN ancestry a ON s.child=a.id)
+     SELECT 1 FROM ancestry a JOIN options o ON o.id=1 WHERE a.id=json_extract(o.value,'$.goal.id') AND json_extract(o.value,'$.goal.status') IN ('paused','blocked','complete','withdrawn'))
  ORDER BY w.priority,j.due,w.changed,j.id";
 pub(super) fn claim(db: &mut Connection, seq: u64) -> Result<Option<V>> {
     claim_for(db, seq, None)
@@ -387,6 +394,13 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
     };
     let mut attempt = || -> Result<Option<V>> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Repair the pre-0.10 cursor on previously blocked runs too.
+        let committed: i64 = tx.query_row(
+            "SELECT coalesce(max(turn),0) FROM receipts WHERE run=?1",
+            [&run],
+            |r| r.get(0),
+        )?;
+        info["step"] = json!(committed);
         let step = info["step"]
             .as_u64()
             .context("Invalid turn")?
@@ -426,11 +440,7 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
         }
         let targets = choices(&c, &[&actor]);
         let reviewers = reviewers(&c, &actor, text(&info, "lead"));
-        let mut phase = phase.clone();
-        if phase == "delegate" && targets.is_empty() && files::load(&tx, &id)?.is_none() {
-            phase = "answer".to_owned();
-            tx.execute("UPDATE jobs SET phase=?2 WHERE task=?1", params![id, phase])?;
-        }
+        let phase = phase.clone();
         if phase == "delegate" && targets.is_empty() || phase == "deliver" && reviewers.is_empty() {
             hold(
                 &tx,
@@ -451,17 +461,40 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
         "project"=>String::new(),
         _=>bail!("Unknown phase")
     };
-        let who = &c["agents"][&actor];
+        let profile = info["panel_profile"].clone();
+        let who = if profile.is_object() {
+            &profile
+        } else {
+            &c["agents"][&actor]
+        };
         let engine = text(who, "engine");
+        if phase == "review" || info["check"].is_string() {
+            let source = if phase == "review" {
+                text(&info, "worker")
+            } else {
+                text(&info, "check")
+            };
+            let delivered:Option<String>=tx.query_row("SELECT json_extract(data,'$.reply.provider') FROM receipts WHERE run=?1 AND actor=?2 ORDER BY turn DESC LIMIT 1",params![run,source],|r|r.get(0)).optional()?;
+            if delivered.as_deref().is_none_or(|p| p == engine) {
+                hold(
+                    &tx,
+                    &id,
+                    "blocked",
+                    "Independent check pending · the reviewer needs a different provider from the submitted work",
+                )?;
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
         let notes:Option<String>=tx.query_row("SELECT body FROM history WHERE task=?1 AND kind='update' AND body NOT IN ('open  ','open  '||?2,'working  '||?2) ORDER BY id DESC LIMIT 1",params![id,actor],|r|r.get(0)).optional()?;
         let mut context = json!({"title":title,"brief":details,"next":next,"note":notes,"lead":info["lead"],"assignment":info["assignment"],"candidate":info["candidate"],"findings":info["findings"],"reviewer":info["reviewer"],"role":who["role"],"project_context":info["context"]});
         context["recovery"] = info["recovery"].clone();
         context["saved_reply"] = info["saved_reply"].clone();
-        if info["panel"].is_string() && assignments.iter().any(|r| r["id"] == c["goal"]["id"]) {
+        if assignments.iter().any(|r| r["id"] == c["goal"]["id"]) {
             context["original_goal"] = c["goal"]["text"].clone();
             context["direction"] = c["goal"]["direction"].clone();
             let mut directions = tx.prepare_cached(
-                "SELECT body FROM history WHERE task=?1 AND kind='steer' ORDER BY id",
+                "SELECT body FROM history WHERE task=?1 AND actor='user' AND kind='steer' ORDER BY id",
             )?;
             context["instructions"] = json!(
                 directions
@@ -469,7 +502,7 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
                     .collect::<rusqlite::Result<Vec<_>>>()?
             );
         }
-        let mut directives=tx.prepare_cached("WITH RECURSIVE lineage(id) AS (VALUES(?1) UNION SELECT s.parent FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT h.id,h.task,h.body FROM history h JOIN lineage l ON h.task=l.id WHERE h.kind='steer_task' ORDER BY h.id")?;
+        let mut directives=tx.prepare_cached("WITH RECURSIVE lineage(id) AS (VALUES(?1) UNION SELECT s.parent FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT h.id,h.task,h.body FROM history h JOIN lineage l ON h.task=l.id WHERE h.actor='user' AND h.kind='steer_task' ORDER BY h.id")?;
         let notes_by_user=directives.query_map([&id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?,"direction":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(directives);
         info["steering_id"] = json!(revision(&tx)?);
@@ -492,6 +525,12 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
             return Ok(None);
         }
         let extra = files::prepare(&tx, &id, &phase, &mut info, &mut context)?;
+        if phase != "project"
+            && let Some(panel) = info["panel_wait"].as_str()
+        {
+            let report:Option<String>=tx.query_row("SELECT body FROM records WHERE ref=?1 AND task=?2 AND kind='decision' ORDER BY id DESC LIMIT 1",params![panel,id],|r|r.get(0)).optional()?;
+            context["independent_review"] = json!(report);
+        }
         let practice_phase = if info["check"].is_string() || info["panel"].is_string() {
             "review"
         } else if phase == "project" {
@@ -533,7 +572,8 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
             context["project_context"] = info["context"].clone();
         }
         let mut checkout = V::Null;
-        if let Some(root) = folder {
+        let directory = context["source_repository"].as_str().map(str::to_owned);
+        if let Some(root) = folder.map(|path| directory.as_deref().unwrap_or(path)) {
             context["folder"] = json!(root);
             if c["worktree_root"] == root {
                 checkout = files::checkout_plan(&tx, root, &actor)?;
@@ -556,6 +596,16 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
                 bin.display()
             ));
         }
+        let model = providers::profile_model(who)?;
+        let resume = prior_context(
+            &tx,
+            &run,
+            &id,
+            &actor,
+            &model,
+            if folder.is_some() { engine } else { "local" },
+            &mut context,
+        )?;
         let prompt = if phase == "project" {
             project_prompt(&tx, &c, &id, &actor, &mut context, &mut info, &practices)?
         } else {
@@ -578,7 +628,15 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
             return Ok(None);
         }
         let key = nonce()?;
-        let mut frame = json!({"seq":seq,"version":2,"key":key,"provider":engine,"model":providers::profile_model(who)?,"prompt":prompt});
+        let mut frame = json!({"seq":seq,"version":2,"key":key,"provider":engine,"model":model,"prompt":prompt});
+        if let Some(session) = resume {
+            frame["resume"] = json!(session);
+        }
+        if folder.is_some()
+            && let Some(root) = directory
+        {
+            frame["working_directory"] = json!(root);
+        }
         if checkout.is_object() {
             frame["checkout"] = checkout;
         }
@@ -646,41 +704,98 @@ pub(super) fn claim_for(db: &mut Connection, seq: u64, folder: Option<&str>) -> 
     }
 }
 
-// Reuse only the immediately preceding local session for this actor, task,
-// run and model. An unavailable session leaves the journal as the fallback.
-// Panelists always receive a new independent context for a new task.
-pub(super) fn continue_session(db: &Connection, frame: &mut V) -> Result<()> {
-    if frame["provider"] == "local" {
-        return Ok(());
-    }
-    let session: Option<String> = db
+// Conversations follow an explicit recipient, not the last speaker in a room.
+// A new decision or task cannot inherit a chat or another reviewer's context.
+fn prior_context(
+    db: &Connection,
+    run: &str,
+    task: &str,
+    actor: &str,
+    model: &str,
+    provider: &str,
+    context: &mut V,
+) -> Result<Option<String>> {
+    let chat: Option<(String, String, String)> = db
         .query_row(
-            "SELECT json_extract(e.event,'$.session') FROM tool_events e
-         WHERE e.token=(SELECT p.token FROM attempts a JOIN attempts p
-           ON p.task=a.task AND p.run=a.run AND p.actor=a.actor AND p.model=a.model
-           WHERE a.token=?1 AND p.rowid<a.rowid ORDER BY p.rowid DESC LIMIT 1)
-         AND e.label='Session' AND json_extract(e.event,'$.provider')=?2
-         ORDER BY e.id DESC LIMIT 1",
-            params![text(frame, "key"), text(frame, "provider")],
-            |row| row.get(0),
+            "SELECT r.token,w.details,json_extract(r.data,'$.reply.report.text')
+         FROM chat_turns current JOIN chat_turns prev
+           ON prev.channel=current.channel AND prev.actor=current.actor AND prev.post<current.post
+         JOIN receipts r ON r.task=prev.task AND r.actor=prev.actor AND r.phase='answer'
+         JOIN work w ON w.id=prev.task
+         WHERE current.task=?1 AND current.actor=?2 AND w.status IN ('review','done')
+         ORDER BY prev.post DESC,r.id DESC LIMIT 1",
+            params![task, actor],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some(id) = session {
-        frame["resume"] = json!(id);
+    if let Some((_, question, answer)) = &chat {
+        context["previous_exchange"] = json!({"question":question,"answer":answer});
+    }
+    if provider == "local" {
+        return Ok(None);
+    }
+    let prior: Option<(String,Option<i64>)>=db.query_row(
+        "SELECT json_extract(e.event,'$.session'),r.id FROM attempts a JOIN tool_events e ON e.token=a.token
+         LEFT JOIN receipts r ON r.token=a.token
+         WHERE a.token=coalesce((SELECT token FROM attempts WHERE task=?1 AND run=?2 AND actor=?3 ORDER BY rowid DESC LIMIT 1),?4)
+         AND a.model=?5 AND e.label='Session' AND json_extract(e.event,'$.provider')=?6
+         ORDER BY e.id DESC LIMIT 1",
+        params![task,run,actor,chat.as_ref().map(|t| &t.0),model,provider],
+        |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((session, receipt)) = prior
+        && !session.is_empty()
+        && !session.starts_with('-')
+    {
+        if chat.is_none()
+            && let Some(id) = receipt
+        {
+            context["resumed_at_receipt"] = json!(id);
+        }
+        return Ok(Some(session));
+    }
+    Ok(None)
+}
+
+// Stage the actual result before the UI processes it. A cancelled call can
+// retain its evidence without reviving the job or replacing a newer answer.
+pub(super) fn stash_reply(db: &Connection, token: &str, reply: &V) -> Result<()> {
+    if !token.is_empty() && reply["key"] == token {
+        db.execute("INSERT OR IGNORE INTO pending_replies(token,data)
+            SELECT a.token,json_object('reply',json(?2),'started',a.started)
+            FROM attempts a LEFT JOIN jobs j ON j.token=a.token
+            WHERE a.token=?1 AND a.model=?3 AND NOT EXISTS(SELECT 1 FROM receipts WHERE token=a.token)
+              AND ((j.state='running' AND json_extract(j.info,'$.engine')=?4 AND json_extract(j.info,'$.input')=?5)
+                OR (j.token IS NULL AND a.error IS NOT NULL))",
+            params![token,reply.to_string(),text(reply,"model"),text(reply,"provider"),text(reply,"input_hash")])?;
+    }
+    Ok(())
+}
+
+pub(super) fn recover_received(db: &mut Connection) -> Result<()> {
+    if paused(db)? {
+        return Ok(());
+    }
+    let keys = {
+        let mut q=db.prepare("SELECT j.token FROM jobs j JOIN pending_replies p USING(token) WHERE j.state='running' ORDER BY p.created")?;
+        q.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for key in keys {
+        let raw: String = db.query_row(
+            "SELECT data FROM pending_replies WHERE token=?1",
+            [&key],
+            |r| r.get(0),
+        )?;
+        let saved: V = serde_json::from_str(&raw)?;
+        if let Err(error) = finish(db, &key, &saved["reply"]) {
+            failure(db, &key, &format!("Saved delivery: {error:#}"))?;
+        }
     }
     Ok(())
 }
 
 pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> {
-    // A valid delivery must outlive any later workflow rejection. The normal
-    // transaction below consumes this copy only when it commits the receipt.
-    if !token.is_empty() && reply["key"] == token {
-        db.execute("INSERT OR IGNORE INTO pending_replies(token,data)
-            SELECT j.token,json_object('reply',json(?2),'started',a.started)
-            FROM jobs j JOIN attempts a ON a.token=j.token
-            WHERE j.state='running' AND j.token=?1 AND a.model=?3 AND json_extract(j.info,'$.engine')=?4 AND json_extract(j.info,'$.input')=?5",
-            params![token,reply.to_string(),text(reply,"model"),text(reply,"provider"),text(reply,"input_hash")])?;
-    }
+    stash_reply(db, token, reply)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(!paused(&tx)?, "Stopped room");
     let (task, run, actor, phase, raw): (String, String, String, String, String) = tx
@@ -713,7 +828,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
         );
     }
     let report = &reply["report"];
-    let changed=tx.query_row("WITH RECURSIVE lineage(id) AS (VALUES(?1) UNION SELECT s.parent FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT EXISTS(SELECT 1 FROM history h JOIN lineage l ON h.task=l.id WHERE h.kind='steer_task' AND h.id>?2)",params![task,info["steering_id"].as_i64().unwrap_or(i64::MAX)],|r|r.get::<_,bool>(0))?;
+    let changed=tx.query_row("WITH RECURSIVE lineage(id) AS (VALUES(?1) UNION SELECT s.parent FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT EXISTS(SELECT 1 FROM history h JOIN lineage l ON h.task=l.id WHERE h.actor='user' AND (h.kind='steer_task' OR (h.kind='steer' AND h.task!=?1)) AND h.id>?2)",params![task,info["steering_id"].as_i64().unwrap_or(i64::MAX)],|r|r.get::<_,bool>(0))?;
     let word = text(report, "decision");
     let body = text(report, "text");
     let to = text(report, "to").trim_start_matches('@');
@@ -744,6 +859,11 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
     let mut delay = 0i64;
     let candidate = text(&info, "candidate").to_owned();
     match (phase.as_str(), word) {
+        _ if info["panel_pending"] == true => {
+            info["panel_pending"] = V::Null;
+            info["saved_reply"] = report.clone();
+            next = Some((&phase, actor.clone(), "Reconcile the independent panel"));
+        }
         _ if changed => {
             info["recovery"] = json!(
                 "The user steered this assignment while you worked. Reconcile your saved result with their latest direction. Continue without repeating completed actions."
@@ -788,6 +908,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                 && let Some(other) = check
             {
                 info["check"] = json!(actor);
+                info["candidate"] = json!(body);
                 next = Some(("project", other.clone(), "Independent verification"));
             } else if action == "finish"
                 && !steered
@@ -946,7 +1067,8 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                 "Review target changed"
             );
             let worker = text(&info, "worker").to_owned();
-            ensure!(c["agents"][&worker]["engine"] != engine, "Self review");
+            let delivered:String=tx.query_row("SELECT json_extract(data,'$.reply.provider') FROM receipts WHERE run=?1 AND actor=?2 AND phase IN ('deliver','correct') ORDER BY turn DESC LIMIT 1",params![run,worker],|r|r.get(0))?;
+            ensure!(delivered != engine, "Self review");
             if word == "revise" {
                 info["findings"] = json!(body);
                 next = Some(("correct", worker, "Changes requested"));
@@ -960,11 +1082,25 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
         }
         ("answer", "answer" | "note") => {
             if let Some(record) = info["record"].as_i64() {
-                ensure!(tx.execute("UPDATE records SET state='answered', result=?1 WHERE id=?2 AND state='open' AND recipient=?3",params![body,record,actor])?==1,"That request is already closed");
+                // A reviewer may have already submitted through room_review
+                // or room_followup. Never overwrite that verdict or reopen it.
+                ensure!(
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE id=?1 AND recipient=?2)",
+                        params![record, actor],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "Unknown request for this recipient"
+                );
+                tx.execute("UPDATE records SET state='answered', result=?1 WHERE id=?2 AND state='open' AND recipient=?3",params![body,record,actor])?;
             }
             result = Some(body.into());
         }
         (_, "block") => {
+            tx.execute(
+                "UPDATE jobs SET info=?2 WHERE task=?1",
+                params![task, info.to_string()],
+            )?;
             hold(&tx, &task, "blocked", body)?;
         }
         _ => {

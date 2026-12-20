@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS panels(
  roster TEXT NOT NULL, lead TEXT NOT NULL, pins TEXT NOT NULL,
  stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 3), closed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS panel_profiles(panel TEXT NOT NULL REFERENCES panels(id), actor TEXT NOT NULL,profile TEXT NOT NULL,PRIMARY KEY(panel,actor));
 CREATE TABLE IF NOT EXISTS automatic_panels(panel TEXT PRIMARY KEY REFERENCES panels(id));
 CREATE TABLE IF NOT EXISTS project_panels(panel TEXT PRIMARY KEY REFERENCES panels(id), parent TEXT NOT NULL REFERENCES work(id));
 CREATE INDEX IF NOT EXISTS project_reviews ON project_panels(parent);
@@ -148,6 +149,19 @@ fn dispatch(db: &Connection, c: &V, id: &str, stage: usize) -> Result<()> {
     let name = NAMES[stage];
     let context: V = serde_json::from_str(&pins)?;
     for actor in recipients {
+        // Preserve the provider, model and effort selected for the discussion.
+        // Pausing the live member still takes effect between rounds.
+        let member = &c["agents"][&actor];
+        db.execute(
+            "INSERT OR IGNORE INTO panel_profiles(panel,actor,profile) VALUES(?1,?2,?3)",
+            params![id, actor, member.to_string()],
+        )?;
+        let raw: String = db.query_row(
+            "SELECT profile FROM panel_profiles WHERE panel=?1 AND actor=?2",
+            params![id, actor],
+            |r| r.get(0),
+        )?;
+        let profile: V = serde_json::from_str(&raw)?;
         let task = ops::create(db, &format!("{name} · @{actor}"), &brief, &actor)?;
         if let Some(parent) = &owner {
             db.execute(
@@ -167,7 +181,7 @@ fn dispatch(db: &Connection, c: &V, id: &str, stage: usize) -> Result<()> {
             &actor,
             ("answer", name),
             0,
-            &json!({"panel":id,"round":stage,"context":context,"scope_warning":providers::scope_warning(&brief)}),
+            &json!({"panel":id,"panel_profile":profile,"round":stage,"context":context,"scope_warning":providers::scope_warning(&brief)}),
         )?;
     }
     Ok(())
@@ -287,12 +301,15 @@ pub(super) fn advance(db: &Connection, c: &V, info: &V) -> Result<()> {
 
 fn record(db: &Connection, id: &str, title: &str) -> Result<String> {
     let mut summary = title.to_owned();
-    let mut evidence=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON r.task=t.task WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 ORDER BY t.stage,t.actor")?;
+    let mut evidence=db.prepare_cached("SELECT t.stage,t.actor,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.provider'),coalesce(nullif(json_extract(r.data,'$.reply.reported_model'),''),'unreported') FROM panel_turns t JOIN receipts r ON r.task=t.task WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 ORDER BY t.stage,t.actor")?;
     let mut it = evidence.query([id])?;
     while let Some(row) = it.next()? {
         let phase = NAMES[row.get::<_, i64>(0)? as usize];
         let (actor, reply): (String, String) = (row.get(1)?, row.get(2)?);
-        summary.push_str(&format!("\n\n{phase} · @{actor}\n{reply}"));
+        let (engine, actual): (String, String) = (row.get(3)?, row.get(4)?);
+        summary.push_str(&format!(
+            "\n\n{phase} · @{actor} · {engine} · {actual}\n{reply}"
+        ));
     }
     Ok(summary)
 }

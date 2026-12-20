@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,kind TEXT,task TEXT,ac
 CREATE INDEX IF NOT EXISTS pending_records ON records(state,recipient);
 CREATE TABLE IF NOT EXISTS pinned(id INTEGER PRIMARY KEY REFERENCES records(id));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES work,phase TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,token TEXT NOT NULL DEFAULT '',due INTEGER NOT NULL,info TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_turns(task TEXT PRIMARY KEY REFERENCES work(id),channel TEXT NOT NULL REFERENCES channels(id),actor TEXT NOT NULL,post INTEGER NOT NULL REFERENCES posts(id));
+CREATE INDEX IF NOT EXISTS chat_recipient ON chat_turns(channel,actor,post DESC);
 CREATE INDEX IF NOT EXISTS due_work ON jobs(state,due);
 CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES work,run TEXT NOT NULL,turn INTEGER NOT NULL,token TEXT UNIQUE NOT NULL,actor TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')),data TEXT NOT NULL,UNIQUE(run,turn));
 CREATE INDEX IF NOT EXISTS task_results ON receipts(task,id DESC);
@@ -193,6 +195,11 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         tx.execute("INSERT INTO options VALUES(1,?1)", [init.to_string()])?;
         tx.execute("UPDATE control SET paused=1", [])?;
     }
+    tx.commit()?;
+    // Commit a durably received turn before deciding which calls need user recovery.
+    scheduler::recover_received(&mut d.db)?;
+    let tx =
+        d.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A paid call may have finished before the crash. Never infer non-delivery.
     tx.execute("UPDATE attempts SET error='Interrupted before receipt' WHERE token IN (SELECT token FROM jobs WHERE state='running') AND error IS NULL",[])?;
     let stale = tx.execute(
@@ -299,6 +306,15 @@ impl Room {
                     let current = config(&self.data.db)?;
                     for key in ["agents", "lead", "backup"] {
                         init[key] = current[key].clone();
+                    }
+                    // Reuse the team identities. Approved practice files belong to
+                    // the project that selected them.
+                    if let Some(agents) = init["agents"].as_object_mut() {
+                        for agent in agents.values_mut() {
+                            if let Some(profile) = agent.as_object_mut() {
+                                profile.remove("skills");
+                            }
+                        }
                     }
                     new_project(&self.root, &key, Some(&init))?;
                 }
@@ -741,6 +757,20 @@ impl Flight {
                 } else {
                     providers::on_this_pc(&frame, &flag, folder.as_deref(), timeout, progress)
                 };
+                if let (Ok(answer), Some(path)) = (&result, frame["journal"].as_str()) {
+                    // The UI may be busy or closing. Save directly from this thread.
+                    // The consumer retries this write as part of normal delivery.
+                    let save = || -> Result<()> {
+                        let db = Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                        )?;
+                        scheduler::stash_reply(&db, text(&frame, "key"), answer)
+                    };
+                    if let Err(error) = save() {
+                        eprintln!("Could not stage completed turn: {error:#}");
+                    }
+                }
                 let _ = tx.send(result);
             })?;
         Ok(Self {
@@ -863,8 +893,10 @@ impl LocalTeam {
                 }
                 break;
             };
-            let dir = self.folder.as_deref().map(PathBuf::from);
-            scheduler::continue_session(db, &mut frame)?;
+            let dir = frame["working_directory"]
+                .as_str()
+                .or(self.folder.as_deref())
+                .map(PathBuf::from);
             frame["journal"] = json!(db.path());
             let seconds = frame["timeout"].as_u64().unwrap_or_default();
             let key = text(&frame, "key").to_owned();

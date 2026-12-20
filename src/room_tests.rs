@@ -115,7 +115,11 @@ fn concurrent_project_assignments_resume_with_evidence_and_ignore_idle_cards() -
         json!({"goal_id":id,"action":"steer","evidence":"compare the tail"}),
     )?;
     deliver(&mut room, &second, "finish", "result-B")?;
-    let next = take(&mut room, 3)?;
+    let revised = take(&mut room, 3)?;
+    assert_eq!(revised["provider"], second["provider"]);
+    assert!(text(&revised, "prompt").contains("compare the tail"));
+    deliver(&mut room, &revised, "finish", "result-B updated")?;
+    let next = take(&mut room, 4)?;
     assert_eq!(next["provider"], "codex");
     assert_eq!(next["timeout"], 0);
     assert!(!text(&next, "prompt").contains("Evaluate condition X"));
@@ -163,13 +167,13 @@ fn rejected_handoff_survives_restart_and_resumes_only_its_own_actor() -> Result<
     assert!(detail["detail"]["error"].is_string());
     send(&mut room, json!({"action":"resume"}))?;
     room.data.db.execute("UPDATE jobs SET due=0", [])?;
-    let mut again = call(&mut room, 1, "codex");
-    scheduler::continue_session(&room.data.db, &mut again)?;
+    let again =
+        scheduler::claim_for(&mut room.data.db, 1, Some(dir.path().to_str().unwrap()))?.unwrap();
     assert_eq!(again["resume"], "abc-123");
     assert!(text(&again, "prompt").contains("8388"));
     deliver(&mut room, &again, "delegate", "opus")?;
-    let mut other = call(&mut room, 2, "opus");
-    scheduler::continue_session(&room.data.db, &mut other)?;
+    let other =
+        scheduler::claim_for(&mut room.data.db, 2, Some(dir.path().to_str().unwrap()))?.unwrap();
     assert!(other["resume"].is_null());
     Ok(())
 }
@@ -727,6 +731,9 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     assert!(!text(&f, "prompt").contains("quoted @codex"));
     deliver(&mut r, &f, "answer", "").unwrap();
     assert!(claim(&mut r.data.db, 1).unwrap().is_none());
+    let mut options = config(&r.data.db).unwrap();
+    options["agents"]["codex"]["skills"] = json!([{"source":"Private A"}]);
+    save(&r.data.db, &options).unwrap();
     control(&mut r, "project_add", json!({"name":"Next"})).unwrap();
     let other: String = r
         .catalog
@@ -739,6 +746,12 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     let old = r.stream.clone();
     send(&mut r, json!({"action":"pause"})).unwrap();
     control(&mut r, "project_switch", json!({"id":other})).unwrap();
+    assert!(
+        !config(&r.data.db)
+            .unwrap()
+            .to_string()
+            .contains("Private A")
+    );
     assert!(
         r.command(&json!({"action":"create","title":"bad","room":other,"rev":0,"stream":old}))
             .is_err()
@@ -1547,7 +1560,8 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
             assert!(brief.contains("Only use the summary") && brief.contains("--journal"));
             if stage == 0 {
                 assert!(!brief.contains(&stamp) && !brief.contains(&calibration));
-                let path = Path::new(room.data.db.path().unwrap());
+                let path = Path::new(room.data.db.path().unwrap()).to_owned();
+                let path = path.as_path();
                 let key = text(&frame, "key");
                 if i == 0 {
                     let note = agent::call(
@@ -1557,6 +1571,27 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
                         &json!({"kind":"progress","text":"Private alternative 1"}),
                     )?;
                     assert_eq!(note["sealed"], true);
+                    room.present(
+                        &|event| {
+                            ensure!(
+                                !event.to_string().contains("Private alternative 1"),
+                                "Leaked on {}",
+                                event["type"]
+                            );
+                            Ok(())
+                        },
+                        json!({}),
+                    )?;
+                    let key: String = room.data.db.query_row(
+                        "SELECT task FROM jobs WHERE token=?1",
+                        [key],
+                        |r| r.get(0),
+                    )?;
+                    assert!(
+                        !json!(room.data.task_history(&key)?)
+                            .to_string()
+                            .contains("Private alternative 1")
+                    );
                 }
                 for section in ["records", "messages", "tasks"] {
                     let visible = agent::call(path, key, "room_read", &json!({"section":section}))?;
@@ -2131,6 +2166,22 @@ fn project_tools_use_the_live_queue_and_the_actual_actor() -> Result<()> {
             .get::<_, String>(0))?,
         "Return results"
     );
+    let worker = scheduler::claim_for(&mut room.data.db, 1, Some(root))?.unwrap();
+    let worker_key = text(&worker, "key");
+    let result = agent::call(
+        &path,
+        worker_key,
+        "room_followup",
+        &json!({"action":"resolve","followup_id":event["id"],"result":"Inspected source"}),
+    )?;
+    assert_eq!(result["state"], "resolved");
+    deliver(&mut room, &worker, "answer", "")?;
+    let saved: String = room.data.db.query_row(
+        "SELECT result FROM records WHERE id=?1",
+        [event["id"].as_i64().unwrap()],
+        |r| r.get(0),
+    )?;
+    assert!(saved.contains("Inspected source"));
     deliver(&mut room, &frame, "finish", "")?;
     assert!(
         run.send("room_update", &json!({"kind":"memory","text":"stale"}), 0)
@@ -2338,5 +2389,238 @@ fn revised_task_preserves_earlier_brief_and_detects_concurrent_edits() -> Result
         &json!({"source":"Changes","query":"Original brief"}),
     )?;
     assert_eq!(journal["entries"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn received_before_restart_is_committed_exactly_once() -> Result<()> {
+    let (dir, mut room) = home();
+    ready(&mut room, "codex");
+    send(&mut room, json!({"action":"resume"}))?;
+    let first = call(&mut room, 0, "codex");
+    let saved = reply(&first, "delegate", "opus");
+    room.data.db.execute(
+        "INSERT INTO pending_replies(token,data) VALUES(?1,?2)",
+        params![text(&first, "key"), json!({"reply":saved}).to_string()],
+    )?;
+    drop(room);
+    for _ in 0..2 {
+        let room = Room::open(dir.path().join("Studio"), false)?;
+        let state:(i64,i64,String)=room.data.db.query_row("SELECT (SELECT count(*) FROM receipts),(SELECT count(*) FROM pending_replies),actor FROM jobs",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(state, (1, 0, "opus".into()));
+        assert!(!paused(&room.data.db)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn followup_chat_preserves_only_the_matching_conversation() -> Result<()> {
+    let (dir, mut room) = home();
+    send(&mut room, json!({"action":"resume"}))?;
+    let ask = |room: &mut Room, who: &str, prompt: &str| -> Result<V> {
+        let channel = config(&room.data.db)?["channel"].clone();
+        send(
+            room,
+            json!({"action":"message","channel":channel,"update":format!("@{who} {prompt}")}),
+        )?;
+        let frame = scheduler::claim_for(&mut room.data.db, 1, Some(dir.path().to_str().unwrap()))?
+            .unwrap();
+        Ok(frame)
+    };
+    let first = ask(&mut room, "codex", "Use tag CORAL")?;
+    room.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+        params![
+            text(&first, "key"),
+            json!({"provider":"codex","session":"prior-thread"}).to_string()
+        ],
+    )?;
+    deliver(&mut room, &first, "answer", "")?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let peer = ask(&mut room, "opus", "another problem")?;
+    assert!(!text(&peer, "prompt").contains("CORAL") && peer["resume"].is_null());
+    deliver(&mut room, &peer, "answer", "")?;
+    let again = ask(&mut room, "codex", "Which tag?")?;
+    assert_eq!(again["resume"], "prior-thread");
+    assert!(text(&again, "prompt").contains("CORAL"));
+    deliver(&mut room, &again, "answer", "")?;
+    control(&mut room, "channel", json!({"name":"Other thread"}))?;
+    let other = ask(&mut room, "codex", "Start here")?;
+    assert!(!text(&other, "prompt").contains("CORAL") && other["resume"].is_null());
+    Ok(())
+}
+
+#[test]
+fn resumed_work_keeps_complete_evidence_without_replaying_the_entire_session() -> Result<()> {
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    start_project(&mut room, root, "Check the replication", 0)?;
+    let mut sent = 0;
+    for i in 0..32 {
+        let frame = scheduler::claim_for(&mut room.data.db, i, Some(root))?.unwrap();
+        if i > 0 {
+            assert_eq!(frame["resume"], "long-thread");
+            assert!(text(&frame, "prompt").contains(&format!("finding-{}-", i - 1)));
+        }
+        sent += text(&frame, "prompt").len();
+        room.data.db.execute(
+            "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",
+            params![
+                text(&frame, "key"),
+                json!({"provider":"codex","session":"long-thread"}).to_string()
+            ],
+        )?;
+        let mut response = reply(&frame, "continue", "");
+        response["report"]["text"] = json!(format!("finding-{i}-{}", "λ".repeat(32768)));
+        finish(&mut room.data.db, text(&frame, "key"), &response)?;
+    }
+    let stored:i64=room.data.db.query_row("SELECT count(*) FROM receipts WHERE length(json_extract(data,'$.reply.report.text'))>32768",[],|r|r.get(0))?;
+    assert_eq!(stored, 32);
+    eprintln!("32 turns, {sent} prompt bytes");
+    assert!(sent < 32 * 2 * 65536);
+    Ok(())
+}
+
+#[test]
+fn generic_block_resume_repairs_legacy_cursor() -> Result<()> {
+    let (dir, mut room) = home();
+    send(
+        &mut room,
+        json!({"action":"message","channel":"general","update":"@opus Check"}),
+    )?;
+    send(&mut room, json!({"action":"resume"}))?;
+    let first = call(&mut room, 0, "opus");
+    deliver(&mut room, &first, "block", "")?;
+    let (id, n): (String, i64) = room.data.db.query_row(
+        "SELECT task,json_extract(info,'$.step') FROM jobs",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(n, 1);
+    room.data
+        .db
+        .execute("UPDATE jobs SET info=json_set(info,'$.step',0)", [])?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    control(&mut room, "retry", json!({"task_id":id}))?;
+    let second = call(&mut room, 1, "opus");
+    deliver(&mut room, &second, "answer", "")?;
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT sum(turn) FROM receipts", [], |r| r.get::<_, i64>(0))?,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn independence_follows_the_receipt_when_profiles_change() -> Result<()> {
+    let (_dir, mut r) = home();
+    let id = ready(&mut r, "codex");
+    send(&mut r, json!({"action":"resume"}))?;
+    let lead = call(&mut r, 0, "codex");
+    deliver(&mut r, &lead, "delegate", "opus")?;
+    let worker = call(&mut r, 1, "opus");
+    deliver(&mut r, &worker, "deliver", "gemini")?;
+    control(
+        &mut r,
+        "edit_member",
+        json!({"name":"gemini","engine":"opus"}),
+    )?;
+    control(
+        &mut r,
+        "edit_member",
+        json!({"name":"opus","engine":"gemini"}),
+    )?;
+    assert!(claim(&mut r.data.db, 2)?.is_none());
+    control(
+        &mut r,
+        "edit_member",
+        json!({"name":"gemini","engine":"gemini"}),
+    )?;
+    control(&mut r, "retry", json!({"task_id":id}))?;
+    let reviewer = call(&mut r, 3, "gemini");
+    deliver(&mut r, &reviewer, "approve", "")?;
+    Ok(())
+}
+
+#[test]
+fn explicit_panel_keeps_goal_and_selected_provider() -> Result<()> {
+    let (dir, mut r) = home();
+    let root = dir.path().to_str().unwrap();
+    let id = start_project(&mut r, root, "Original BIRCH", 0)?;
+    let f = scheduler::claim_for(&mut r.data.db, 0, Some(root))?.unwrap();
+    control(
+        &mut r,
+        "exception",
+        json!({"approved":true,"task_id":id,"text":"Owner marker","turn_seconds":747}),
+    )?;
+    agent::call(
+        Path::new(r.data.db.path().unwrap()),
+        text(&f, "key"),
+        "room_decision",
+        &json!({"action":"open","participants":["codex","opus","gemini"],"question":"Bad memo"}),
+    )?;
+    deliver(&mut r, &f, "finish", "")?;
+    control(
+        &mut r,
+        "edit_member",
+        json!({"name":"gemini","engine":"codex"}),
+    )?;
+    let mut providers = Vec::new();
+    for i in 1..4 {
+        let worker = scheduler::claim_for(&mut r.data.db, i, Some(root))?.unwrap();
+        assert_eq!(worker["timeout"], 747);
+        assert!(
+            text(&worker, "prompt").contains("Original BIRCH")
+                && text(&worker, "prompt").contains("Owner marker")
+        );
+        providers.push(text(&worker, "provider").to_owned());
+    }
+    providers.sort();
+    assert_eq!(providers, ["codex", "gemini", "opus"]);
+    control(
+        &mut r,
+        "goal",
+        json!({"action":"complete","goal_id":id,"evidence":"Owner closes this investigation"}),
+    )?;
+    assert!(scheduler::claim_for(&mut r.data.db, 5, Some(root))?.is_none());
+    assert_eq!(
+        r.data
+            .db
+            .query_row("SELECT status FROM work WHERE id=?1", [id], |r| r
+                .get::<_, String>(0))?,
+        "done"
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_goal_pause_and_withdrawal_follow_the_whole_tree() -> Result<()> {
+    let (dir, mut room) = home();
+    let root = dir.path().to_str().unwrap();
+    let id = start_project(&mut room, root, "Original", 0)?;
+    for (n, to) in ["opus", "gemini"].into_iter().enumerate() {
+        let f = scheduler::claim_for(&mut room.data.db, n as u64, Some(root))?.unwrap();
+        let mut fork = reply(&f, "delegate", "");
+        fork["report"]["tasks"] = json!([{"to":to,"title":"Check","details":"Investigate"}]);
+        finish(&mut room.data.db, text(&f, "key"), &fork)?;
+    }
+    control(&mut room, "goal", json!({"action":"pause","goal_id":id}))?;
+    assert!(scheduler::claim_for(&mut room.data.db, 2, Some(root))?.is_none());
+    control(&mut room, "goal", json!({"action":"resume","goal_id":id}))?;
+    let child = scheduler::claim_for(&mut room.data.db, 3, Some(root))?.unwrap();
+    assert_eq!(child["provider"], "gemini");
+    control(&mut room, "drop_job", json!({"task_id":id}))?;
+    assert!(deliver(&mut room, &child, "finish", "").is_err());
+    assert!(scheduler::claim_for(&mut room.data.db, 4, Some(root))?.is_none());
+    assert_eq!(
+        room.data
+            .db
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
     Ok(())
 }

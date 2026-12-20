@@ -131,7 +131,8 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
         posted = format!("Team decision\n{posted}");
     }
     post(db, channel, "user", &posted, "", "chat")?;
-    materials::attach(db, db.last_insert_rowid(), cmd, &mut brief)?;
+    let post_id = db.last_insert_rowid();
+    materials::attach(db, post_id, cmd, &mut brief)?;
     activity(db, "", "user", "message", &posted)?;
     if panel {
         return decisions::start(db, c, &brief, &recipients, cmd["automatic"] == true);
@@ -145,6 +146,10 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
             .join(" ");
         let id = create(db, &format!("@{who} · {label}"), &brief, who)?;
         db.execute("INSERT INTO chat_dispatch(task) VALUES(?1)", [&id])?;
+        db.execute(
+            "INSERT INTO chat_turns(task,channel,actor,post) VALUES(?1,?2,?3,?4)",
+            params![id, channel, who, post_id],
+        )?;
         let reason = match address {
             "all" => "Team question",
             "manager" => "Manager question",
@@ -170,6 +175,60 @@ fn cancel_pending(db: &Connection, id: &str) -> Result<bool> {
         db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
     }
     Ok(removed)
+}
+// Apply a goal action to its own descendants in the same transaction. Other
+// goals, general questions and tasks sharing a worker keep their state.
+fn goal_tree(db: &Connection, c: &V, root: &str, action: &str) -> Result<()> {
+    let stopping = matches!(action, "complete" | "withdrawn");
+    let mut q=db.prepare_cached("WITH RECURSIVE tree(id) AS (VALUES(?1) UNION SELECT s.child FROM subtasks s JOIN tree t ON s.parent=t.id) SELECT j.task,j.state,j.token FROM jobs j JOIN tree ON tree.id=j.task")?;
+    let jobs = q
+        .query_map([root], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (task, state, token) in jobs {
+        if action == "resume" {
+            if state == "goal_pause" {
+                db.execute("UPDATE jobs SET state='queued',due=unixepoch(),info=json_set(info,'$.recovery','Goal resumed. Inspect current work before continuing. Preserve completed actions.') WHERE task=?1",[&task])?;
+                db.execute("UPDATE work SET status='open' WHERE id=?1", [&task])?;
+            }
+            continue;
+        }
+        if state == "running" {
+            db.execute(
+                "UPDATE attempts SET error=?2 WHERE token=?1",
+                params![token, format!("Owner goal action: {action}")],
+            )?;
+            db.execute("UPDATE jobs SET state='goal_pause',token='',info=json_set(info,'$.reason','Goal paused') WHERE task=?1",[&task])?;
+            db.execute("UPDATE work SET status='blocked' WHERE id=?1", [&task])?;
+        }
+        if stopping {
+            cancel_pending(db, &task)?;
+            if task != root {
+                db.execute(
+                    "UPDATE work SET status='open' WHERE id=?1 AND status IN ('working','blocked')",
+                    [&task],
+                )?;
+                activity(db, &task, "user", "withdraw", "Parent goal closed")?;
+            }
+        }
+    }
+    if stopping {
+        let mut panels=db.prepare_cached("WITH RECURSIVE tree(id) AS (VALUES(?1) UNION SELECT s.child FROM subtasks s JOIN tree t ON s.parent=t.id) SELECT p.channel FROM project_panels link JOIN panels p ON link.panel=p.id JOIN tree t ON t.id=link.parent WHERE p.closed=0")?;
+        let chats = panels
+            .query_map([root], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for channel in chats {
+            let mut settings = c.clone();
+            settings["channel"] = json!(channel);
+            decisions::control(db, &settings, "panel_end", &decisions::state(db, &channel)?)?;
+        }
+    }
+    Ok(())
 }
 pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
     files::guard(db, cmd)?;
@@ -337,6 +396,16 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         db.execute("UPDATE work SET status=?2,submitted=NULL,reviewer=NULL,approved=NULL,updated=unixepoch('subsec'),changed=?3 WHERE id=?1",params![id,desired,revision(db)?+1])?;
                     }
                     if c["goal"]["id"] == id {
+                        goal_tree(
+                            db,
+                            c,
+                            id,
+                            if desired == "done" {
+                                "complete"
+                            } else {
+                                "pause"
+                            },
+                        )?;
                         c["goal"]["status"] = json!(match desired {
                             "done" => "complete",
                             "review" => "review",
@@ -677,19 +746,13 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     "block" => "blocked",
                     _ => bail!("Unsupported goal action"),
                 };
-                ensure!(
-                    !db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND state='running')",
-                        [task],
-                        |r| r.get::<_, bool>(0)
-                    )?,
-                    "Stop the running turn first"
-                );
+                goal_tree(db, c, task, action)?;
                 if matches!(action, "block" | "complete") {
                     ensure!(!text(b, "evidence").is_empty(), "Evidence required");
                 }
                 if action == "complete" {
-                    cancel_pending(db, task)?;
+                    db.execute("UPDATE work SET status='done' WHERE id=?1", [task])?;
+                    activity(db, task, "user", "complete", text(b, "evidence"))?;
                 } else if action == "resume" {
                     db.execute("UPDATE jobs SET state='queued',due=unixepoch() WHERE task=?1 AND state='blocked'",[task])?;
                 }
@@ -741,6 +804,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             );
             ensure!(cancel_pending(db, id)?, "Stop the running turn first");
             if c["goal"]["id"] == id {
+                goal_tree(db, c, id, "withdrawn")?;
                 c["goal"]["status"] = json!("withdrawn");
             }
             db.execute(

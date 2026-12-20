@@ -662,12 +662,20 @@ impl Workspace {
 }
 
 fn events(db: &Connection, id: Option<&str>, limit: i64) -> Result<Vec<V>> {
-    let sql = if id.is_some() {
-        "SELECT id,task,actor,kind,body,created FROM history WHERE task=?1 ORDER BY id DESC LIMIT ?2"
+    let room = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='panel_turns' AND type='table')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let visible = if room {
+        "AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=history.task AND t.visible=0)"
     } else {
-        "SELECT id,task,actor,kind,body,created FROM history ORDER BY id DESC LIMIT ?2"
+        ""
     };
-    let mut st = db.prepare_cached(sql)?;
+    let sql = format!(
+        "SELECT id,task,actor,kind,body,created FROM history WHERE (?1 IS NULL OR task=?1) {visible} ORDER BY id DESC LIMIT ?2"
+    );
+    let mut st = db.prepare_cached(&sql)?;
     let mut rows = st.query(params![id, limit])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {

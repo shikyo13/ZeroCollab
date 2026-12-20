@@ -292,14 +292,19 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
                 args["criteria"],
                 args["inputs"]
             );
-            let id = if members.is_empty() {
-                decisions::project_review(&tx, &settings, &task, channel, &actor, &brief)?
-            } else {
+            if !members.is_empty() {
                 let participants: Vec<_> =
                     members.iter().map(|s| s.trim_start_matches('@')).collect();
-                decisions::start(&tx, &settings, &brief, &participants, true)?;
-                text(&decisions::state(&tx, channel)?, "id").to_owned()
-            };
+                for who in &participants {
+                    ensure!(enabled(&settings, who), "Unavailable reviewer @{who}");
+                }
+                settings["agents"]
+                    .as_object_mut()
+                    .context("Missing team")?
+                    .retain(|k, _| participants.contains(&k.as_str()));
+            }
+            let id = decisions::project_review(&tx, &settings, &task, channel, &actor, &brief)?;
+            tx.execute("UPDATE jobs SET info=json_set(info,'$.panel_wait',?1,'$.panel_pending',json('true')) WHERE token=?2",params![id,key])?;
             activity(&tx, &task, &actor, "panel", text(args, "question"))?;
             json!({"panel":id})
         }
