@@ -221,6 +221,24 @@ impl Studio {
                                     self.page = Page::Overview;
                                     ui.close();
                                 }
+                                ui.separator();
+                                if self.keep_running()
+                                    && ui.button("Keep running in background").clicked()
+                                {
+                                    ui.ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                    ui.close();
+                                }
+                                let label = if self.keep_running() {
+                                    "Quit and interrupt work"
+                                } else {
+                                    "Quit ZeroCollab"
+                                };
+                                if ui.button(label).clicked() {
+                                    self.quitting = true;
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                    ui.close();
+                                }
                             },
                         );
                         if let Some(id) = switch {

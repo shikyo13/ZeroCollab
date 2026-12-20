@@ -361,7 +361,9 @@ impl Desktop {
         self.find("Board", None)?;
         if !matches!(
             phase,
-            "progress"
+            "release-board"
+                | "release-reopen"
+                | "progress"
                 | "results"
                 | "browse"
                 | "tour"
@@ -474,6 +476,38 @@ impl Desktop {
             self.find("Tasks", None)?;
         }
         match phase {
+            "release-board" | "release-reopen" => {
+                self.find("+ New task", None)?;
+                let message = "replicate with a new sample";
+                if phase == "release-board" {
+                    self.capture_named("board")?;
+                    self.click("+ New task")?;
+                    self.type_into("Title", &self.title)?;
+                    self.click("Create task")?;
+                    self.find("Edit", None)?;
+                    self.click("Edit")?;
+                    self.type_into("Details", "repeat the held out test")?;
+                    self.click("Save changes")?;
+                    self.find("Edit", None)?;
+                    self.capture_named("task")?;
+                    self.click("Chat")?;
+                    self.click("Just post")?;
+                    self.type_into("Message", message)?;
+                    self.click("Send")?;
+                } else {
+                    self.find(&self.title, None)?;
+                    self.capture_named("board")?;
+                    self.click("Chat")?;
+                }
+                self.find(message, None)?;
+                self.capture_named("chat")?;
+                self.click("Live")?;
+                self.find("Live", None)?;
+                std::thread::park_timeout(Duration::from_millis(180));
+                self.capture_named("live")?;
+                self.click("Board")?;
+                self.find("+ New task", None)?;
+            }
             "share" => {
                 self.click("Chat")?;
                 self.click("Attachments")?;

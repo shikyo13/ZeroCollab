@@ -110,10 +110,7 @@ fn main() -> Result<()> {
         return reference();
     }
     let launch = source()?;
-    let mut app = Studio::new(launch);
-    if std::env::args_os().len() == 1 {
-        app.page = zerocollab::studio::Page::Overview;
-    }
+    let app = Studio::new(launch);
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()

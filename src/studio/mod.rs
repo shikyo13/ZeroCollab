@@ -191,6 +191,7 @@ pub struct Studio {
     modal_project: String,
     scroll_to_end: bool,
     pub preview: bool,
+    quitting: bool,
 }
 impl Studio {
     #[cfg(not(windows))]
@@ -276,6 +277,7 @@ impl Studio {
             modal_project: String::new(),
             scroll_to_end: true,
             preview: false,
+            quitting: false,
         }
     }
 
@@ -995,7 +997,23 @@ impl Studio {
         self.configured = Some(self.light);
     }
 
+    fn keep_running(&self) -> bool {
+        self.native
+            && !self.quitting
+            && self.runtime["paused"] != true
+            && items(&self.runtime, "jobs").iter().any(|j| {
+                j["state"] == "running"
+                    || (j["state"] == "queued" && self.runtime["link"]["connected"] == true)
+            })
+    }
+    fn handle_close(&self, ctx: &egui::Context) {
+        if self.keep_running() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
     pub fn draw(&mut self, ctx: &egui::Context) {
+        self.handle_close(ctx);
         if let Some(body) = self.clipboard_post.take() {
             ctx.copy_text(body);
         }
@@ -1224,6 +1242,38 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.draw(ctx)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
+    let mut studio = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    assert!(studio.page == Page::Board);
+    studio.runtime = json!({"jobs":[{"state":"running"}],"paused":false});
+    let ctx = egui::Context::default();
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let result = ctx.run(input, |ctx| studio.handle_close(ctx));
+    let controls = &result.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(controls.contains(&egui::ViewportCommand::CancelClose));
+    assert!(controls.contains(&egui::ViewportCommand::Minimized(true)));
+    studio.quitting = true;
+    assert!(!studio.keep_running());
+    studio.quitting = false;
+    studio.runtime["jobs"][0]["state"] = json!("queued");
+    assert!(!studio.keep_running());
+    studio.runtime["link"] = json!({"connected":true});
+    assert!(studio.keep_running());
+    studio.runtime["paused"] = json!(true);
+    assert!(!studio.keep_running());
 }
 
 #[cfg(test)]

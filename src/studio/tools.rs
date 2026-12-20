@@ -120,23 +120,20 @@ fn exchange(mut tx: impl Write, mut rx: impl BufRead, tool: &str, args: V) -> Re
     )?;
     response(&mut rx, 2)
 }
-fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> Result<V> {
-    ensure!(
-        path.is_absolute()
-            && path.is_file()
-            && (!cfg!(windows)
-                || path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("exe"))),
-        "Choose a trusted local executable"
-    );
-    let tmp = tempfile::Builder::new().prefix("zc-mcp-").tempdir()?;
+fn call(
+    path: &Path,
+    params: &str,
+    tool: &str,
+    args: V,
+    cancel: &AtomicBool,
+    folder: &Path,
+) -> Result<V> {
     let mut cmd = Command::new(path);
     cmd.args(params.lines().filter(|s| !s.is_empty()))
-        .current_dir(tmp.path())
+        .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     crate::providers::inherit_tools(&mut cmd);
     #[cfg(windows)]
     {
@@ -155,7 +152,13 @@ fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> 
     };
     let input = child.stdin.take().context("Missing tool input")?;
     let output = child.stdout.take().context("Missing tool output")?;
+    let mut errors = child.stderr.take().context("Missing diagnostic pipe")?;
     std::thread::scope(|scope| -> Result<V> {
+        let diagnostics = scope.spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            errors.read_to_end(&mut bytes).map(|_| bytes)
+        });
         let work = scope
             .spawn(move || exchange(input, BufReader::with_capacity(65536, output), tool, args));
         while !work.is_finished() && !cancel.load(Ordering::Acquire) {
@@ -175,7 +178,16 @@ fn call(path: &Path, params: &str, tool: &str, args: V, cancel: &AtomicBool) -> 
         drop(guard);
         let value = work.join().map_err(|_| anyhow::anyhow!("Tool stopped"))?;
         ensure!(!cancelled, "Tool cancelled");
-        value
+        let diagnostics = diagnostics
+            .join()
+            .map_err(|_| anyhow::anyhow!("Tool diagnostics stopped"))??;
+        match value {
+            Err(error) if !diagnostics.is_empty() => Err(anyhow::anyhow!(
+                "{error:#}\n{}",
+                String::from_utf8_lossy(&diagnostics).trim()
+            )),
+            other => other,
+        }
     })
 }
 
@@ -260,6 +272,31 @@ fn local_presets() -> Option<PathBuf> {
     Some(crate::data_root(base).join("plugins.sqlite"))
 }
 
+fn server_path(path: &Path, folder: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    if path.components().count() > 1 {
+        return Ok(folder.join(path));
+    }
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let extensions = std::env::var("PATHEXT").unwrap_or_default();
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(path);
+        if candidate.is_file() {
+            return Ok(std::path::absolute(candidate)?);
+        }
+        if cfg!(windows) && candidate.extension().is_none() {
+            for ext in extensions.split(';').filter(|s| !s.is_empty()) {
+                let file = candidate.with_extension(ext.trim_start_matches('.'));
+                if file.is_file() {
+                    return Ok(std::path::absolute(file)?);
+                }
+            }
+        }
+    }
+    anyhow::bail!("Server not found on PATH. Choose its executable or launcher.")
+}
 fn verified_call(
     path: &Path,
     flags: &str,
@@ -267,7 +304,10 @@ fn verified_call(
     args: V,
     stop: &AtomicBool,
     expected: &str,
+    folder: &Path,
 ) -> Result<V> {
+    let resolved = server_path(path, folder)?;
+    let path = resolved.as_path();
     use sha2::{Digest, Sha256};
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
@@ -275,10 +315,6 @@ fn verified_call(
     {
         use std::os::windows::fs::OpenOptionsExt;
         open.share_mode(1);
-        ensure!(
-            matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_))),
-            "Choose a local program"
-        );
     }
     let mut file = open.open(path)?;
     ensure!(file.metadata()?.is_file(), "Select the server executable");
@@ -290,7 +326,7 @@ fn verified_call(
         "Plugin executable changed. Inspect it and trust the new file before use."
     );
     ensure!(!stop.load(Ordering::Acquire), "Cancelled");
-    let mut response = call(path, flags, tool, args, stop)?;
+    let mut response = call(path, flags, tool, args, stop, folder)?;
     if tool.is_empty() {
         response["executable_sha256"] = json!(hash);
     }
@@ -308,7 +344,7 @@ impl Tools {
     pub fn stop(&mut self) {
         self.task.take();
     }
-    fn run(&mut self, ctx: &egui::Context, listing: bool, expand: bool) {
+    fn run(&mut self, ctx: &egui::Context, listing: bool, expand: bool, folder: &Path) {
         if self.busy() {
             return;
         }
@@ -334,6 +370,7 @@ impl Tools {
         };
         let ctx = ctx.clone();
         let path = PathBuf::from(&self.path);
+        let folder = folder.to_owned();
         let flags = self.flags.clone();
         let expected = self.expected.clone();
         if listing && !expand {
@@ -351,7 +388,9 @@ impl Tools {
         self.message = "Running locally…".into();
         self.result.clear();
         std::thread::spawn(move || {
-            let _ = tx.send(verified_call(&path, &flags, &tool, args, &stop, &expected));
+            let _ = tx.send(verified_call(
+                &path, &flags, &tool, args, &stop, &expected, &folder,
+            ));
             ctx.request_repaint();
         });
     }
@@ -401,6 +440,10 @@ impl Tools {
 }
 impl Studio {
     pub(super) fn local_tools(&mut self, ui: &mut Ui, p: Paint) {
+        let folder = match field(&self.settings, "repository") {
+            "" => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            value => PathBuf::from(value),
+        };
         let t = &mut self.tools;
         if !t.loaded {
             t.loaded = true;
@@ -416,7 +459,7 @@ impl Studio {
         let mut draft = false;
         rooms::card(ui, p, |ui| {
             ui.label(design::title("Local tools   ·   MCP", 19.));
-            ui.small("Run a trusted stdio server with your permissions. Each request starts a fresh process. Saved launches remember the path and arguments on this device. Never save secrets. Results stay here until you share them.");
+            ui.small(format!("Run in {}", folder.display()));
             ui.add_enabled_ui(!t.busy(), |ui| {
                 let mut changed = false;
                 let mut forget = None;
@@ -518,7 +561,7 @@ impl Studio {
                     .add_enabled(!t.path.is_empty(), Button::new("Trust and list tools"))
                     .clicked()
                 {
-                    t.run(ui.ctx(), true, false);
+                    t.run(ui.ctx(), true, false, &folder);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -539,7 +582,7 @@ impl Studio {
                     let cap = ui.label("Filter tools");
                     if ui.text_edit_singleline(&mut t.filter).labelled_by(cap.id).changed(){t.page=0;}
                     if t.catalog["partial"]==true && ui.button("Load all pages").on_hover_text("Start a fresh session and fetch this server’s remaining tools").clicked(){
-                        t.run(ui.ctx(),true,true);
+                        t.run(ui.ctx(),true,true,&folder);
                     }
                     if ui.button("Save plugin").on_hover_text("Remember the executable, its SHA-256 and arguments locally. Trust is always explicit.").clicked(){
                         let item=Preset{path:t.path.clone(),flags:t.flags.clone(),hash:t.expected.clone()};
@@ -616,7 +659,7 @@ impl Studio {
                     )
                     .labelled_by(cap.id);
                     if ui.button(format!("Run {} once", t.selected)).clicked() {
-                        t.run(ui.ctx(), false,false);
+                        t.run(ui.ctx(), false,false,&folder);
                     }
                 }
             });
@@ -734,7 +777,8 @@ mod tests {
         let path = linework().context("Install Linework")?;
         let cancel = AtomicBool::new(false);
         let db = rusqlite::Connection::open_in_memory()?;
-        let list = verified_call(&path, "serve", "", V::Null, &cancel, "")?;
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let list = verified_call(&path, "serve", "", V::Null, &cancel, "", folder)?;
         let entry = Preset {
             path: path.display().to_string(),
             flags: "serve".into(),
@@ -742,10 +786,18 @@ mod tests {
         };
         ensure!(saved(&db, Some((&entry, false)))?.len() == 1);
         ensure!(
-            verified_call(&path, "serve", "", V::Null, &cancel, &"0".repeat(64))
-                .unwrap_err()
-                .to_string()
-                .contains("changed")
+            verified_call(
+                &path,
+                "serve",
+                "",
+                V::Null,
+                &cancel,
+                &"0".repeat(64),
+                folder
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
         );
         ensure!(saved(&db, Some((&entry, true)))?.is_empty());
         ensure!(
@@ -757,9 +809,10 @@ mod tests {
             &path,
             "serve",
             "info",
-            json!({"path":file}),
+            json!({"path":"Cargo.toml"}),
             &cancel,
             &entry.hash,
+            folder,
         )?;
         ensure!(
             v["isError"] == false
