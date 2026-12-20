@@ -1,2 +1,0 @@
-# Application dependency authority is pyproject.toml. Install motion separately.
--e .
