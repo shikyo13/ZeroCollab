@@ -68,8 +68,37 @@ pub(crate) fn snapshot(source: &str, phase: &str) -> Result<V> {
         "Unknown skill scope"
     );
     Ok(
-        json!({"name":name,"version":version,"description":use_when,"phase":phase,"sha256":digest(&src),"source":src}),
+        json!({"name":name,"version":version,"description":use_when,"phase":phase,"sha256":digest(&src),"scope_hash":digest(&format!("{phase}\0{src}")),"source":src}),
     )
+}
+
+// Upgrade prior source-only approvals once. Validate all stored fields
+// before preserving the phase recorded by the old client.
+pub(crate) fn migrate_scopes(c: &mut V) {
+    for member in c["agents"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+    {
+        for skill in member
+            .get_mut("skills")
+            .and_then(V::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if skill.get("scope_hash").is_none()
+                && let (Some(src), Some(phase)) =
+                    (skill["source"].as_str(), skill["phase"].as_str())
+                && let Ok(mut expected) = snapshot(src, phase)
+                && let Some(hash) = expected
+                    .as_object_mut()
+                    .and_then(|o| o.remove("scope_hash"))
+                && *skill == expected
+            {
+                skill["scope_hash"] = hash;
+            }
+        }
+    }
 }
 
 pub(crate) fn change(member: &mut V, grant: &V) -> Result<()> {
@@ -92,7 +121,9 @@ pub(crate) fn change(member: &mut V, grant: &V) -> Result<()> {
             phase,
         )?;
         ensure!(
-            item["name"] == name && item["sha256"] == grant["sha256"],
+            item["name"] == name
+                && item["sha256"] == grant["sha256"]
+                && item["scope_hash"] == grant["scope_hash"],
             "Skill changed before approval"
         );
         if let Some(i) = at {
@@ -146,6 +177,19 @@ fn pin_scope_replace_and_revoke() {
     change(&mut v, &s).unwrap();
     assert!(for_turn(&v, "delegate").unwrap().0.is_empty());
     assert_eq!(for_turn(&v, "review").unwrap().1[0]["sha256"], s["sha256"]);
+    let mut widened = v.clone();
+    widened["skills"][0]["phase"] = json!("all");
+    assert!(for_turn(&widened, "answer").is_err());
+    let mut altered = s.clone();
+    altered["phase"] = json!("all");
+    assert!(change(&mut json!({}), &altered).is_err());
+    let mut old = json!({"agents":{"a":v}});
+    old["agents"]["a"]["skills"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("scope_hash");
+    migrate_scopes(&mut old);
+    assert_eq!(old["agents"]["a"], v);
     let mut swapped = v.clone();
     swapped["skills"][0]["source"] = json!(BUILTINS[1].1);
     assert!(for_turn(&swapped, "review").is_err());

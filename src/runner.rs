@@ -212,7 +212,9 @@ pub(crate) fn stream<T: Send>(
         #[cfg(windows)]
         {
             closed.store(true, Ordering::Release);
-            if status.as_ref().is_ok_and(|s| s.success()) {
+            // A CLI can fail after successfully starting a service. An
+            // explicit stop or owner timeout still tears down the tree.
+            if status.is_ok() {
                 platform::release(&guard).context("Could not detach background jobs")?;
             }
             drop(guard);
@@ -267,29 +269,35 @@ fn a_detached_experiment_survives_its_launching_turn() -> Result<()> {
             .stderr(Stdio::null())
             .spawn()?;
         listener.accept()?.0.read_exact(&mut [0])?;
+        if std::env::var_os("ZC_TEST_PROVIDER_FAILED").is_some() {
+            std::process::exit(7);
+        }
         return Ok(());
     }
-    command
-        .env("ZC_TEST_DETACHED", "provider")
-        .env("ZC_TEST_OBSERVER", listener.local_addr()?.to_string());
-    let output = run(
-        command,
-        vec![],
-        &AtomicBool::new(false),
-        Duration::from_secs(20),
-    )?;
-    ensure!(
-        output.status.success(),
-        "Launch failed: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    listener.set_nonblocking(true)?;
-    let (mut stream, _) = listener.accept()?;
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.write_all(b"ping")?;
-    let mut response = [0; 4];
-    stream.read_exact(&mut response)?;
-    assert_eq!(&response, b"ping");
+    for failed in [false, true] {
+        let mut launcher = Command::new(std::env::current_exe()?);
+        launcher.args(["--exact", test.name().context("test name")?]);
+        if failed {
+            launcher.env("ZC_TEST_PROVIDER_FAILED", "1");
+        }
+        launcher
+            .env("ZC_TEST_DETACHED", "provider")
+            .env("ZC_TEST_OBSERVER", listener.local_addr()?.to_string());
+        let output = run(
+            launcher,
+            vec![],
+            &AtomicBool::new(false),
+            Duration::from_secs(20),
+        )?;
+        assert_eq!(output.status.code(), Some(if failed { 7 } else { 0 }));
+        listener.set_nonblocking(true)?;
+        let (mut stream, _) = listener.accept()?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(b"ping")?;
+        let mut response = [0; 4];
+        stream.read_exact(&mut response)?;
+        assert_eq!(&response, b"ping");
+    }
     Ok(())
 }

@@ -850,8 +850,15 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     assert!(claim(&mut r.data.db, 1).unwrap().is_none());
     let mut options = config(&r.data.db).unwrap();
     options["agents"]["codex"]["skills"] = json!([{"source":"Private A"}]);
+    options["agents"]["codex"]["role"] = json!("Private A");
+    options["agents"]["codex"]["env_account"] = json!(true);
     save(&r.data.db, &options).unwrap();
-    control(&mut r, "project_add", json!({"name":"Next"})).unwrap();
+    control(
+        &mut r,
+        "project_add",
+        json!({"name":"Next","team":"current"}),
+    )
+    .unwrap();
     let other: String = r
         .catalog
         .db
@@ -863,6 +870,10 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     let old = r.stream.clone();
     send(&mut r, json!({"action":"pause"})).unwrap();
     control(&mut r, "project_switch", json!({"id":other})).unwrap();
+    assert_ne!(
+        config(&r.data.db).unwrap()["agents"]["codex"]["env_account"],
+        true
+    );
     assert!(
         !config(&r.data.db)
             .unwrap()
@@ -2756,15 +2767,120 @@ fn independence_follows_the_receipt_when_profiles_change() -> Result<()> {
         "edit_member",
         json!({"name":"opus","engine":"gemini"}),
     )?;
-    assert!(claim(&mut r.data.db, 2)?.is_none());
+    // A changed handle must not redirect a queued review to the author.
+    let reviewer = call(&mut r, 2, "gemini");
+    assert_eq!(reviewer["effort"], "xhigh");
+    assert_eq!(config(&r.data.db)?["agents"]["gemini"]["engine"], "opus");
+    assert_eq!(
+        r.data
+            .db
+            .query_row("SELECT actor FROM jobs WHERE task=?1", [id], |row| row
+                .get::<_, String>(
+                0
+            ))?,
+        "gemini"
+    );
+    deliver(&mut r, &reviewer, "approve", "")?;
+    Ok(())
+}
+
+#[test]
+fn routing_survives_edits_and_retries_without_forwarding_chat() -> Result<()> {
+    let (dir, mut r) = home();
+    let chat = |r: &mut Room, message: &str| {
+        send(
+            r,
+            json!({"action":"message","channel":"general","update":format!("@opus {message}")}),
+        )
+    };
+    send(&mut r, json!({"action":"resume"}))?;
+    chat(&mut r, "first-BLUE")?;
+    let first = call(&mut r, 0, "opus");
+    deliver(&mut r, &first, "answer", "")?;
+    chat(&mut r, "second-RED")?;
     control(
         &mut r,
         "edit_member",
-        json!({"name":"gemini","engine":"gemini"}),
+        json!({"name":"opus","engine":"gemini","effort":"xhigh"}),
     )?;
+    drop(r);
+    let mut r = Room::open(dir.path().join("Studio"), false)?;
+    let second = call(&mut r, 1, "opus");
+    assert!(text(&second, "prompt").contains("first-BLUE"));
+    scheduler::failure(&mut r.data.db, text(&second, "key"), "provider outage")?;
+    r.data.db.execute("UPDATE jobs SET due=unixepoch()", [])?;
+    let retry = call(&mut r, 2, "opus");
+    assert_eq!(retry["effort"], "high");
+    deliver(&mut r, &retry, "answer", "")?;
+    chat(&mut r, "third-GREEN")?;
+    let third = call(&mut r, 3, "gemini");
+    assert!(
+        !text(&third, "prompt").contains("second-RED")
+            && !text(&third, "prompt").contains("Result of answer")
+            && third["resume"].is_null()
+    );
+    deliver(&mut r, &third, "answer", "")?;
+    control(
+        &mut r,
+        "edit_member",
+        json!({"name":"opus","engine":"gemini","effort":"xhigh","env_account":true}),
+    )?;
+    chat(&mut r, "fourth-ORANGE")?;
+    let fourth = call(&mut r, 4, "gemini");
+    assert!(
+        fourth["env_account"] == true
+            && !text(&fourth, "prompt").contains("third-GREEN")
+            && fourth["resume"].is_null()
+    );
+    Ok(())
+}
+
+#[test]
+fn approved_scope_controls_assignment_and_explicit_review() -> Result<()> {
+    let (_dir, mut r) = home();
+    let id = send(
+        &mut r,
+        json!({"action":"create","title":"Study","owner":"codex","details":"Assess all trials","next_action":"Verify all"}),
+    )?;
+    control(&mut r, "limits", json!({"agent_turns":1}))?;
+    control(
+        &mut r,
+        "exception",
+        json!({"approved":true,"task_id":id,"text":"Repeat all needed turns","agent_turns":0}),
+    )?;
+    send(&mut r, json!({"action":"update","task_id":id,"start":true}))?;
+    let skill = crate::skills::snapshot(crate::skills::BUILTINS[0].1, "review")?;
+    send(
+        &mut r,
+        json!({"action":"control","op":"skill","agent":"opus","body":skill}),
+    )?;
+    control(
+        &mut r,
+        "review",
+        json!({"task_id":id,"reviewer":"opus","revision":"r-1","text":"Review the experiment"}),
+    )?;
+    send(&mut r, json!({"action":"resume"}))?;
+    let review = call(&mut r, 0, "opus");
+    let prompt = text(&review, "prompt");
+    for needle in [
+        text(&skill, "source"),
+        "Assess all trials",
+        "r-1",
+        "Repeat all needed turns",
+        "Independently verify",
+    ] {
+        assert!(prompt.contains(needle), "{needle}");
+    }
+    deliver(&mut r, &review, "answer", "")?;
+    let first = call(&mut r, 1, "codex");
+    deliver(&mut r, &first, "delegate", "opus")?;
+    let worker = call(&mut r, 2, "opus");
+    deliver(&mut r, &worker, "deliver", "gemini")?;
+    control(&mut r, "exception", json!({"task_id":id,"revoke":true}))?;
+    assert!(claim(&mut r.data.db, 3)?.is_none());
     control(&mut r, "retry", json!({"task_id":id}))?;
-    let reviewer = call(&mut r, 3, "gemini");
-    deliver(&mut r, &reviewer, "approve", "")?;
+    let reviewer = call(&mut r, 4, "gemini");
+    assert!(!text(&reviewer, "prompt").contains("Repeat all needed turns"));
     Ok(())
 }
 

@@ -1,5 +1,91 @@
 use super::*;
 
+// Pin the execution identity when an assignment is offered. Operator changes to
+// availability, exceptions and project practices still take effect immediately.
+fn pin_route(info: &mut V, c: &V, actor: &str) {
+    if !info["routes"][actor].is_object() {
+        let a = &c["agents"][actor];
+        info["routes"][actor] = json!({"engine":a["engine"],"model":a["model"],
+            "effort":a["effort"],"port":a["port"],"env_account":a["env_account"]==true});
+    }
+}
+
+fn routed(c: &V, info: &V) -> V {
+    let mut result = c.clone();
+    for (actor, route) in info["routes"].as_object().into_iter().flatten() {
+        if let Some(a) = result["agents"][actor].as_object_mut() {
+            a.extend(
+                route
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+    }
+    result
+}
+
+pub(super) fn pin_existing(db: &Connection, c: &V, actor: &str) -> Result<()> {
+    // Jobs created by earlier builds have no route yet.
+    let mut q = db.prepare("SELECT task,info FROM jobs WHERE actor=?1")?;
+    let jobs = q
+        .query_map([actor], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, raw) in jobs {
+        let mut info: V = serde_json::from_str(&raw)?;
+        if info["routes"][actor].is_null() {
+            pin_route(&mut info, c, actor);
+            db.execute(
+                "UPDATE jobs SET info=?1 WHERE task=?2",
+                params![info.to_string(), id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn lineage(db: &Connection, task: &str) -> Result<Vec<V>> {
+    let mut q=db.prepare_cached("WITH RECURSIVE lineage(id,depth) AS (VALUES(?1,0) UNION ALL SELECT s.parent,depth+1 FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT w.id,w.title,w.details,w.next FROM lineage JOIN work w USING(id) ORDER BY depth DESC")?;
+    Ok(q.query_map([task],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"details":r.get::<_,String>(2)?,"next":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn approved<'a>(c: &'a V, tasks: &[V]) -> Vec<&'a V> {
+    std::iter::once("project")
+        .chain(tasks.iter().map(|t| text(t, "id")))
+        .filter_map(|scope| c["exceptions"].get(scope))
+        .collect()
+}
+
+fn override_turns(exceptions: &[&V]) -> Option<u64> {
+    exceptions
+        .iter()
+        .rev()
+        .find_map(|e| e["agent_turns"].as_u64())
+}
+
+pub(super) fn turn_exception(db: &Connection, c: &V, task: &str) -> Result<Option<u64>> {
+    Ok(override_turns(&approved(c, &lineage(db, task)?)))
+}
+
+fn turns(c: &V, task: &str, exceptions: &[&V]) -> u64 {
+    override_turns(exceptions)
+        .or_else(|| {
+            if c["goal"]["id"] == task {
+                c["goal"]["max_rounds"].as_u64()
+            } else {
+                c["limits"]["agent_turns"].as_u64()
+            }
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn task_turns(db: &Connection, c: &V, task: &str) -> Result<u64> {
+    Ok(turns(c, task, &approved(c, &lineage(db, task)?)))
+}
+
 pub(super) fn enqueue(
     db: &Connection,
     c: &V,
@@ -31,11 +117,8 @@ pub(super) fn enqueue(
     }
     plan["step"] = json!(0);
     plan["lead"] = json!(actor);
-    plan["limit"] = if phase == "project" && c["goal"]["id"] == task {
-        c["goal"]["max_rounds"].clone()
-    } else {
-        c["limits"]["agent_turns"].clone()
-    };
+    plan["limit"] = json!(task_turns(db, c, task)?);
+    pin_route(&mut plan, c, actor);
     if phase == "delegate" {
         ensure!(
             !matches!(plan["limit"].as_u64(), Some(1 | 2)),
@@ -192,7 +275,16 @@ pub(super) fn checkin(db: &mut Connection) -> Result<bool> {
                 continue;
             }
             let manager = manager.to_owned();
-            tx.execute("UPDATE jobs SET actor=?1,info=json_set(info,'$.reason','Scheduled manager check-in','$.lead',?1) WHERE task=?2",params![manager,task])?;
+            let raw: String =
+                tx.query_row("SELECT info FROM jobs WHERE task=?1", [&task], |r| r.get(0))?;
+            let mut info: V = serde_json::from_str(&raw)?;
+            pin_route(&mut info, &c, &manager);
+            info["reason"] = json!("Scheduled manager check-in");
+            info["lead"] = json!(manager);
+            tx.execute(
+                "UPDATE jobs SET actor=?1,info=?2 WHERE task=?3",
+                params![manager, info.to_string(), task],
+            )?;
             tx.execute(
                 "UPDATE work SET owner=?1 WHERE id=?2",
                 params![manager, task],
@@ -423,28 +515,20 @@ fn select_turn(
             .context("Invalid turn")?
             .checked_add(1)
             .context("Invalid turn")?;
-        let mut assignments = Vec::new();
-        let mut scopes = vec!["project".to_owned()];
-        let mut q=tx.prepare_cached("WITH RECURSIVE lineage(id,depth) AS (VALUES(?1,0) UNION ALL SELECT s.parent,depth+1 FROM subtasks s JOIN lineage l ON s.child=l.id) SELECT w.id,w.title,w.details,w.next FROM lineage JOIN work w USING(id) ORDER BY depth DESC")?;
-        for row in q.query_map([&id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"details":r.get::<_,String>(2)?,"next":r.get::<_,String>(3)?})))? {
-            let row=row?;
-            scopes.push(text(&row,"id").to_owned());
-            if row["id"]!=id {assignments.push(row);}
-        }
-        drop(q);
-        let exceptions: Vec<_> = scopes
-            .iter()
-            .filter_map(|scope| c["exceptions"].get(scope))
-            .collect();
+        let mut assignments = lineage(&tx, &id)?;
+        let exceptions = approved(&c, &assignments);
+        assignments.pop();
         let setting = |k: &str| exceptions.iter().rev().find_map(|value| value[k].as_u64());
-        let default_cap = if info["extended"] == true {
-            info["limit"].as_u64().unwrap_or_default()
-        } else if c["goal"]["id"] == id {
-            c["goal"]["max_rounds"].as_u64().unwrap_or_default()
+        let base = turns(&c, &id, &exceptions);
+        let cap = if info["extended"] == true
+            && info["extension_base"]
+                .as_u64()
+                .is_none_or(|prior| prior == base)
+        {
+            info["limit"].as_u64().unwrap_or(base)
         } else {
-            c["limits"]["agent_turns"].as_u64().unwrap_or_default()
+            base
         };
-        let cap = setting("agent_turns").unwrap_or(default_cap);
         if cap != 0 && step > cap {
             hold(
                 &tx,
@@ -455,6 +539,8 @@ fn select_turn(
             tx.commit()?;
             return Ok(None);
         }
+        pin_route(&mut info, &c, &actor);
+        let c = routed(&c, &info);
         let targets = choices(&c, &[&actor]);
         let reviewers = reviewers(&c, &actor, text(&info, "lead"));
         let phase = phase.clone();
@@ -468,12 +554,22 @@ fn select_turn(
             tx.commit()?;
             return Ok(None);
         }
+        let requested_review = if let Some(record) = info["record"].as_i64() {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE id=?1 AND kind='review')",
+                [record],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
         let instructions=match phase.as_str(){
         "delegate"=>format!("You are the lead. Select one delegate from {targets:?}. Give a concrete plan, one useful original insight, and a falsifiable acceptance check. Return decision delegate, to the selected handle."),
         "deliver"=>format!("You are offered this task. If you can accept, perform the requested work now and give a self-contained deliverable. Choose a reviewer in {reviewers:?}. Return decision deliver, accept true, to the reviewer. If blocked, decline with accept false and decision block."),
         "correct"=>"Address the independent findings. Return a complete corrected deliverable with decision deliver, accept true, to the same reviewer.".to_string(),
         "review"=>"Independently work through the actual problem. Look for a concrete counterexample, missing deliverable or unsupported claim. Return decision approve only if the candidate meets the brief, otherwise decision revise with actionable findings. Include a specific check and its computed result.".into(),
         "answer" if info["panel"].is_string()=>format!("{} Inspect the actual source, evidence and supervisor record directly. Keep your conclusions private until submission. Put your reply in text. The decision field must literally contain the string 'answer', even when voting. Put any vote at the beginning of text.",decisions::instruction(info["round"].as_u64().context("Unknown discussion round")?)?),
+        "answer" if requested_review=>"Independently verify the referenced work against the original request and the primary evidence. Challenge the supervisor's interpretation. Report what you inspected, your checks, findings, disagreements and any missing evidence. Return decision answer. A report does not approve the work.".into(),
         "answer"=>"Answer directly with your actual result. Return decision answer.".into(),
         "project"=>String::new(),
         _=>bail!("Unknown phase")
@@ -548,13 +644,14 @@ fn select_turn(
             let report:Option<String>=tx.query_row("SELECT body FROM records WHERE ref=?1 AND task=?2 AND kind='decision' ORDER BY id DESC LIMIT 1",params![panel,id],|r|r.get(0)).optional()?;
             context["independent_review"] = json!(report);
         }
-        let practice_phase = if info["check"].is_string() || info["panel"].is_string() {
-            "review"
-        } else if phase == "project" {
-            if step == 1 { "delegate" } else { "deliver" }
-        } else {
-            &phase
-        };
+        let practice_phase =
+            if requested_review || info["check"].is_string() || info["panel"].is_string() {
+                "review"
+            } else if phase == "project" {
+                if step == 1 { "delegate" } else { "deliver" }
+            } else {
+                &phase
+            };
         let (practices, pins) = match crate::skills::for_turn(who, practice_phase) {
             Ok(approved) => approved,
             Err(_) => {
@@ -622,12 +719,22 @@ fn select_turn(
             );
         }
         let model = providers::profile_model(who)?;
+        let identity = providers::digest(
+            &json!([
+                engine,
+                model,
+                providers::effort(engine, model, text(who, "effort")),
+                who["env_account"] == true,
+                who["port"]
+            ])
+            .to_string(),
+        );
         let resume = prior_context(
             &tx,
             &run,
             &id,
             &actor,
-            &model,
+            &identity,
             if folder.is_some() { engine } else { "local" },
             &mut context,
         )?;
@@ -691,6 +798,10 @@ fn select_turn(
         ));
         tx.execute("INSERT INTO attempts(token,run,task,actor,model,effort,prompt,started) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())",
         params![key,run,id,actor,text(&frame,"model"),text(&frame,"effort"),prompt])?;
+        tx.execute(
+            "INSERT INTO turn_routes(token,identity) VALUES(?1,?2)",
+            params![key, identity],
+        )?;
         info["model"] = frame["model"].clone();
         info["input"] = json!(providers::digest(&prompt));
         info["bytes"] = json!(prompt.len());
@@ -736,7 +847,7 @@ fn prior_context(
     run: &str,
     task: &str,
     actor: &str,
-    model: &str,
+    identity: &str,
     provider: &str,
     context: &mut V,
 ) -> Result<Option<String>> {
@@ -746,10 +857,10 @@ fn prior_context(
          FROM chat_turns current JOIN chat_turns prev
            ON prev.channel=current.channel AND prev.actor=current.actor AND prev.post<current.post
          JOIN receipts r ON r.task=prev.task AND r.actor=prev.actor AND r.phase='answer'
-         JOIN work w ON w.id=prev.task
+         JOIN work w ON w.id=prev.task JOIN turn_routes route ON route.token=r.token AND route.identity=?3
          WHERE current.task=?1 AND current.actor=?2 AND w.status IN ('review','done')
          ORDER BY prev.post DESC,r.id DESC LIMIT 1",
-            params![task, actor],
+            params![task, actor,identity],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -763,9 +874,9 @@ fn prior_context(
         "SELECT json_extract(e.event,'$.session'),r.id FROM attempts a JOIN tool_events e ON e.token=a.token
          LEFT JOIN receipts r ON r.token=a.token
          WHERE a.token=coalesce((SELECT token FROM attempts WHERE task=?1 AND run=?2 AND actor=?3 ORDER BY rowid DESC LIMIT 1),?4)
-         AND a.model=?5 AND e.label='Session' AND json_extract(e.event,'$.provider')=?6
+         AND EXISTS(SELECT 1 FROM turn_routes WHERE token=a.token AND identity=?5) AND e.label='Session' AND json_extract(e.event,'$.provider')=?6
          ORDER BY e.id DESC LIMIT 1",
-        params![task,run,actor,chat.as_ref().map(|t| &t.0),model,provider],
+        params![task,run,actor,chat.as_ref().map(|t| &t.0),identity,provider],
         |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((session, receipt)) = prior
         && !session.is_empty()
@@ -834,6 +945,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
     let mut info: V = serde_json::from_str(&raw)?;
     let mut c = config(&tx)?;
     ensure!(enabled(&c, &actor), "Stopped member");
+    let roster = routed(&c, &info);
     let engine = text(&info, "engine").to_string();
     ensure!(
         !token.is_empty()
@@ -923,12 +1035,14 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
             info["unavailable"] = json!([]);
             info["recovery"] = V::Null;
             info["failures"] = json!(0);
-            let team = project_team(&c);
+            let team = project_team(&roster);
             let target = team
                 .iter()
                 .find(|s| s.as_str() == to)
-                .or_else(|| team.iter().find(|s| c["agents"][s]["engine"] == to));
-            let check = team.iter().find(|s| c["agents"][s]["engine"] != engine);
+                .or_else(|| team.iter().find(|s| roster["agents"][s]["engine"] == to));
+            let check = team
+                .iter()
+                .find(|s| roster["agents"][s]["engine"] != engine);
             let children = if steered || action != "delegate" {
                 Vec::new()
             } else {
@@ -1049,8 +1163,8 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
         }
         ("delegate", "delegate") => {
             ensure!(
-                choices(&c, &[&actor]).iter().any(|s| s == to)
-                    && !reviewers(&c, to, &actor).is_empty(),
+                choices(&roster, &[&actor]).iter().any(|s| s == to)
+                    && !reviewers(&roster, to, &actor).is_empty(),
                 "Invalid delegation or no independent reviewer"
             );
             tx.execute(
@@ -1094,7 +1208,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                 );
             }
             ensure!(
-                reviewers(&c, &actor, text(&info, "lead"))
+                reviewers(&roster, &actor, text(&info, "lead"))
                     .iter()
                     .any(|s| s == to),
                 "Independent provider required"
@@ -1158,6 +1272,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
     }
     post(&tx, &channel, &actor, body, &task, word)?;
     if let Some((phase, who, reason)) = next {
+        pin_route(&mut info, &c, &who);
         info["reason"] = json!(reason);
         tx.execute("UPDATE jobs SET phase=?2, actor=?3, state='queued',token='',due=unixepoch()+?5,info=?4 WHERE task=?1",params![task,phase,who,info.to_string(),delay])?;
         activity(

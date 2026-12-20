@@ -287,7 +287,7 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         let reviewer:String=db.query_row("SELECT actor FROM receipts WHERE task=?1 AND run=?2 AND phase='review' ORDER BY turn DESC LIMIT 1",params![id,text(&edit,"run")],|row|row.get(0))?;
         let worker = owner(db, &id)?;
         ensure!(
-            enabled(c, &reviewer) && reviewer != worker && c["limits"]["agent_turns"] != 1,
+            enabled(c, &reviewer) && reviewer != worker && scheduler::task_turns(db, c, &id)? != 1,
             "Enable the original reviewer and allow two turns to revise a file"
         );
         scheduler::enqueue(
@@ -549,6 +549,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     && (editing || c["agents"].get(name).is_none()),
                 "Use a unique lowercase handle"
             );
+            if editing {
+                scheduler::pin_existing(db, c, name)?;
+            }
             c["agents"][name] = member;
             c["agents"][name]["role"] = json!(msg);
         }
@@ -776,16 +779,22 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             let mut info: V = serde_json::from_str(&raw)?;
             info["manual_pause"] = V::Null;
             if state == "budget" {
-                let add = c["limits"]["agent_turns"].as_u64().unwrap_or_default();
+                // The goal's initial checkpoint has already been consumed.
+                // Continue under current owner settings, including explicit zero.
+                let scoped = scheduler::turn_exception(db, c, id)?;
+                let add = scoped
+                    .or_else(|| c["limits"]["agent_turns"].as_u64())
+                    .unwrap_or_default();
                 info["limit"] = json!(if add == 0 {
                     0
                 } else {
                     info["step"].as_u64().unwrap_or(0).saturating_add(add)
                 });
                 info["extended"] = json!(true);
-                if c["goal"]["id"] == id {
+                if c["goal"]["id"] == id && scoped.is_none() {
                     c["goal"]["max_rounds"] = info["limit"].clone();
                 }
+                info["extension_base"] = json!(scheduler::task_turns(db, c, id)?);
             }
             if info["folder"].is_string() {
                 info["unavailable"] = json!([]);

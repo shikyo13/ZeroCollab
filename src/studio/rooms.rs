@@ -22,6 +22,7 @@ pub(super) struct RoomControls {
     pub evidence: String,
     pub review: String,
     pub project_name: String,
+    pub include_roles: bool,
     pub repo: String,
 
     pub limit: Option<V>,
@@ -424,7 +425,7 @@ impl Studio {
         }
         card(ui, p, |ui| {
             ui.label(title("New project", 18.));
-            ui.small("Start with this team and a clean history. You can add a repository later.");
+            ui.checkbox(&mut self.admin.include_roles, "Copy team role instructions");
             let cap = ui.label("Project name");
             ui.add(
                 TextEdit::singleline(&mut self.admin.project_name)
@@ -445,7 +446,8 @@ impl Studio {
                 "Create project",
                 !self.admin.project_name.trim().is_empty(),
             ) {
-                self.control("project_add","",json!({"name":self.admin.project_name.trim(),"team":"current","path":self.admin.repo.trim()}));
+                self.control("project_add","",json!({"name":self.admin.project_name.trim(),"team":"current","include_roles":self.admin.include_roles,"path":self.admin.repo.trim()}));
+                self.admin.include_roles = false;
             }
         });
         let stopped = self.runtime["paused"] == true;

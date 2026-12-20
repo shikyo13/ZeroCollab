@@ -545,6 +545,10 @@ impl Studio {
         }
     });
     let exists=!self.desk.editing.is_empty();
+    if exists {
+        let assigned=items(&self.runtime,"jobs").iter().filter(|job|job["agent"]==self.desk.editing).count();
+        if assigned>0{ui.small(format!("Existing assignments keep their model and account ({assigned})."));}
+    }
     if !exists{
         let name=ui.label("Handle");
         ui.text_edit_singleline(&mut self.desk.handle).labelled_by(name.id);

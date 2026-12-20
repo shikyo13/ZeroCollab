@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-fn response(pipe: &mut impl BufRead, id: u32) -> Result<V> {
+fn response(out: &mut impl Write, pipe: &mut impl BufRead, id: u32) -> Result<V> {
     loop {
         let mut line = String::new();
         pipe.read_line(&mut line)?;
@@ -23,7 +23,15 @@ fn response(pipe: &mut impl BufRead, id: u32) -> Result<V> {
         );
         let mut r: V = serde_json::from_str(&line)?;
         ensure!(r["jsonrpc"] == "2.0", "Unknown response format");
-        if r["id"].is_null() && r["method"].is_string() {
+        if let Some(method) = r["method"].as_str() {
+            if !r["id"].is_null() {
+                let reply = if method == "ping" {
+                    json!({"jsonrpc":"2.0","id":r["id"],"result":{}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":r["id"],"error":{"code":-32601,"message":"Method not found"}})
+                };
+                send(out, reply)?;
+            }
             continue;
         }
         ensure!(
@@ -60,7 +68,7 @@ fn catalogue(mut tx: impl Write, mut rx: impl BufRead, full: bool) -> Result<V> 
             &mut tx,
             json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params}),
         )?;
-        let mut page = response(&mut rx, id)?;
+        let mut page = response(&mut tx, &mut rx, id)?;
         let entries = page["tools"].as_array_mut().context("Missing tools")?;
         for item in entries.iter() {
             let key = field(item, "name");
@@ -96,7 +104,7 @@ fn exchange(mut tx: impl Write, mut rx: impl BufRead, tool: &str, args: V) -> Re
         &mut tx,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"zerocollab","version":env!("CARGO_PKG_VERSION")}}}),
     )?;
-    let meta = response(&mut rx, 1)?;
+    let meta = response(&mut tx, &mut rx, 1)?;
     ensure!(
         matches!(
             field(&meta, "protocolVersion"),
@@ -118,7 +126,7 @@ fn exchange(mut tx: impl Write, mut rx: impl BufRead, tool: &str, args: V) -> Re
         &mut tx,
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}}),
     )?;
-    response(&mut rx, 2)
+    response(&mut tx, &mut rx, 2)
 }
 fn call(
     path: &Path,
@@ -152,7 +160,12 @@ fn call(
     };
     let input = child.stdin.take().context("Missing tool input")?;
     let output = child.stdout.take().context("Missing tool output")?;
-    let mut errors = child.stderr.take().context("Missing diagnostic pipe")?;
+    let errors = child.stderr.take().context("Missing diagnostic pipe")?;
+    #[cfg(windows)]
+    let closed = AtomicBool::new(false);
+    #[cfg(windows)]
+    let errors = crate::runner::platform::Drain(errors, &closed, None);
+    let mut errors = errors;
     std::thread::scope(|scope| -> Result<V> {
         let diagnostics = scope.spawn(move || {
             use std::io::Read;
@@ -175,7 +188,13 @@ fn call(
         let _ = child.kill();
         let _ = child.wait();
         #[cfg(windows)]
-        drop(guard);
+        {
+            closed.store(true, Ordering::Release);
+            if !cancelled {
+                crate::runner::platform::release(&guard)?;
+            }
+            drop(guard);
+        }
         let value = work.join().map_err(|_| anyhow::anyhow!("Tool stopped"))?;
         ensure!(!cancelled, "Tool cancelled");
         let diagnostics = diagnostics
@@ -422,14 +441,22 @@ impl Tools {
                 }
                 .into();
                 self.reveal = true;
-                self.result = items(&v, "content")
-                    .iter()
-                    .filter_map(|n| n["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if self.result.is_empty() {
-                    self.result = v.to_string();
-                }
+                let parts = items(&v, "content");
+                self.result = if !parts.is_empty()
+                    && v["structuredContent"].is_null()
+                    && parts.iter().all(|part| {
+                        part["type"] == "text"
+                            && part["text"].is_string()
+                            && part.as_object().is_some_and(|o| o.len() == 2)
+                    }) {
+                    parts
+                        .iter()
+                        .map(|p| field(p, "text"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    v.to_string()
+                };
             }
             Ok(Err(e)) => self.message = format!("{e:#}"),
             Err(mpsc::TryRecvError::Empty) => return,
@@ -751,7 +778,7 @@ mod tests {
         )?;
         assert!(encoded.len() > 8 * 1024 * 1024);
         let mut rx = BufReader::with_capacity(7, encoded.as_slice());
-        assert_eq!(response(&mut rx, 5)?["text"], data);
+        assert_eq!(response(&mut Vec::new(), &mut rx, 5)?["text"], data);
         let mut pages = Vec::new();
         for n in 2..=43 {
             let names = (0..110)
@@ -767,9 +794,39 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn server_ping_and_mixed_tool_results_survive() -> Result<()> {
+        let mut wire = Vec::new();
+        let mixed = json!({"content":[{"type":"text","text":"summary"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}],"structuredContent":{"verdict":"contradiction"}});
+        send(
+            &mut wire,
+            json!({"jsonrpc":"2.0","id":"server-id","method":"ping"}),
+        )?;
+        send(&mut wire, json!({"jsonrpc":"2.0","id":2,"result":mixed}))?;
+        let mut sent = Vec::new();
+        let result = response(&mut sent, &mut wire.as_slice(), 2)?;
+        assert_eq!(
+            serde_json::from_slice::<V>(&sent)?,
+            json!({"jsonrpc":"2.0","id":"server-id","result":{}})
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut state = Tools {
+            task: Some(Pending {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+                listing: false,
+            }),
+            ..Default::default()
+        };
+        tx.send(Ok(result))?;
+        state.poll();
+        assert_eq!(serde_json::from_str::<V>(&state.result)?, mixed);
+        Ok(())
+    }
+
+    #[test]
     fn reject_unrelated_rpc_response() {
         let mut wrong = &b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n"[..];
-        assert!(response(&mut wrong, 2).is_err());
+        assert!(response(&mut Vec::new(), &mut wrong, 2).is_err());
     }
     #[test]
     #[ignore = "Uses installed Linework"]

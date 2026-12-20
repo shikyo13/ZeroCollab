@@ -55,6 +55,7 @@ CREATE INDEX IF NOT EXISTS due_work ON jobs(state,due);
 CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,task TEXT NOT NULL REFERENCES work,run TEXT NOT NULL,turn INTEGER NOT NULL,token TEXT UNIQUE NOT NULL,actor TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')),data TEXT NOT NULL,UNIQUE(run,turn));
 CREATE INDEX IF NOT EXISTS task_results ON receipts(task,id DESC);
 CREATE TABLE IF NOT EXISTS attempts(token TEXT PRIMARY KEY,run TEXT,task TEXT,actor TEXT,model TEXT,effort TEXT,prompt TEXT,started INTEGER,error TEXT);
+CREATE TABLE IF NOT EXISTS turn_routes(token TEXT PRIMARY KEY REFERENCES attempts(token) ON DELETE CASCADE,identity TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS attempts_by_task ON attempts(task);
 CREATE INDEX IF NOT EXISTS attempts_by_profile ON attempts(actor,model,effort);
 CREATE TABLE IF NOT EXISTS pending_replies(token TEXT PRIMARY KEY REFERENCES attempts(token),data TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
@@ -201,6 +202,16 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         tx.execute("INSERT INTO options VALUES(1,?1)", [init.to_string()])?;
         tx.execute("UPDATE control SET paused=1", [])?;
     }
+    if !tx.query_row(
+        "SELECT COALESCE(json_extract(value,'$.scoped_skills'),0) FROM options WHERE id=1",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let mut c = config(&tx)?;
+        crate::skills::migrate_scopes(&mut c);
+        c["scoped_skills"] = json!(true);
+        save(&tx, &c)?;
+    }
     tx.commit()?;
     // Commit a durably received turn before deciding which calls need user recovery.
     scheduler::recover_received(&mut d.db)?;
@@ -333,15 +344,19 @@ impl Room {
                     )?;
                     let mut init = defaults();
                     let current = config(&self.data.db)?;
-                    for key in ["agents", "lead", "backup"] {
-                        init[key] = current[key].clone();
-                    }
-                    // Reuse the team identities. Approved practice files belong to
-                    // the project that selected them.
-                    if let Some(agents) = init["agents"].as_object_mut() {
-                        for agent in agents.values_mut() {
-                            if let Some(profile) = agent.as_object_mut() {
-                                profile.remove("skills");
+                    if b["team"] == "current" {
+                        for key in ["agents", "lead", "backup"] {
+                            init[key] = current[key].clone();
+                        }
+                        if let Some(agents) = init["agents"].as_object_mut() {
+                            for agent in agents.values_mut() {
+                                if let Some(p) = agent.as_object_mut() {
+                                    p.remove("skills");
+                                    p.remove("env_account");
+                                    if b["include_roles"] != true {
+                                        p.insert("role".into(), json!(""));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1219,7 +1234,10 @@ pub(crate) fn run(
                 let c = config(&room.data.db)?;
                 ensure!(
                     providers::NAMES.into_iter().all(|name| enabled(&c, name))
-                        && !matches!(c["limits"]["agent_turns"].as_u64(), Some(1..=5)),
+                        && !matches!(
+                            scheduler::task_turns(&room.data.db, &c, text(&input, "task_id"))?,
+                            1..=5
+                        ),
                     "Enable all three providers and allow six turns for a lab"
                 );
                 let id = text(&input, "task_id");
