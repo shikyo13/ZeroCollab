@@ -1323,7 +1323,16 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
             word,
             &format!("@{actor} → @{who}\n{body}"),
         )?;
-    } else if let Some(submission) = result {
+    } else if let Some(mut submission) = result {
+        // Keep the original response in receipts. File approvals bind the
+        // precise edit, so attach the record separately for those tasks.
+        if let Some(panel) = info["panel_wait"].as_str() {
+            let record = decisions::review_record(&tx, panel)?;
+            post(&tx, &channel, "room", &record, &task, "decision")?;
+            if phase == "project" {
+                submission = format!("{record}\n\n{submission}");
+            }
+        }
         if c["goal"]["id"] == task {
             c["goal"]["status"] = json!("review");
             c["goal"]["evidence"] = json!(submission);

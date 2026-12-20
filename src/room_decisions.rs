@@ -260,6 +260,82 @@ fn roll_call(db: &Connection, id: &str) -> Result<String> {
     Ok(lines.join("   ·   "))
 }
 
+// Only revealed, accepted turns count. A supervisor's account of the
+// investigation cannot replace its ballots or erase a scope warning.
+pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
+    let Some((question, expected)) = db
+        .query_row(
+            "SELECT question,json_array_length(roster) FROM panels WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok("Review record unavailable".into());
+    };
+    let mut q = db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.provider'),
+        EXISTS(SELECT 1 FROM tool_events e WHERE e.token=r.token AND e.label NOT IN
+          ('Workspace','Session','Hook','Message','Result','Tool error','Provider error','Turn complete','tools_listed')
+          AND e.label NOT GLOB 'room_*' AND e.label NOT GLOB 'mcp__zerocollab__*')
+        FROM panel_turns t JOIN receipts r ON r.id=(SELECT max(id) FROM receipts WHERE task=t.task)
+        WHERE t.panel=?1 AND t.stage=0 AND t.visible=1 AND t.arrived=1 ORDER BY t.actor")?;
+    let mut rows = q.query([id])?;
+    let mut engines = BTreeSet::new();
+    let mut missing = Vec::new();
+    let mut n = 0;
+    while let Some(r) = rows.next()? {
+        n += 1;
+        if let Some(engine) = r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()) {
+            engines.insert(engine);
+        }
+        if !r.get::<_, bool>(2)? {
+            missing.push(format!("@{}", r.get::<_, String>(0)?));
+        }
+    }
+    let mut issues = BTreeSet::new();
+    if let Some(hint) = providers::scope_warning(&question) {
+        issues.insert(hint);
+    }
+    let mut flags = db.prepare_cached("SELECT DISTINCT json_extract(e.event,'$.scope_warning')
+        FROM panel_turns t JOIN receipts r ON r.id=(SELECT max(id) FROM receipts WHERE task=t.task)
+        JOIN tool_events e ON e.token=r.token
+        WHERE t.panel=?1 AND t.visible=1 AND t.arrived=1 AND json_type(e.event,'$.scope_warning')='text'")?;
+    for hint in flags.query_map([id], |r| r.get::<_, String>(0))? {
+        if let Some(warning) = providers::scope_warning(&hint?) {
+            issues.insert(warning);
+        }
+    }
+    let votes = roll_call(db, id)?;
+    let mut lines = vec![
+        format!(
+            "Review · {n}/{expected} positions · {} providers",
+            engines.len()
+        ),
+        if votes.is_empty() {
+            "No recorded vote".to_owned()
+        } else {
+            votes
+        },
+    ];
+    let unverified = n != expected || !issues.is_empty() || !missing.is_empty();
+    if !issues.is_empty() {
+        lines.push(format!(
+            "Check scope · {}",
+            issues.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        lines.push(format!(
+            "No external tool activity recorded · {}",
+            missing.join(", ")
+        ));
+    }
+    if unverified {
+        lines.push("Source coverage unverified".to_owned());
+    }
+    Ok(lines.join("\n"))
+}
+
 pub(super) fn collect(
     db: &Connection,
     task: &str,
@@ -313,7 +389,7 @@ pub(super) fn advance(db: &Connection, c: &V, info: &V) -> Result<()> {
             )
             .optional()?
         {
-            let votes = roll_call(db, panel)?;
+            let votes = review_record(db, panel)?;
             let record = record(
                 db,
                 panel,
@@ -472,17 +548,18 @@ pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
                 visible && complete && stage == 3 && !note.is_empty(),
                 "Reveal votes and write a decision"
             );
+            let verified = review_record(db, id)?;
             let summary = record(
                 db,
                 id,
-                &format!("{}\n{}\n{note}", text(&v, "title"), text(&v, "votes")),
+                &format!("{}\n{verified}\n{note}", text(&v, "title")),
             )?;
             db.execute("INSERT INTO records(kind,task,actor,recipient,body,ref,state) VALUES('decision','','user','',?1,?2,'saved')",params![summary,id])?;
             post(
                 db,
                 channel,
                 "user",
-                &format!("Decision recorded\n{}\n{note}", text(&v, "votes")),
+                &format!("Decision recorded\n{verified}\n{note}"),
                 "",
                 "decision",
             )?;

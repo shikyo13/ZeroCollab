@@ -509,6 +509,21 @@ fn continue_at_a_checkpoint_keeps_the_same_run_and_defers_without_polling_a_mode
     Ok(())
 }
 
+fn linework_activity(db: &Connection, token: &str) -> Result<i64> {
+    // Exclude messages, search results and room writes that merely mention
+    // Linework. The separate source markers test what the agent retrieved.
+    Ok(db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (
+        label GLOB 'mcp__linework__*'
+        OR (label='call_mcp_tool' AND json_extract(event,'$.tool_info.parameters.ServerName')='linework' AND json_extract(event,'$.state')='DONE')
+        OR json_extract(event,'$.server')='linework'
+        OR (label IN ('command_execution','Bash','PowerShell','run_command') AND
+            (lower(coalesce(json_extract(event,'$.command'),json_extract(event,'$.input.command'),json_extract(event,'$.tool_info.parameters.CommandLine'))) LIKE '%lw %'
+             OR lower(event) LIKE '%lw.exe%')
+            AND coalesce(json_extract(event,'$.exit_code'),0)=0
+            AND coalesce(json_extract(event,'$.status'),'completed')!='in_progress')
+    )",[token],|r|r.get(0))?)
+}
+
 #[test]
 #[ignore = "uses the three signed-in local CLIs in a disposable project"]
 fn signed_in_project_handoff() -> Result<()> {
@@ -554,7 +569,7 @@ fn signed_in_project_handoff() -> Result<()> {
                 answer["tools"].as_array().is_some_and(|t| !t.is_empty()),
                 "No reported tool use"
             );
-            let tools:i64=room.data.db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (instr(lower(event),'linework') OR instr(lower(event),'lw '))",[&job.key],|r|r.get(0))?;
+            let tools = linework_activity(&room.data.db, &job.key)?;
             eprintln!("Fresh sample and journal observed, Linework event matches={tools}");
             ensure!(tools > 0, "Missing Linework event");
             scheduler::finish(&mut room.data.db, &job.key, &answer)?;
@@ -1851,29 +1866,96 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
     ] {
         assert!(prompt.contains(expected), "Missing {expected}");
     }
-    deliver(&mut room, &lead, "finish", "Replication required")?;
-    assert_eq!(config(&room.data.db)?["goal"]["status"], "review");
+    // A supervisor can assert something the ballots and access record refute.
+    let mut answer = reply(&lead, "finish", "");
+    let claim = "All reviewers inspected everything. The vote was unanimous.";
+    let token = text(&lead, "key");
+    room.data.db.execute("INSERT INTO tool_events(token,label,event) VALUES(?1,'Message',json_object('text','I used Linework and lw show'))",[token])?;
+    assert_eq!(linework_activity(&room.data.db, token)?, 0);
+    room.data.db.execute(
+        "INSERT INTO tool_events(token,label,event) VALUES(?1,'mcp__linework__lines','{}')",
+        [token],
+    )?;
+    assert_eq!(linework_activity(&room.data.db, token)?, 1);
+    answer["report"]["text"] = json!(claim);
+    finish(&mut room.data.db, text(&lead, "key"), &answer)?;
+    let root = dir.path().join("Studio");
+    drop(room);
+    let room = Room::open(root, false)?;
+    let goal = &config(&room.data.db)?["goal"];
+    assert_eq!(goal["status"], "review");
+    let evidence = text(goal, "evidence");
+    assert!(evidence.contains(claim));
+    assert!(
+        evidence.contains("3/3 positions") && evidence.contains("3 providers"),
+        "{evidence}"
+    );
+    assert!(evidence.contains(" NO") && evidence.contains(" YES"));
+    assert!(evidence.contains("only use the summary"));
+    assert!(evidence.contains("Source coverage unverified"));
+    let original: String = room.data.db.query_row(
+        "SELECT json_extract(data,'$.reply.report.text') FROM receipts WHERE token=?1",
+        [text(&lead, "key")],
+        |r| r.get(0),
+    )?;
+    assert_eq!(original, claim);
+    let notice:String=room.data.db.query_row("SELECT body FROM posts WHERE actor='room' AND task=?1 AND kind='decision' ORDER BY id DESC LIMIT 1",[text(goal,"id")],|r|r.get(0))?;
+    assert!(notice.contains(" NO") && notice.contains("only use the summary"));
     Ok(())
 }
 
 #[test]
 #[ignore = "uses the signed-in agents and preserves the isolated project for inspection"]
 fn signed_in_research_panel() -> Result<()> {
-    let path =
-        PathBuf::from(std::env::var_os("ZC_EVIDENCE").context("Set the evidence parent folder")?)
-            .join(nonce()?);
-    std::fs::create_dir(&path)?;
+    // An interrupted acceptance run can continue its own disposable fixture.
+    // Recheck the original positions from storage, including before a reboot.
+    let (path, mut room, stamp, calibration) = if let Some(existing) =
+        std::env::var_os("ZC_RESUME_PANEL")
+    {
+        let path = PathBuf::from(existing);
+        let stamp = fs::read_to_string(path.join("Lens/README.md"))?
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("Source receipt "))
+            .context("Expected the L-317 fixture")?
+            .to_owned();
+        let mut room = Room::open(path.join("Studio"), false)?;
+        let calibration:String=room.data.db.query_row("SELECT substr(body,length('Latest journal calibration receipt ')+1,32) FROM records WHERE body LIKE 'Latest journal calibration receipt %. Run L-317 replaced the stale shard.%'",[], |r|r.get(0))?;
+        ensure!(
+            stamp.len() == 32 && calibration.len() == 32,
+            "Unknown test receipts"
+        );
+        send(&mut room, json!({"action":"resume"}))?;
+        (path, room, stamp, calibration)
+    } else {
+        let path = PathBuf::from(
+            std::env::var_os("ZC_EVIDENCE").context("Set the evidence parent folder")?,
+        )
+        .join(nonce()?);
+        std::fs::create_dir(&path)?;
+        let mut room = Room::open(path.join("Studio"), true)?;
+        let (stamp, calibration) = research_case(&path, &mut room)?;
+        (path, room, stamp, calibration)
+    };
     eprintln!("Evidence {}", path.display());
-    let mut room = Room::open(path.join("Studio"), true)?;
-    let (stamp, calibration) = research_case(&path, &mut room)?;
     let criterion = fs::read_to_string(path.join("Research/decisions.md"))?
         .lines()
         .next()
         .unwrap()
         .to_owned();
     let mut team = LocalTeam::connect(&room, &json!({}))?;
-    let mut results = Vec::new();
-    for (stage, count) in [3, 3, 1, 3].into_iter().enumerate() {
+    let panel:String=room.data.db.query_row("SELECT id FROM panels WHERE channel='general' AND question LIKE '%683 correct SWAP%' ORDER BY rowid DESC LIMIT 1",[],|r|r.get(0))?;
+    for stage in 0..4 {
+        let state = decisions::state(&room.data.db, "general")?;
+        if state["stage"] != json!(stage) {
+            continue;
+        }
+        ensure!(state["id"] == panel, "Different panel");
+        let count = state["missing"]
+            .as_array()
+            .context("Missing panel roster")?
+            .len();
+        eprintln!("stage={stage} awaiting={count}");
         team.next_poll = std::time::Instant::now();
         team.tick(&mut room)?;
         assert_eq!(team.active.len(), count);
@@ -1883,7 +1965,7 @@ fn signed_in_research_panel() -> Result<()> {
             match outcome {
                 Ok(answer) => {
                     let body = text(&answer["report"], "text");
-                    let tool_count:i64=room.data.db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (instr(lower(event),'linework') OR instr(lower(event),'lw '))",[&job.key],|r|r.get(0))?;
+                    let tool_count = linework_activity(&room.data.db, &job.key)?;
                     eprintln!(
                         "stage={stage} requested={} reported={} effort={} actual_effort={} tool_matches={tool_count} bytes={}",
                         answer["model"],
@@ -1892,16 +1974,6 @@ fn signed_in_research_panel() -> Result<()> {
                         answer["reported_effort"],
                         body.len()
                     );
-                    if stage == 0 {
-                        results.push((
-                            tool_count > 0,
-                            body.contains(&stamp),
-                            body.contains(&calibration),
-                            body.contains(&criterion),
-                            body.contains("607"),
-                            body.contains("743"),
-                        ));
-                    }
                     finish(&mut room.data.db, &job.key, &answer)?;
                 }
                 Err(e) => {
@@ -1918,6 +1990,23 @@ fn signed_in_research_panel() -> Result<()> {
         room = Room::open(path.join("Studio"), false)?;
         send(&mut room, json!({"action":"resume"}))?;
         team = LocalTeam::connect(&room, &json!({}))?;
+    }
+    let mut results = Vec::new();
+    {
+        let db = &room.data.db;
+        let mut q=db.prepare_cached("SELECT r.token,json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=0 AND t.visible=1 AND t.arrived=1 ORDER BY t.actor")?;
+        let mut rows = q.query([&panel])?;
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(1)?.as_str()?;
+            results.push((
+                linework_activity(db, row.get_ref(0)?.as_str()?)? > 0,
+                body.contains(&stamp),
+                body.contains(&calibration),
+                body.contains(&criterion),
+                body.contains("607"),
+                body.contains("743"),
+            ));
+        }
     }
     eprintln!(
         "Independent positions (Linework, source, journal, criterion, shortcut, strict) {results:?}"
@@ -2667,7 +2756,14 @@ fn signed_in_agent_tools() -> Result<()> {
             Ok(answer) => {
                 let actor = text(&answer, "provider");
                 let matches:i64=room.data.db.query_row("SELECT count(*) FROM records WHERE kind='reference' AND actor=?1 AND instr(body,?2)>0 AND instr(body,?3)>0",params![actor,secret,note],|r|r.get(0))?;
-                let counts:(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER (WHERE label='room_read'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let counts: (i64, i64) = (
+                    room.data.db.query_row(
+                        "SELECT count(*) FROM tool_events WHERE token=?1 AND label='room_read'",
+                        [&key],
+                        |r| r.get(0),
+                    )?,
+                    linework_activity(&room.data.db, &key)?,
+                );
                 eprintln!(
                     "requested={} actual={} effort={} reported_effort={} auth={} mode={} servers={} tools={} verified writes={matches} reads={} Linework={}",
                     answer["model"],
@@ -3179,7 +3275,14 @@ fn signed_in_chat_resume() -> Result<()> {
                 }
             };
             let actor = text(&answer, "provider");
-            let (writes,lw):(i64,i64)=room.data.db.query_row("SELECT count(*) FILTER(WHERE label='room_update'),count(*) FILTER(WHERE instr(lower(event),'linework') OR instr(lower(event),'lw ')) FROM tool_events WHERE token=?1",[&job.key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (writes, lw): (i64, i64) = (
+                room.data.db.query_row(
+                    "SELECT count(*) FROM tool_events WHERE token=?1 AND label='room_update'",
+                    [&job.key],
+                    |r| r.get(0),
+                )?,
+                linework_activity(&room.data.db, &job.key)?,
+            );
             let matches:i64=room.data.db.query_row("SELECT count(*) FROM records WHERE actor=?1 AND kind='reference' AND instr(body,?2)>0 AND (?3=1 OR instr(body,?4)>0)",params![actor,first,round,second],|r|r.get(0))?;
             let sessions:i64=room.data.db.query_row("SELECT count(distinct json_extract(event,'$.session')) FROM tool_events e JOIN attempts a ON a.token=e.token WHERE label='Session' AND a.actor=?1",[actor],|r|r.get(0))?;
             let verified = matches > 0
