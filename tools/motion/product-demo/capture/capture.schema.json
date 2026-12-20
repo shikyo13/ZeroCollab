@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Product capture receipt",
+  "description": "One capture and its original input viewport. Pixel geometry uses a top-left origin. Normalized geometry divides horizontal values by viewport width and vertical values by height.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version","source","viewport","shots"],
+  "properties": {
+    "version": {"const":1},
+    "source": {"enum":["isolated-local-browser","supplied-media"]},
+    "viewport": {
+      "type":"object","required":["width","height"],"additionalProperties":false,
+      "properties":{"width":{"$ref":"#/$defs/side"},"height":{"$ref":"#/$defs/side"}}
+    },
+    "shots":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/shot"}}
+  },
+  "$defs": {
+    "side":{"type":"integer","minimum":1,"maximum":16384},
+    "point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+    "rect":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
+    "hash":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "path":{"type":"string","minLength":1,"pattern":"^(?![A-Za-z]:)(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*[\\\\?#]).+$"},
+    "rectangles":{
+      "type":"object","additionalProperties":{"type":"object","additionalProperties":false,"required":["rect","normalizedRect"],
+        "properties":{"rect":{"$ref":"#/$defs/rect"},"normalizedRect":{"$ref":"#/$defs/rect"}}}
+    },
+    "shot": {
+      "type":"object","additionalProperties":false,"required":["id","before","after","hashes","action","anchors","result"],
+      "properties": {
+        "id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,63}$"},
+        "before":{"$ref":"#/$defs/path"},"after":{"$ref":"#/$defs/path"},
+        "hashes":{"type":"object","additionalProperties":false,"required":["before","after"],"properties":{"before":{"$ref":"#/$defs/hash"},"after":{"$ref":"#/$defs/hash"}}},
+        "recording":{"type":"object","additionalProperties":false,"required":["file","sha256","durationMs","beforeMs","afterMs"],
+          "properties":{"file":{"$ref":"#/$defs/path"},"sha256":{"$ref":"#/$defs/hash"},"durationMs":{"type":"number","exclusiveMinimum":0},
+            "beforeMs":{"type":"number","minimum":0},"afterMs":{"type":"number","exclusiveMinimum":0},"actionMs":{"type":"number","minimum":0}}},
+        "action":{"type":"object","additionalProperties":false,"required":["kind","provenance"],"properties":{
+          "kind":{"type":"string","minLength":1},"provenance":{"enum":["dispatched-dom","author-supplied"]},
+          "selector":{"type":"string"},"point":{"$ref":"#/$defs/point"},"normalizedPoint":{"$ref":"#/$defs/point"},
+          "rect":{"$ref":"#/$defs/rect"},"normalizedRect":{"$ref":"#/$defs/rect"},
+          "pointer":{"type":"array","description":"Actual dispatched mouse locations in source pixels with elapsed milliseconds from this action.",
+            "items":{"type":"object","additionalProperties":false,"required":["type","ms","point"],
+              "properties":{"type":{"enum":["move","down","up"]},"ms":{"type":"number","minimum":0},"point":{"$ref":"#/$defs/point"}}}}
+        }},
+        "anchors":{"type":"object","additionalProperties":false,"required":["before","after"],"properties":{"before":{"$ref":"#/$defs/rectangles"},"after":{"$ref":"#/$defs/rectangles"}}},
+        "result":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{
+          "kind":{"enum":["supplied-media","observed-dom"]},"selector":{"type":"string"},"visibleText":{"type":"string"},
+          "description":{"type":"string"},"frameBytesChanged":{"type":"boolean","description":"Whether the two saved PNG files have different SHA-256 hashes."},
+          "point":{"$ref":"#/$defs/point"},"normalizedPoint":{"$ref":"#/$defs/point"},"rect":{"$ref":"#/$defs/rect"},"normalizedRect":{"$ref":"#/$defs/rect"}
+        }}
+      }
+    }
+  }
+}

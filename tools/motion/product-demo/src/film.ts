@@ -1,0 +1,31 @@
+export type Point = [number, number];
+export type Rect = [number, number, number, number];
+export type Shot = {
+  id: string;
+  kind: 'establish' | 'interaction' | 'layers' | 'detail' | 'close';
+  frames: number;
+  before: string;
+  after?: string;
+  headline?: string;
+  proof: string;
+  target?: Rect;
+  pointerFrom?: Point;
+  actionAt?: number;
+  startFrame?: number;
+  speed?: number;
+  layers?: {rect: Rect; label?: string}[];
+};
+export type Film = {
+  product: string;
+  headline: string;
+  closing: string;
+  accent: string;
+  background: string;
+  ink: string;
+  viewport: [number, number];
+  logo?: string;
+  soundtrack?: string;
+  soundtrackCredit?: string;
+  shots: Shot[];
+};
+export type FilmProps = {film: Film; score?: string};

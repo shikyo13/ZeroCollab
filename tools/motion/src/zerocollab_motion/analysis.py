@@ -342,6 +342,31 @@ def headline(analysis):
             'audio': p['audio_codec'] is not None, 'integrated_lufs': audio.get('integrated_lufs')}
 
 
+def inspect_artifacts(ffmpeg, path, folder=None, *, reference=None, stop=None):
+    """Return deliverable evidence and optional independent reference measurements."""
+    result = analyze(ffmpeg, path, stop=stop)
+    evidence = dict(result)
+    clips = [('', path, result)]
+    if reference is not None:
+        other = analyze(ffmpeg, reference, stop=stop)
+        evidence['comparison'] = compare(result, other)
+        clips.append(('reference_', reference, other))
+    if folder is not None:
+        for prefix, clip, measured in clips:
+            if not measured['probe']['width'] or not measured['probe']['duration']:
+                raise ValueError('Visual inspection requires a video with a known duration')
+            sheet = Path(folder) / (prefix + 'contact-sheet.png')
+            chart = Path(folder) / (prefix + 'motion-chart.png')
+            seconds = measured['measured_s']
+            contact_sheet(ffmpeg, clip, seconds, sheet, stop=stop)
+            motion_chart(ffmpeg, measured['frame_motion'], measured['cuts'], seconds, chart, stop=stop)
+            if not sheet.is_file() or not chart.is_file():
+                raise ValueError('The encoder did not produce the requested visual inspection')
+            evidence[prefix + 'contact_sheet'] = str(sheet)
+            evidence[prefix + 'motion_chart'] = str(chart)
+    return evidence
+
+
 def compare(ours, reference):
     """Two analyses side by side, for 'how far from the bar are we'."""
     return {'ours': headline(ours), 'reference': headline(reference)}

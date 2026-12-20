@@ -2,7 +2,7 @@
  "version": 2,
  "id": "tpl-product-demo-30s",
  "name": "Template: 30 s product demo (ask, work, result, call to action)",
- "source": "Docs/motion-skills/templates (demo-marketing, b805b88b). Replace the three capture refs and the props.",
+ "source": "Three supplied screenshots follow a request through work to its visible result.",
  "assets": [
   {
    "id": "ask-shot",

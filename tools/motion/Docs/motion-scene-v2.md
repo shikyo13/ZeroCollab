@@ -1,12 +1,12 @@
 # Motion scene v2: field reference
 
-Task 6ff4919d (slice S2 of Docs/motion-core.md). Code: `motion_scene.py`. This file pins the names that S1 (motion-core), S3 (render farm), S4 (Studio), S5 (layers) and S6 (`room_motion`) share. Rename nothing here without updating all of them.
+The standalone CLI and MCP server accept the same JSON scene. Use `zerocollab-motion recipes` to discover a screenshot-based JSON recipe and pass it to `compose --request brief.json` with the required captures. For a portable Remotion project based on your own app, start with `launch-project` or `motion_launch_project`. [Authoring guide](AUTHORING.md)
 
-**Rendering:** v2 scenes render through the S5 renderer (`Docs/motion-render2.md`); v1 and migrated v1 scenes keep their original renderer. Sound (an `audio` or `voiceover` layer, or an unmuted `video` layer) exports once the room's offline voice worker is installed; until then `export` refuses it, and `room_motion` validate and save say what is missing. `frame` and `export` use the first composition.
+Use `frame` for PNGs, `preview` for a playable picture edit and `export --profile mp4` for H.264 video with AAC when the scene contains sound. Each selects the first composition by default. Pass `--composition <id>` or the MCP `composition` parameter to select another. V1 and migrated v1 scenes retain their original renderer. [Renderer reference](motion-render2.md)
 
 A scene is JSON data, never code. Validation returns every problem as `[{path, message}]`, for example `{"path": "scene.compositions[0].tracks[0].clips[1].from", "message": "overlaps clip 1 by more than its transition"}`. An empty list means valid. At most 100 issues are reported.
 
-## API (motion_scene.py)
+## Python API in `zerocollab_motion.scene`
 
 | Call | Returns |
 |-|-|
@@ -33,16 +33,17 @@ A scene is JSON data, never code. Validation returns every problem as `[{path, m
 `{id, kind, ref, sha256?, name?}`
 - `kind`: `image`, `video`, `audio`, `font` or `capture` (a room screenshot, markup or browser frame).
 - `ref`: a room upload `/uploads/<file>`, a kit file `motion:<path>`, or, for `image`, `video`, `audio` and `capture`, a registered original `fileref:<16 hex>`.
-  - A fileref is a browser recording or a pasted path, used where it lies with no copy. Render reads it through the room's file registry (`local_files`).
-  - URLs and file paths are refused, so a scene can never reach the network or a file the room wasn't given.
+  - Register an original with `zerocollab-motion import-asset <local-file> --asset-id <id> --kind <kind>` or `motion_import_asset`. It returns a SHA-256 and a file reference in the Motion workspace's asset registry. Keep that original available for subsequent renders.
+  - Pass `--asset-dir` to resolve legacy `/uploads/` references in a specified directory. The renderer accepts local files only through these three reference forms.
 - `sha256` is optional while authoring. The export pipeline (S3) fills it and the frame contract's asset manifest uses it.
 
 ## Composition
 
-`{id, name?, width, height, fps, duration, background?, seed?, props?, props_schema?, tracks}`
+`{id, name?, width, height, fps, duration, background?, seed?, props?, props_schema?, tracks, camera?, motion_blur?, backdrop?, font_asset?, master_gain_db?}`
 - `width` and `height`: 16 to 7680.
 - `fps` is rational: `{num, den}`, for example `{num: 30, den: 1}` or `{num: 30000, den: 1001}`. It must work out to 1 to 240 fps.
 - `duration` is in frames, at most one hour.
+- `master_gain_db` is the final mix adjustment in decibels, from −24 to +12 inclusive. Its default is 0 dB. The mixer applies it after source levels and before the peak limiter.
 - `seed` (0 to 2^31-1) drives noise and random layout.
 - `props_schema` is a JSON Schema subset: `{type: "object", properties: {name: {type, title?, description?, default?, enum?, minimum?, maximum?, maxLength?, format?}}, required?}`.
   - `type` is `string`, `number`, `integer` or `boolean`.
@@ -97,6 +98,7 @@ Visual layers (all types except `audio` and `room`) also take transform numbers.
 | `shape` | **shape** (rect, ellipse, polygon, star, line), fill, stroke, stroke_width, radius, sides, points ([x, y] pairs), inner_radius |
 | `path` | **d** (SVG path data: commands and numbers only), fill, stroke, stroke_width, progress (0 to 1, draws the path on) |
 | `captions` | **cues** ([{from, duration, text}], in frames from the clip start, not overlapping), font, size, color, background, align |
+| `sculpture` | **form** (`trefoil` or `orbit`), optional `tint` (hex color or a color prop), `yaw` and `pitch` (keyframable angles from −36000 to +36000 degrees, default 0). Standard layer width, height and transforms position the deterministic, software-rendered geometry. |
 | `group` | **layers** (nested, at most 8 deep), frame (`window`) |
 | `room` | **scene**: a v1 room scene's `layout` and `beats` (agents, board, browser and cards), drawn by motion.js. The scene takes its id and duration from the scene and the clip. |
 | `ui` | **component** (`board` or `task-card`), **label** (`scripted`), **data**, states, task (the task id a `task-card` shows; required for it). Real ZeroCollab components (frontend `motion/ui.js`, task d7fe16c8) drawn from scripted data, frame (`window`). See "ui layers" below. |
@@ -131,13 +133,13 @@ A `cursor` layer is the pointer recorded with a screen recording (desktop's reco
 - **events**: up to 20000 of `{frame, type, x, y, button?, rect?}`, frames in the recording's own clock and non-decreasing.
   - `type` is `move`, `down`, `up`, `click`, `scroll` or `key`. `x` and `y` are required except on `key` markers, which carry no key name or text, so typed secrets can't be rebuilt.
   - `button` is `left`, `middle` or `right`. `rect` is the clicked target `[x, y, width, height]` in viewport px.
-- **viewport** and **fps** are copied from the recording's sidecar by `import_asset`: viewport px map to the box by box width / viewport width (correct at device scale 2), and event frames convert to time on the recording's clock, then to composition frames through the video's trim and rate.
+- Set **viewport** and **fps** from the recording's sidecar when authoring a cursor layer. Viewport px map to the box by box width / viewport width, and event frames convert to composition frames through the video's trim and rate.
 - The cursor's own transform fields are small offsets inside the source box: x and y nudge it, scale sizes the pointer, opacity fades it.
 - The composition camera's `follow` uses these events to zoom to each click.
 
 ### Sound
 
-Proposed by systems (task 6e90b5b7, `Docs/motion-audio.md`), which owns synthesis and the mix. Export mixes sound once the host has the offline voice worker (`motion/voices/registry.json` with the default voice); without it, `export` refuses sound (audio, voiceover, or unmuted video) and `room_motion` validate and save report the missing worker first.
+Supplied music, effects and audible video use the installed NumPy mixer and FFmpeg during export. A `voiceover` additionally needs a configured local synthesis worker and its named voice in `<workspace>/voices/registry.json`. Listen to the encoded file to judge sound and synchronization. [Audio reference](motion-audio.md)
 
 - `audio` and `voiceover` layers sit only on audio tracks, and audio tracks hold only them. Neither takes the transform.
 - Sound plays at one `rate` from one `trim` per clip: only `volume` can be keyframed. Source time in seconds is (trim + (local frame + offset) * rate) * fps.den / fps.num, using the composition's fps.
@@ -166,7 +168,7 @@ S1 implements these names in motion-core. The renderer evaluates frame n of a co
 - one visual track `room` holding clip `main`;
 - one `room` layer containing the v1 `layout` and `beats`.
 
-`legacy()` returns the original v1 scene in v1 field order. The existing preview and exporter therefore build a byte-identical page for it and render it exactly as before. A v2 scene that uses anything beyond that single room layer gets `None`: it waits for the v2 renderer (S1, S3, S5) and never falls back silently.
+`legacy()` returns the original v1 scene in v1 field order for a compatible migration. Other v2 scenes use the v2 renderer.
 
 ## Frame contract mapping (motion-core.md amendment 1)
 

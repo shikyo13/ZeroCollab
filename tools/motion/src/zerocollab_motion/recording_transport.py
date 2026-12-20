@@ -22,7 +22,7 @@ MAX_PROBE_ERROR_CHARS = 400
 _transport_cache = OrderedDict()
 _cache_lock = threading.Lock()
 
-def concat_file(folder, samples, duration_ms):
+def concat_file(folder, samples, duration_ms, fps):
     selected = [(max(0., t), name) for t, name in samples if t < duration_ms]
     if not selected:
         raise ValueError('Recording has no usable frames')
@@ -30,7 +30,9 @@ def concat_file(folder, samples, duration_ms):
     selected[0] = (0., selected[0][1])
     lines = ['ffconcat version 1.0']
     for i, (at, name) in enumerate(selected):
-        until = selected[i + 1][0] if i + 1 < len(selected) else duration_ms
+        # Hold the last JPEG through the last partial output frame as well.
+        # The encoder's explicit frame count cuts this padding at the take boundary.
+        until = selected[i + 1][0] if i + 1 < len(selected) else duration_ms + MS_PER_SECOND / fps
         if until <= at:
             continue
         lines += [f"file '{name}'", f'option framerate {SOURCE_TIMEBASE_FPS}', f'duration {(until-at)/MS_PER_SECOND:.9f}']
@@ -66,7 +68,7 @@ def probe_transport(binary):
         folder = Path(tmp)
         Image.new('RGB', (PROBE_SIZE, PROBE_SIZE), 'red').save(folder / '00000000.jpg')
         Image.new('RGB', (PROBE_SIZE, PROBE_SIZE), 'blue').save(folder / '00000001.jpg')
-        concat_file(folder, [(0, '00000000.jpg'), (PROBE_GAP_MS, '00000001.jpg')], PROBE_DURATION_MS)
+        concat_file(folder, [(0, '00000000.jpg'), (PROBE_GAP_MS, '00000001.jpg')], PROBE_DURATION_MS, PROBE_FPS)
         result = subprocess.run(encode_args(binary, folder, PROBE_FPS, PROBE_FRAMES, folder / 'clip.webm'),
                                 capture_output=True, timeout=PROBE_TIMEOUT_SECONDS)
         if result.returncode or encoded_frames(folder) != PROBE_FRAMES:

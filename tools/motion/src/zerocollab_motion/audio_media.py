@@ -15,7 +15,7 @@ from zerocollab_motion.render import file_io
 
 INPUT_FORMATS = ('wav', 'mp3', 'flac', 'ogg', 'aac', 'aiff', 'mov', 'matroska')
 DECODE_THREADS = 2
-PROBE_SECONDS = 0.2
+PROBE_SAMPLES = SAMPLE_RATE // 5
 PROBE_TIMEOUT_SECONDS = 15
 MAX_PROBE_ENTRIES = 8
 _probes = OrderedDict()
@@ -80,9 +80,8 @@ async def decode(ffmpeg, source, sha256, destination, *, max_bytes=MAX_INPUT_BYT
         await file_io(lambda: partial.unlink(missing_ok=True))
 
 
-def _fixture(path):
+def _fixture(path, frames=PROBE_SAMPLES):
     # A short non-silent square wave verifies decode and mux, not just inventories.
-    frames = round(PROBE_SECONDS * SAMPLE_RATE)
     block = b''.join((4000 if i % 48 < 24 else -4000).to_bytes(2, 'little', signed=True)
                      * CHANNELS for i in range(frames))
     with wave.open(str(path), 'wb') as out:
@@ -109,7 +108,10 @@ async def probe(ffmpeg, profile_name, work, check_cancel=lambda: None):
         source = Path(folder) / 'fixture.wav'
         encoded = Path(folder) / ('encoded.' + selected.extension)
         pcm = Path(folder) / 'decoded.pcm'
-        await file_io(_fixture, source)
+        # AAC decodes complete 1024-sample packets. Align this test signal to
+        # a packet boundary and a whole millisecond in the MP4 time base.
+        samples = 15 * 1024 if selected.audio == 'aac' else PROBE_SAMPLES
+        await file_io(_fixture, source, samples)
         args = [str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
                 '-protocol_whitelist', 'file', '-format_whitelist', 'wav', '-i', str(source),
                 '-vn', '-c:a', selected.audio, '-threads', str(DECODE_THREADS),
@@ -117,9 +119,9 @@ async def probe(ffmpeg, profile_name, work, check_cancel=lambda: None):
         if await run_owned(args, check_cancel, timeout=PROBE_TIMEOUT_SECONDS):
             raise ValueError('The configured encoder failed its audio encode/mux probe')
         receipt = await decode(ffmpeg, encoded, await file_io(digest, encoded), pcm,
-                               max_bytes=round(PROBE_SECONDS * SAMPLE_RATE) * CHANNELS * SAMPLE_BYTES,
+                               max_bytes=samples * CHANNELS * SAMPLE_BYTES,
                                check_cancel=check_cancel)
-        if receipt['samples'] != round(PROBE_SECONDS * SAMPLE_RATE):
+        if receipt['samples'] != samples:
             raise ValueError('The audio round trip changed the sample duration')
         if not any(await file_io(pcm.read_bytes)):
             raise ValueError('The audio round trip returned silence')

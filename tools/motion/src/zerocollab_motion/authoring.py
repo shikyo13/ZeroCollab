@@ -1,16 +1,12 @@
 """Pure scene edits and recording-sidecar helpers; no room callbacks."""
 import copy
-import hashlib
 import json
-from pathlib import Path
 
 MAX_PATCH_OPS = 200
 TAKE_SIDECAR = 'sidecar.json'
 TAKE_SIDECAR_VERSION = 1
 MAX_SIDECAR_BYTES = 16 * 1024 * 1024
 CURSOR_BUTTON_EVENTS = ('down', 'up', 'click')
-CURSOR_SUFFIX = '-cursor'
-TAKE_PROBE_REF = '/uploads/take.webm'
 
 def text(value, label, maximum=16000, required=True):
     if not isinstance(value, str) or len(value) > maximum or required and not value.strip():
@@ -118,60 +114,50 @@ def apply_patch(doc, ops):
             _add(doc, parts, value, n)
     return doc
 
-def upload_facts(path):
-    """sha256 and, for raster images, pixel size; the caller runs this off the event loop."""
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    facts = {'sha256': digest.hexdigest(), 'bytes': path.stat().st_size}
-    if EXTENSION_KINDS.get(path.suffix.lower().lstrip('.')) == 'image':
-        try:
-            from PIL import Image
-            with Image.open(path) as image:
-                facts['width'], facts['height'] = image.size
-        except Exception:  # an unreadable image still imports; it just has no size hint
-            pass
-    return facts
-
-def take_cursor(path, motion_scene):
-    """The pointer track of a browser recording (desktop d590dce6), read from the sidecar the recorder writes
-    beside its clip, as cursor-layer fields: viewport, fps and events normalised to the scene's cursor events
-    (motion-design dbfe259e). None when the file isn't a take or its sidecar is unreadable."""
+def read_take(clip_path, schema):
+    """Read the adjacent room sidecar once; carry only frame geometry and content-free cursor fields into the film."""
     try:
-        with path.with_name(TAKE_SIDECAR).open('rb') as stream:
-            raw = stream.read(MAX_SIDECAR_BYTES + 1)  # bounded even if the file grows after any size check
-        if len(raw) > MAX_SIDECAR_BYTES:
-            return None
-        data = json.loads(raw.decode('utf-8'))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get('version') != TAKE_SIDECAR_VERSION:
-        return None
-    width, height, fps, events = data.get('width'), data.get('height'), data.get('fps'), data.get('events')
-    # The viewport also sizes the video box and its fit, so bad sides (0, False) end here (systems 9d30fe52).
-    if not (motion_scene.viewport_side(width) and motion_scene.viewport_side(height)
-            and isinstance(fps, dict) and isinstance(events, list)):
-        return None
+        with clip_path.with_name(TAKE_SIDECAR).open('rb') as stream:
+            raw = stream.read(MAX_SIDECAR_BYTES + 1)
+    except FileNotFoundError as exc:
+        raise ValueError('Import the recording clip from beside its sidecar.json') from exc
+    if len(raw) > MAX_SIDECAR_BYTES:
+        raise ValueError('Recording sidecar exceeds 16 MiB')
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get('version') != TAKE_SIDECAR_VERSION or data.get('phase') != 'done':
+        raise ValueError('Expected a completed version 1 room recording sidecar')
+    width, height, fps = data.get('width'), data.get('height'), data.get('fps')
+    frames, events = data.get('frames'), data.get('events')
+    if not (schema.viewport_side(width) and schema.viewport_side(height)
+            and isinstance(fps, dict) and type(fps.get('num')) is int and fps['num'] in (30, 60)
+            and type(fps.get('den')) is int and fps['den'] == 1
+            and type(frames) is int and 0 < frames <= fps['num'] * 120
+            and isinstance(events, list) and len(events) <= schema.MAX_CURSOR_EVENTS):
+        raise ValueError('Invalid recording viewport, clock, length or event list in sidecar.json')
     track = []
-    for event in events[:motion_scene.MAX_CURSOR_EVENTS]:
-        if not isinstance(event, dict) or event.get('type') not in motion_scene.CURSOR_EVENTS:
-            continue
-        # t_ms, scroll deltas and named keys stay in the sidecar: the layer takes frame, type, position, button.
+    for event in events:
+        if not isinstance(event, dict) or event.get('type') not in schema.CURSOR_EVENTS:
+            raise ValueError('Invalid recording event in sidecar.json')
+        if type(event.get('frame')) is not int or not 0 <= event['frame'] < frames:
+            raise ValueError('Recording event lies outside the clip')
+        # Preserve positional gestures. Text, named keys and scroll deltas stay in the source sidecar.
         item = {key: event[key] for key in ('frame', 'type', 'x', 'y') if key in event}
-        if event.get('button') in motion_scene.CURSOR_BUTTONS and event['type'] in CURSOR_BUTTON_EVENTS:
+        if event.get('button') in schema.CURSOR_BUTTONS and event['type'] in CURSOR_BUTTON_EVENTS:
             item['button'] = event['button']
         track.append(item)
-    return {'viewport': [width, height], 'fps': {'num': fps.get('num'), 'den': fps.get('den')}, 'events': track}
+    return width, height, fps, frames, track
 
-def take_issues(layers, motion_scene):
-    """The take's video and cursor layers checked by the scene schema in a one-clip scene, so import only
-    returns layers that validate (systems 602d4e93): [] or the issues."""
-    video, cursor = layers['video'], layers['cursor']
-    width, height = cursor['viewport']
-    probe = {'version': motion_scene.VERSION, 'id': 'take', 'name': 'take',
-             'assets': [{'id': video['asset'], 'kind': 'video', 'ref': TAKE_PROBE_REF}],
-             'compositions': [{'id': 'take', 'width': width, 'height': height, 'fps': {'num': 1, 'den': 1},
-                               'duration': 1, 'tracks': [{'id': 'take', 'kind': 'visual', 'clips': [
-                                   {'id': 'take-clip', 'from': 0, 'duration': 1, 'layers': [video, cursor]}]}]}]}
-    return motion_scene.issues(probe)
+
+def take_scene(scene_id, asset, width, height, fps, frames, events):
+    """Build a normal editable v2 scene from a completed take."""
+    layers = [{'id': 'footage', 'type': 'video', 'asset': asset['id'], 'muted': True,
+               'width': width, 'height': height}]
+    composition = {'id': 'main', 'width': width, 'height': height, 'fps': fps, 'duration': frames,
+                   'tracks': [{'id': 'picture', 'kind': 'visual', 'clips': [
+                       {'id': 'take', 'from': 0, 'duration': frames, 'layers': layers}]}]}
+    if events:
+        layers.append({'id': 'pointer', 'type': 'cursor', 'source': 'footage',
+                       'viewport': [width, height], 'fps': fps, 'events': events})
+        composition['camera'] = {'follow': {'cursor': 'pointer', 'zoom': 1.45}}
+    return {'version': 2, 'id': scene_id, 'name': 'Browser recording', 'assets': [asset],
+            'source': 'Room browser recording and its content-free pointer sidecar.', 'compositions': [composition]}

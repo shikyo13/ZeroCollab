@@ -1,4 +1,10 @@
-# Shared heavy media admission
+# Motion jobs
+
+The standalone CLI waits for each requested operation and prints its result as JSON. The stdio server queues preview, frame, export, inspect and recording encode jobs. Poll `motion_job_status(job_id)` for the phase and result. Cancel using `motion_job_cancel(job_id, generation)` with the generation returned by that same server. Each CLI process or MCP server owns its own queue. Rendered files persist at their returned paths after it exits.
+
+## Historical room scheduler design
+
+The design below describes the earlier shared room scheduler. For the installed authoring tools, use the standalone job lifecycle above. [Authoring guide](AUTHORING.md)
 
 Design r2 for task 19055e0e. Proposal only, no implementation or installed claim.
 Base: installed 0.12.47 source `27bf6ed140ed148ea5ccee3085c5154b98d38b68`.

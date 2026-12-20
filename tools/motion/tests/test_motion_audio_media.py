@@ -12,6 +12,12 @@ ENCODER = os.environ.get('ZEROCOLLAB_TEST_FFMPEG')
 
 @unittest.skipUnless(ENCODER, 'set ZEROCOLLAB_TEST_FFMPEG to the configured encoder')
 class NativeAudioProbeChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_aac_mp4_preserves_packet_aligned_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = await probe(ENCODER, 'mp4', Path(folder))
+        self.assertEqual(result['audio_encoder'], 'aac')
+        self.assertEqual(result['samples'], 15360)
+
     async def test_opus_webm_keeps_all_9600_samples(self):
         _probes.clear()
         with tempfile.TemporaryDirectory() as folder:

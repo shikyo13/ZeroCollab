@@ -38,7 +38,7 @@ MAX_DEPTH = 8
 MAX_LAYERS = 1000
 MAX_KEYFRAMES = 400
 
-LAYER_TYPES = ('text', 'image', 'video', 'audio', 'shape', 'path', 'captions', 'group', 'capture', 'room', 'ui',
+LAYER_TYPES = ('text', 'image', 'video', 'audio', 'shape', 'path', 'sculpture', 'captions', 'group', 'capture', 'room', 'ui',
                'cursor', 'voiceover', 'redact')
 # Storyboard gaps (Zero #8289, systems c1f63907 and 8b88efef, drawn by render2 in s7-build): a redact box covers
 # keys, emails or account names inside footage, always solid (a blur can leave a secret partly recoverable,
@@ -105,6 +105,8 @@ TYPE_FIELDS = {
               'sides': (INT, 3, 64), 'points': ('points',), 'inner_radius': (NUM, 0, 1)},
     'path': {'d': ('path',), 'fill': ('color',), 'stroke': ('color',), 'stroke_width': (NUM, 0, 1000),
              'progress': (NUM, 0, 1)},
+    'sculpture': {'form': ('enum', ('trefoil', 'orbit')), 'tint': ('color',),
+                  'yaw': (NUM, -36000, 36000), 'pitch': (NUM, -36000, 36000)},
     'captions': {'cues': ('cues',), 'font': ('text', 80), 'size': (NUM, 1, 2000), 'color': ('color',),
                  'background': ('color',), 'align': ('enum', ('left', 'center', 'right'))},
     'group': {'layers': ('layers',), 'frame': ('enum', ('window',))},
@@ -121,7 +123,7 @@ TYPE_FIELDS = {
     'redact': {'color': ('color',)},
 }
 REQUIRED = {'text': ('text',), 'image': ('asset',), 'capture': ('asset',), 'video': ('asset',), 'audio': ('asset',),
-            'shape': ('shape',), 'path': ('d',), 'captions': ('cues',), 'group': ('layers',), 'room': ('scene',),
+            'shape': ('shape',), 'path': ('d',), 'sculpture': ('form',), 'captions': ('cues',), 'group': ('layers',), 'room': ('scene',),
             'ui': ('component', 'label', 'data'), 'cursor': ('source', 'events', 'viewport', 'fps'),
             'voiceover': ('text', 'voice'), 'redact': ()}
 COMMON = ('id', 'type', 'name', 'keyframes', 'hidden')
@@ -279,12 +281,22 @@ def frames_for_ms(ms, fps):
     return max(1, math.floor(ms * fps['num'] / (1000 * fps['den'])))
 
 
+def _composition_assets(scene, comp):
+    used = set(_asset_refs(comp))
+    assets = scene.get('assets', [])
+    # The renderer registers -wNNN faces under one family. CSS selects the
+    # weight per text style even when the layer names only one family member.
+    def family(asset):
+        return re.sub(r'-w\d{3}$', '', asset['id'])
+    families = {family(a) for a in assets if a['kind'] == 'font' and a['id'] in used}
+    return [a for a in assets if a['id'] in used or (a['kind'] == 'font' and family(a) in families)]
+
+
 def revision(scene, composition_id):
     """Content hash of one composition and the assets it references: the frame contract's
     composition revision, so receipts and caches change exactly when the rendered input does."""
     comp = next(c for c in scene['compositions'] if c['id'] == composition_id)
-    used = set(_asset_refs(comp))
-    assets = [a for a in scene.get('assets', []) if a['id'] in used]
+    assets = _composition_assets(scene, comp)
     canonical = json.dumps({'composition': comp, 'assets': assets}, sort_keys=True, separators=(',', ':'),
                            ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -299,15 +311,13 @@ def frame_input(scene, composition_id, frame, resolve=None):
     comp = next(c for c in scene['compositions'] if c['id'] == composition_id)
     if not (isinstance(frame, int) and 0 <= frame < comp['duration']):
         raise ValueError(f"frame must be a whole number from 0 to {comp['duration'] - 1}")
-    used = set(_asset_refs(comp))
     assets = []
-    for a in scene.get('assets', []):
-        if a['id'] in used:
-            item = {'id': a['id'], 'kind': a['kind'], 'sha256': a.get('sha256', ''), 'ref': a['ref']}
-            src = resolve(a['ref']) if resolve else None
-            if src:
-                item['src'] = src
-            assets.append(item)
+    for a in _composition_assets(scene, comp):
+        item = {'id': a['id'], 'kind': a['kind'], 'sha256': a.get('sha256', ''), 'ref': a['ref']}
+        src = resolve(a['ref']) if resolve else None
+        if src:
+            item['src'] = src
+        assets.append(item)
     return {'composition': {'id': comp['id'], 'revision': revision(scene, comp['id'])}, 'fps': dict(comp['fps']),
             'frame': frame, 'seed': comp.get('seed', 0), 'assets': assets}
 
@@ -377,7 +387,7 @@ class V2:
     def composition(self, c, path, seen):
         r = self.r
         if not r.keys(c, path, ('id', 'name', 'width', 'height', 'fps', 'duration', 'background', 'seed', 'props',
-                                'props_schema', 'tracks', 'camera', 'motion_blur', 'backdrop', 'font_asset'),
+                                'props_schema', 'tracks', 'camera', 'motion_blur', 'backdrop', 'font_asset', 'master_gain_db'),
                       ('id', 'width', 'height', 'fps', 'duration', 'tracks')):
             return
         r.ident(c.get('id'), f'{path}.id', seen)
@@ -392,6 +402,8 @@ class V2:
         duration_ok = r.number(duration, f'{path}.duration', 1, limit, whole=True)
         if 'background' in c:
             self.color(c['background'], f'{path}.background')
+        if 'master_gain_db' in c:
+            r.number(c['master_gain_db'], f'{path}.master_gain_db', -24, 12)
         if 'seed' in c:
             r.number(c['seed'], f'{path}.seed', 0, 2 ** 31 - 1, whole=True)
         self.props = self.props_schema(c.get('props_schema'), f'{path}.props_schema')

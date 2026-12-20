@@ -1,4 +1,12 @@
-# Motion audio plan, revision 3
+# Motion audio
+
+The standalone Motion package mixes supplied music, effects and audible video through NumPy and FFmpeg. An MP4 export encodes the mix as AAC. Set a composition's `master_gain_db` to adjust the summed signal before the peak limiter. The accepted range is −24 to +12 dB, with a default of 0 dB. Open the encoded file to review synchronization and loudness.
+
+For synthesized narration, configure the requested Kokoro or Piper voice in `<workspace>/voices/registry.json` with its explicit worker Python, model and auxiliary paths. Basic audio-file mixing uses the Motion interpreter. The separate Remotion product project accepts a local soundtrack and its credit in the film manifest. [Authoring guide](AUTHORING.md)
+
+## Historical room audio design and evaluations
+
+The following record describes earlier worker choices, measurements and room-specific provisioning. Use the standalone paths above for current installations.
 
 Owner Systems, task 6e90b5b7. Backend owns scene validation and room_motion fields.
 Zero14804 requires an acceptable real product demo and full capability parity. Exporting a file alone
@@ -130,7 +138,7 @@ ducked under it, a click SFX and captions following verified timing. Native dura
 that listening review, but do not replace it. Final product-demo acceptance remains the user's real
 45-60 second demo and the parity scorecard.
 
-## Current implementation boundary
+## Implementation boundary at the time of evaluation
 
 Owned source in motion-audio-source/source is split into voice, process, cache and PCM mix modules.
 The cache key includes text, rate, model/config hashes, engine version, worker and Python hashes. Entries
@@ -144,7 +152,7 @@ the exact WAV. PCM checks covered exact sample count, explicit ducking and cance
 Repeated startup cancellation left no live worker and closed Windows job/process handles. Filesystem
 work joins even after repeated cancellation before temporary-directory cleanup.
 
-## Export integration and host provisioning
+## Historical room export integration and host provisioning
 
 The integration source now uses the reviewed S7 audioPlan and caption seam. It reads one plan through an
 owned low-priority page, releases that page, prepares sound once, then renders with the generated caption

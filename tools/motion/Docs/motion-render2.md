@@ -1,6 +1,8 @@
-# Motion scene v2 renderer (S5, S7)
+# Motion scene v2 renderer
 
-Task 45047b9a (S5) and 28cb5faf (S7, demo-grade camera, footage and type). Code: `motion/core/scene.ts` (pure evaluation), `motion/core/camera.ts` (camera views and affine maths), `motion/core/cursor.ts` (recorded pointer and follow shots), `motion/core/timemap.ts` (source time for footage), `motion/core/audio.ts` (sound plan), `motion/core/random.ts` (seeded random), `motion/render2.js` (DOM renderer and page bootstrap), `motion/brand/fonts` (Inter, OFL), and the opt-in `transient` option in `motion/motion.js`. Field names are pinned in `Docs/motion-scene-v2.md`; this file pins how they are drawn.
+The standalone package ships its JSON evaluator in `src/zerocollab_motion/kit/core/`, its DOM renderer in `kit/render2.js`, and its deterministic 3D geometry renderer in `kit/sculpture.js`. A `sculpture` layer draws a lit trefoil or orbit with configurable tint, yaw and pitch. [Scene field reference](motion-scene-v2.md)
+
+Use a named JSON recipe from `zerocollab-motion recipes` with `compose --request brief.json` for editable source and playable HTML. Use `frame <scene-ref> --storyboard` for a contact sheet. `export <scene-ref> --profile mp4` combines rendered frames with the scene's audio mix. The separate Remotion workflow begins with `launch-project`. The pipeline notes below use the names from the original JSON renderer design.
 
 ## Pipeline
 
@@ -12,7 +14,7 @@ Task 45047b9a (S5) and 28cb5faf (S7, demo-grade camera, footage and type). Code:
 
 | Item | Meaning |
 |-|-|
-| Scripts | `core.js`, `motion.js`, `render2.js`, inline and hash-pinned; `boot.js` is not loaded |
+| Scripts | The v2 page inlines and hash-pins `core.js`, `motion.js`, `sculpture.js` and `render2.js`. Compositions with a scripted product component also load the bundled UI adapter. |
 | `zm-options` | `render`, `reduced`, `embed`, `t` (ms), `frame_input` (required; `composition.id` selects the composition), `props` (optional overrides), `voice_captions` (optional: `{voiceover layer id: timing sidecar}`, inlined by the server after synthesis) |
 | `window.__audioPlan()` | the composition's sound plan (see "Sound plan and voice captions"), computed by the same core as the picture |
 | `window.ZCMotionUI` | optional: frontend's `motion/ui.js`, loaded before `render2.js`; required only by `ui` layers |
@@ -54,6 +56,7 @@ The default easing is `ease-in-out`. With reduced motion, `slide`, `wipe` and `z
 | `group` | with both `width` and `height` it clips its children: a viewport for zooming and panning a capture inside a window |
 | `shape` | 100 x 100. A `line` defaults to a 4 px accent stroke, other shapes to an accent fill. `polygon` takes `sides` or `points`; `star` takes `sides` and `inner_radius` (0.5). |
 | `path` | coordinates in composition px; 4 px accent stroke; `progress` draws it on |
+| `sculpture` | Software depth testing and lighting render a trefoil or orbit independently for each frame. Width and height set the layer box. Yaw and pitch rotate the form in degrees. |
 | `captions` | centred 60 px above the bottom; 40 px white on `#000000b3`; at most 80% of the width |
 | `room` | the v1 room scene on its own 1920 x 1080 stage, scaled so its content fills the composition's 5% safe area (at most 2.5x). Handoff arrows and chips are transient here: they fade 1.2 s after the handoff lands (v1 pages are unchanged). |
 | `text` `style` | a brand style (below) supplies defaults; anything the layer sets itself wins. `stagger` brings words in one after another (expo-out, each rising `rise` px over `frames`, one every `every` frames from clip frame `from`); the final layout is kept, so nothing re-wraps mid-move. |

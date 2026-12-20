@@ -232,6 +232,9 @@
       const node = { el, type: layer.type, layer, clip };
       switch (layer.type) {
         case 'text': break;
+        case 'sculpture':
+          node.sculpture = window.ZCMotionSculpture.mount(el);
+          break;
         case 'image': case 'capture': {
           el.classList.add('z2-media');
           const img = document.createElement('img');
@@ -439,7 +442,28 @@
       const preset = given.style && TEXT_STYLES[given.style];
       const ink = comp.backdrop === 'paper' && PAPER_INK[given.style] ? { color: PAPER_INK[given.style] } : {};
       const v = preset ? { ...preset, ...ink, ...given } : given;
-      if (v.stagger) return drawStagger(node, v, given);
+      const el = node.el;
+      if (v.stagger) {
+        prepareWords(node, String(v.text ?? ''));
+        if (v.fit === 'shrink') {
+          for (const word of node.words) word.style.transform = '';
+        }
+      } else {
+        drawReveal(node, v);
+      }
+      Object.assign(el.style, {
+        fontFamily: fontFamily(v), fontWeight: String(num(v.weight, 400)), color: str(v.color, DEFAULT.textColor),
+        textAlign: str(v.align, 'left'), lineHeight: String(num(v.line_height, DEFAULT.lineHeight)),
+        letterSpacing: px(num(v.letter_spacing, 0)), maxWidth: v.max_width === undefined ? '' : px(num(v.max_width, 0)),
+        textTransform: v.uppercase ? 'uppercase' : '', textShadow: v.shadow ? '0 2px 18px rgba(0, 0, 0, .55)' : '',
+      });
+      el.classList.toggle('z2-plate', !!v.plate);
+      el.classList.toggle('z2-plate-accent', v.plate === 'accent');
+      fitText(el, v);
+      if (v.stagger) drawStagger(node, v);
+    }
+
+    function drawReveal(node, v) {
       const el = node.el, text = String(v.text ?? '');
       const reveal = Math.max(0, Math.min(1, num(v.reveal, 1)));
       const chars = Array.from(text), shown = Math.round(chars.length * reveal);
@@ -456,14 +480,9 @@
           el.append(rest);
         }
       }
-      Object.assign(el.style, {
-        fontFamily: fontFamily(v), fontWeight: String(num(v.weight, 400)), color: str(v.color, DEFAULT.textColor),
-        textAlign: str(v.align, 'left'), lineHeight: String(num(v.line_height, DEFAULT.lineHeight)),
-        letterSpacing: px(num(v.letter_spacing, 0)), maxWidth: v.max_width === undefined ? '' : px(num(v.max_width, 0)),
-        textTransform: v.uppercase ? 'uppercase' : '', textShadow: v.shadow ? '0 2px 18px rgba(0, 0, 0, .55)' : '',
-      });
-      el.classList.toggle('z2-plate', !!v.plate);
-      el.classList.toggle('z2-plate-accent', v.plate === 'accent');
+    }
+
+    function fitText(el, v) {
       const size = num(v.size, DEFAULT.textSize);
       el.style.fontSize = px(size);
       if (v.fit !== 'shrink') return;
@@ -504,28 +523,31 @@
 
     // Kinetic type: words enter one after another from v.stagger.from (clip frame), every v.stagger.frames apart,
     // each rising and fading in with expo-out. The text keeps its final layout, so nothing re-wraps mid-move.
-    function drawStagger(node, v, given) {
-      const el = node.el, words = String(v.text ?? '').split(/(\s+)/);
-      if (node.key !== 'stagger:' + v.text) {
-        node.key = 'stagger:' + v.text;
-        el.textContent = '';
-        node.words = words.map(w => { const span = document.createElement('span'); span.className = 'z2-word'; span.textContent = w; el.append(span); return span; });
+    function prepareWords(node, text) {
+      if (node.key === 'stagger:' + text) return;
+      node.key = 'stagger:' + text;
+      node.el.textContent = '';
+      node.words = [];
+      for (const token of text.split(/(\s+)/u)) {
+        if (!token.trim()) {
+          node.el.append(token);
+          continue;
+        }
+        const word = document.createElement('span');
+        word.className = 'z2-word';
+        word.textContent = token;
+        node.el.append(word);
+        node.words.push(word);
       }
-      Object.assign(el.style, {
-        fontFamily: fontFamily(v), fontWeight: String(num(v.weight, 400)), color: str(v.color, DEFAULT.textColor),
-        textAlign: str(v.align, 'left'), lineHeight: String(num(v.line_height, DEFAULT.lineHeight)),
-        letterSpacing: px(num(v.letter_spacing, 0)), fontSize: px(num(v.size, DEFAULT.textSize)),
-        maxWidth: v.max_width === undefined ? '' : px(num(v.max_width, 0)),
-      });
+    }
+
+    function drawStagger(node, v) {
       const st = v.stagger, from = num(st.from, 0), every = num(st.every, STAGGER.every), dur = num(st.frames, STAGGER.frames);
       const local = node.clipFrame ?? 0, ease = core.easing['expo-out'];
-      let k = 0;
       node.words.forEach((span, i) => {
-        if (!words[i].trim()) return;
-        const p = Math.max(0, Math.min(1, (local - from - k * every) / dur)), e = ease(p);
+        const p = Math.max(0, Math.min(1, (local - from - i * every) / dur)), e = ease(p);
         span.style.opacity = String(e);
-        span.style.transform = `translateY(${(1 - e) * num(st.rise, STAGGER.rise)}px)`;
-        k++;
+        span.style.transform = reduced ? '' : `translateY(${(1 - e) * num(st.rise, STAGGER.rise)}px)`;
       });
     }
 
@@ -617,6 +639,10 @@
           node.el.classList.toggle('z2-window', v.frame === 'window');
           (node.img || node.video).style.objectFit = str(v.fit, 'contain');
           if (node.video) seekVideo(node, v, clipDraw);
+          break;
+        case 'sculpture':
+          transform(node, v, { width: 640, height: 640 });
+          node.sculpture(v);
           break;
         case 'shape': transform(node, v); drawShape(node, v); break;
         case 'path': transform(node, v); drawPath(node, v); break;

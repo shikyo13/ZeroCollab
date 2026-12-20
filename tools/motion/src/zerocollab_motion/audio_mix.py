@@ -121,7 +121,7 @@ def source_block(pcm, sound, local_frames, fps, np):
     return block
 
 
-def _write_mix(sounds, fps, duration, output, check_cancel):
+def _write_mix(sounds, fps, duration, output, check_cancel, master_gain_db):
     """Write exact-duration 48k stereo WAV in bounded blocks, with local curves.
 
     Rate changes follow the source-time contract (and change pitch). TTS's own
@@ -131,6 +131,9 @@ def _write_mix(sounds, fps, duration, output, check_cancel):
     import numpy as np
 
     validate(sounds, fps, duration)
+    if type(master_gain_db) not in (int, float) or not -24 <= master_gain_db <= 12:
+        raise ValueError('Master gain must be between -24 and +12 dB')
+    master_scale = HEADROOM * 10 ** (master_gain_db / 20)
     count = sample_boundary(duration, fps)
     by_id = {s.id: s for s in sounds}
     curves = {s.id: np.asarray(s.volume, dtype=np.float32) for s in sounds}
@@ -165,22 +168,22 @@ def _write_mix(sounds, fps, duration, output, check_cancel):
                 block[active] += source_block(sources[sound.id], sound, local, fps, np) * gains[:, None]
             if not np.isfinite(block).all():
                 raise ValueError('Decoded source contains non-finite PCM')
-            block *= HEADROOM
+            block *= master_scale
             peak_before_limit = max(peak_before_limit, float(np.abs(block).max()))
             # A bounded safety limiter, not a claim of final loudness mastering.
             np.clip(block, -PEAK_LIMIT, PEAK_LIMIT, out=block)
             out.writeframesraw((block * PCM_SCALE).astype('<i2').tobytes())
     LOG.info('Mixed %d sources into %d samples; peak before limiter %.3f', len(sounds), count, peak_before_limit)
     return {'sample_rate': SAMPLE_RATE, 'samples': count, 'channels': CHANNELS,
-            'peak_before_limit': peak_before_limit, 'headroom': HEADROOM}
+            'peak_before_limit': peak_before_limit, 'headroom': HEADROOM, 'master_gain_db': master_gain_db}
 
 
-def mix(sounds, fps, duration, output, check_cancel=lambda: None):
+def mix(sounds, fps, duration, output, check_cancel=lambda: None, *, master_gain_db=0):
     output = Path(output)
     with tempfile.NamedTemporaryFile(prefix='.mix-', suffix='.wav.part', dir=output.parent, delete=False) as temporary:
         partial = Path(temporary.name)
     try:
-        receipt = _write_mix(sounds, fps, duration, partial, check_cancel)
+        receipt = _write_mix(sounds, fps, duration, partial, check_cancel, master_gain_db)
         check_cancel()
         os.replace(partial, output)
         return receipt
@@ -201,7 +204,7 @@ def worker_main():
             raise ValueError('Mix request exceeds its budget')
         plan = json.loads(raw)
         sounds = [Sound(**{**row, 'pcm': Path(row['pcm'])}) for row in plan['sounds']]
-        result = mix(sounds, plan['fps'], plan['duration'], output)
+        result = mix(sounds, plan['fps'], plan['duration'], output, master_gain_db=plan.get('master_gain_db', 0))
     except Exception as error:
         LOG.exception('Offline PCM mixing failed')
         receipt.write_text(json.dumps({'error': str(error)}), 'utf-8')

@@ -8,10 +8,24 @@ import re
 import subprocess
 from . import studio, recording_transport as transport
 from .browser import WindowsBrowserProcess
+from .render import atomic_bytes
 
 
 async def encode_take(request, workspace, *, check_cancel=lambda: None):
     folder = Path(request['folder']).resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError('Recording spool must be a directory')
+    receipt = folder / 'record-result.json'
+    try:
+        result = await _encode_spool(request, workspace, folder, check_cancel)
+    except Exception as exc:
+        atomic_bytes(receipt, json.dumps({'error': str(exc)[:500]}).encode())
+        raise
+    atomic_bytes(receipt, json.dumps(result).encode())
+    return result
+
+
+async def _encode_spool(request, workspace, folder, check_cancel):
     samples, fps, duration = request['samples'], request['fps'], request['duration_ms']
     if type(fps) is not int or fps not in (30, 60) or not isinstance(duration, (int, float)) or not 0 < duration <= 120000:
         raise ValueError('Recording requires 30/60 fps and a duration up to 120 seconds')
@@ -25,7 +39,7 @@ async def encode_take(request, workspace, *, check_cancel=lambda: None):
     binary = studio.ffmpeg_path(workspace)
     await asyncio.to_thread(transport.probe_transport, binary)
     check_cancel()
-    await asyncio.to_thread(transport.concat_file, folder, samples, duration)
+    await asyncio.to_thread(transport.concat_file, folder, samples, duration, fps)
     frames = max(1, math.ceil(duration * fps / 1000))
     destination = folder / 'clip.partial.webm'
     args = transport.encode_args(binary, folder, fps, frames, destination)
@@ -37,12 +51,12 @@ async def encode_take(request, workspace, *, check_cancel=lambda: None):
             await asyncio.wait({waiter}, timeout=.1)
         code = await waiter
         check_cancel()
+        if code:
+            raise ValueError(f'FFmpeg failed while encoding the recording (exit {code})')
         actual = transport.encoded_frames(folder)
-        if code or actual != frames or not destination.is_file():
+        if actual != frames or not destination.is_file():
             raise ValueError(f'Recording encode failed ({code}; {actual}/{frames} frames)')
-        result = {'path': str(destination), 'frames': actual, 'bytes': destination.stat().st_size}
-        (folder / 'record-result.json').write_text(json.dumps(result), 'utf-8')
-        return result
+        return {'path': str(destination), 'frames': actual, 'bytes': destination.stat().st_size}
     finally:
         if proc.returncode is None:
             proc.kill()

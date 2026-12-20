@@ -5,8 +5,9 @@ from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import sys
 
-from zerocollab_motion.audio_cache import DEFAULT_VOICE, Voice, VoiceCache
+from zerocollab_motion.audio_cache import Voice, VoiceCache
 from zerocollab_motion.audio_media import decode, digest, probe
 from zerocollab_motion.audio_mix import MAX_INPUT_BYTES, MAX_SOUNDS, SAMPLE_RATE, Sound, sample_boundary
 from zerocollab_motion.audio_process import run_owned
@@ -27,19 +28,6 @@ def contains_sound(composition):
                     layer['type'] == 'group' and visit(layer.get('layers', ()))) for layer in layers)
     return any(visit(clip['layers']) for track in composition['tracks']
                if not track.get('hidden') and not track.get('muted') for clip in track['clips'])
-
-
-def require_worker(runtime):
-    """Cheap admission check; never start Chromium or probe an engine here."""
-    try:
-        cache = getattr(runtime, '_motion_voice_cache', None)
-        voices = cache.registry if cache is not None else registry(
-            runtime.directory / 'voices' / 'registry.json')
-        worker = voices[DEFAULT_VOICE]
-        if not all(path.is_file() for path in (worker.python, worker.model, worker.aux)):
-            raise ValueError('Worker files are missing')
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        raise ValueError('Offline audio worker is not installed; provision motion/voices/registry.json and kokoro:af-heart') from None
 
 
 def registry(path):
@@ -101,10 +89,11 @@ class Prepared:
     receipt: dict
 
 
-async def mix_worker(python, sounds, fps, duration, work, check_cancel):
+async def mix_worker(python, sounds, fps, duration, work, check_cancel, master_gain_db=0):
     request, receipt, output = (work / name for name in ('mix-request.json', 'mix-receipt.json', 'soundtrack.wav'))
     rows = [{**asdict(sound), 'pcm': str(sound.pcm)} for sound in sounds]
-    await file_io(request.write_text, json.dumps({'sounds': rows, 'fps': fps, 'duration': duration}), 'utf-8')
+    await file_io(request.write_text, json.dumps({'sounds': rows, 'fps': fps, 'duration': duration,
+                                                 'master_gain_db': master_gain_db}), 'utf-8')
     code = await run_owned([str(python), str(MIX_WORKER), str(request), str(output), str(receipt)], check_cancel)
     metadata = json.loads(await file_io(receipt.read_text, 'utf-8'))
     if code:
@@ -130,7 +119,7 @@ async def page_plan(page, job, work, check_cancel):
 
 @asynccontextmanager
 async def prepare(plan, assets, fps, duration, ffmpeg, work, cache, resolve_asset,
-                  *, profile_name='webm', check_cancel=lambda: None):
+                  *, profile_name='webm', master_gain_db=0, check_cancel=lambda: None):
     """Lease generated voices, decode originals, then mix in a bounded CPU worker.
 
     resolve_asset is the same registry/uploads/kit authority as the picture.
@@ -143,9 +132,6 @@ async def prepare(plan, assets, fps, duration, ffmpeg, work, cache, resolve_asse
         return
     if len(plan['sounds']) > MAX_SOUNDS:
         raise ValueError('Audio plan exceeds the source budget')
-    worker_voice = cache.registry.get(DEFAULT_VOICE)
-    if worker_voice is None:
-        raise ValueError(f'Offline audio worker {DEFAULT_VOICE} is unavailable')
     capability = await probe(ffmpeg, profile_name, work, check_cancel)
     sources, captions, decoded = [], {}, {}
     remaining = MAX_INPUT_BYTES
@@ -154,6 +140,8 @@ async def prepare(plan, assets, fps, duration, ffmpeg, work, cache, resolve_asse
             check_cancel()
             clip = item['clip']
             if item['type'] == 'voiceover':
+                if cache is None:
+                    raise ValueError('Voiceover requires a configured voice registry')
                 source, metadata = await leases.enter_async_context(cache.acquire(
                     item['text'], item['voice'], item['rate'], check_cancel))
                 captions[item['id']] = {key: metadata[key] for key in
@@ -191,5 +179,5 @@ async def prepare(plan, assets, fps, duration, ffmpeg, work, cache, resolve_asse
             if sound.duck:
                 targets = [name for name in sound.duck['against'] if name in audible]
                 sources[index] = replace(sound, duck={**sound.duck, 'against': targets} if targets else {})
-        wav, receipt = await mix_worker(worker_voice.python, sources, fps, duration, work, check_cancel)
+        wav, receipt = await mix_worker(sys.executable, sources, fps, duration, work, check_cancel, master_gain_db)
         yield Prepared(wav, captions, {'capability': capability, **receipt})

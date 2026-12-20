@@ -57,22 +57,25 @@ class Workspace:
             raise ValueError('Registered asset no longer exists')
         return path
 
-    def load(self, reference):
+    def load(self, reference, *, validate=True):
         if isinstance(reference, dict):
             value = copy.deepcopy(reference)
         elif str(reference).startswith(('bundled:', 'project:')):
-            found, _ = studio.catalogue(self)
+            found, _ = studio.catalogue(self, include_retired=reference == 'bundled:launch-film')
             if reference not in found:
                 raise ValueError('Unknown scene: ' + str(reference))
             value = copy.deepcopy(found[reference][1])
-        else:
+        elif isinstance(reference, (str, Path)) and str(reference).strip():
             path = Path(reference).expanduser().resolve()
             if path.stat().st_size > studio.MAX_SCENE_BYTES:
                 raise ValueError('Scene exceeds the 256 KiB limit')
             value = json.loads(path.read_text('utf-8'))
-        issues = scene_format.issues(value)
-        if issues:
-            raise ValueError(f"{issues[0]['path']}: {issues[0]['message']}")
+        else:
+            raise ValueError('Supply a scene file, bundled:<id>, project:<id>, or scene JSON')
+        if validate:
+            issues = scene_format.issues(value)
+            if issues:
+                raise ValueError(f"{issues[0]['path']}: {issues[0]['message']}")
         return value
 
 
@@ -147,12 +150,44 @@ class Engine:
         folder.mkdir(parents=True, exist_ok=False)
         return folder
 
-    def frame(self, reference, times=None, *, output=None, reduced=False, composition=None):
+    async def compose(self, recipe, scene_id, *, props=None, captures=None, output=None, overwrite=False):
+        from . import recipes
+        scene = await asyncio.to_thread(recipes.compose, self, recipe, scene_id, props, captures)
+        # Resolve and check the original media before replacing a user's saved draft.
+        preview = (await self.wait(self.preview(scene, output=output)))['result']
+        path = Path(preview['path'])
+        try:
+            reference = studio.save_scene(self.workspace, scene, overwrite)
+        except Exception:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+            raise
+        return {'scene': reference, 'source_path': str(self.workspace.directory / 'scenes' / (scene_id + '.json')),
+                'preview': preview, 'shots': recipes.shot_plan(scene['compositions'][0]),
+                'review_times_ms': recipes.review_times(scene)}
+
+    def frame(self, reference, times=None, *, output=None, reduced=False, composition=None, storyboard=False,
+              frame_indices=None):
         value = self.workspace.load(reference)
         if composition:
             value = self.select(value, composition)
+        if frame_indices is not None:
+            if times is not None or storyboard:
+                raise ValueError('Choose one timing mode: frame indices, milliseconds, or storyboard')
+            plan = studio.render_plan(value)
+            if (not isinstance(frame_indices, (list, tuple)) or not 1 <= len(frame_indices) <= 6
+                    or any(type(n) is not int or not 0 <= n < plan['duration'] for n in frame_indices)):
+                raise ValueError(f"Choose one to six frame indices from 0 to {plan['duration'] - 1}")
+            fps = plan['fps'] if isinstance(plan['fps'], dict) else {'num': plan['fps'], 'den': 1}
+            times = [scene_format.frame_ms(n, fps) for n in frame_indices]
+        if storyboard:
+            from .recipes import review_times
+            if times is not None:
+                raise ValueError('Choose storyboard timing or explicit frame times')
+            times = review_times(value)
         moments = [0] if times is None else times
-        if not 1 <= len(moments) <= 6 or any(type(t) not in (int, float) or not 0 <= t <= 600000 for t in moments):
+        max_ms = scene_format.MAX_SECONDS * 1000 if frame_indices is not None or storyboard else 600000
+        if not 1 <= len(moments) <= 6 or any(type(t) not in (int, float) or not 0 <= t <= max_ms for t in moments):
             raise ValueError('Choose one to six frame times in milliseconds')
 
         async def operation(job, check):
@@ -166,8 +201,15 @@ class Engine:
                     path = folder / f'frame-{index:02}.png'
                     path.write_bytes(png)
                     paths.append(str(path))
+                result = {'files': paths, 'times_ms': moments}
+                if frame_indices is not None:
+                    result['frame_indices'] = frame_indices
+                if len(pngs) > 1:
+                    sheet = folder / 'contact-sheet.png'
+                    sheet.write_bytes(await asyncio.to_thread(studio.contact_sheet, pngs, moments))
+                    result['contact_sheet'] = str(sheet)
                 committed = True
-                return {'files': paths, 'times_ms': moments}
+                return result
             finally:
                 if not committed:
                     shutil.rmtree(folder)
@@ -235,21 +277,53 @@ class Engine:
 
         return self.start('export', operation)
 
-    def inspect(self, path):
+    def inspect(self, path, output=None, reference=None):
         path = Path(path).expanduser().resolve()
         if not path.is_file():
             raise ValueError('Media file does not exist')
+        if reference is not None:
+            reference = Path(reference).expanduser().resolve()
+            if not reference.is_file():
+                raise ValueError('Reference video does not exist')
 
         async def operation(job, check):
             binary = studio.ffmpeg_path(self.workspace)
             stop = self.jobs.entries[job['id']].stop
+            if output is not None or reference is not None:
+                folder = self.outputs(job, output) if output is not None else None
+                try:
+                    return await asyncio.to_thread(analysis.inspect_artifacts, binary, path, folder,
+                                                   reference=reference, stop=stop)
+                except BaseException:
+                    if folder is not None:
+                        shutil.rmtree(folder)
+                    raise
             return await asyncio.to_thread(analysis.analyze, binary, path, stop=stop)
 
         return self.start('inspect', operation)
 
+    def import_take(self, path, scene_id='recording', *, overwrite=False):
+        from .authoring import read_take, take_scene
+        if not isinstance(scene_id, str) or not scene_format.ID.fullmatch(scene_id):
+            raise ValueError('Supply a valid scene id of up to 48 lowercase letters, digits or hyphens')
+        clip = Path(path).expanduser().resolve(strict=True)
+        width, height, fps, frames, events = read_take(clip, scene_format)
+        info = analysis.probe(studio.ffmpeg_path(self.workspace), clip)
+        if ((info['width'], info['height']) != (width, height) or info['fps'] != fps['num']
+                or abs(info['duration'] - frames / fps['num']) > .005):
+            raise ValueError('Clip dimensions, frame rate or duration do not match sidecar.json')
+        asset = self.import_asset(clip, 'recording', 'video')
+        scene = take_scene(scene_id, asset, width, height, fps, frames, events)
+        reference = studio.save_scene(self.workspace, scene, overwrite)
+        return {'scene': reference, 'source_path': str(self.workspace.directory / 'scenes' / (scene_id + '.json')),
+                'width': width, 'height': height, 'fps': fps, 'frames': frames,
+                'cursor_events': len(events), 'camera': scene['compositions'][0].get('camera')}
+
     def import_asset(self, path, asset_id, kind='image'):
-        if not scene_format.ID.fullmatch(asset_id):
-            raise ValueError('Asset id must use lowercase letters, digits and hyphens')
+        if not isinstance(asset_id, str) or not scene_format.ID.fullmatch(asset_id):
+            raise ValueError('Supply an asset id of 1–48 lowercase letters, digits or hyphens, starting with a letter or digit')
+        if kind not in scene_format.FILEREF_KINDS:
+            raise ValueError('Asset kind must be one of ' + ', '.join(scene_format.FILEREF_KINDS))
         path = Path(path).expanduser().resolve(strict=True)
         if not path.is_file() or path.stat().st_size > 1024**3:
             raise ValueError('Asset must be a regular file no larger than 1 GiB')

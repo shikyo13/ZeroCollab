@@ -216,7 +216,14 @@ class ChromiumWorker:
         marker = self.profile / 'DevToolsActivePort'
         for _ in range(150):
             self.check_cancel()
-            if marker.exists() and marker.read_text().strip():
+            # Chromium may still hold its Windows write handle when the file
+            # first appears. Consume one complete publication of port + path.
+            try:
+                lines = marker.read_text(encoding='ascii').splitlines()
+            except (FileNotFoundError, PermissionError):
+                lines = []
+            if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith('/'):
+                port = int(lines[0])
                 break
             code = self.proc.returncode
             if code is not None and not (os.name == 'nt' and code == 0):
@@ -224,7 +231,6 @@ class ChromiumWorker:
             await asyncio.sleep(.1)
         else:
             raise RuntimeError('The browser did not start within 15 seconds')
-        port = int(marker.read_text().splitlines()[0])
         async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
             pages = (await client.get(f'http://127.0.0.1:{port}/json/list')).json()
             version = (await client.get(f'http://127.0.0.1:{port}/json/version')).json()

@@ -2,7 +2,7 @@
  "version": 2,
  "id": "tpl-feature-15s",
  "name": "Template: 15 s feature announcement (new, where, why)",
- "source": "Docs/motion-skills/templates (demo-marketing, b805b88b). Replace the capture ref, the props and the highlight position.",
+ "source": "Screenshot-led feature announcement with a supplied product capture.",
  "assets": [
   {
    "id": "feature-shot",

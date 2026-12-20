@@ -9,9 +9,28 @@ Install this directory in a separate Python 3.11+ environment:
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install .
+.\.venv\Scripts\Activate.ps1
 ```
 
-Rendering uses an installed Chromium browser (Edge/Chrome/Chromium); exporting and inspecting use FFmpeg on PATH or an explicit `--ffmpeg <executable>`. They are discovered by this tool, never through the app's executable or profile. No dependency or model is downloaded automatically. The wheel includes the compiled renderer, scene templates, starter audio, fonts and licenses; Node is only needed to rebuild renderer source.
+The portable Remotion project requires Node.js 22.13 or later. Run `npm ci` inside the exported project for its locked dependencies. The separate Python scene renderer uses an installed Chromium browser. Encoded-file inspection uses FFmpeg on PATH or an explicit `--ffmpeg <executable>`. The wheel includes the production starter, capture helpers, JSON scenes, fonts and licenses.
+
+## Make a film
+
+Run `zerocollab-motion guide` or call `motion_guide()` from an MCP client to read the installed creative skill. It returns the guide and its local path, including after a wheel installation outside the checkout.
+
+Create the editable project for your own product. Use its capture/import helpers and `demo.schema.json` to fill the blank `demo.json` with actual footage, a verified action and the resulting state.
+
+```powershell
+zerocollab-motion launch-project --output ./film
+cd film
+npm ci
+# Supply your product media and fill demo.json, then run:
+npm run validate
+npm run storyboard
+npm run render
+```
+
+Use `launch-project --request brief.json --output ./film` to supply the manifest and original assets in one call. Inspect the output MP4 using `zerocollab-motion inspect <file> --output ./checks`. The separate `recipes` and `compose --request brief.json` commands support screenshot-based JSON scenes. [Authoring guide](Docs/AUTHORING.md)
 
 ## CLI
 
@@ -21,6 +40,7 @@ zerocollab-motion validate scene.json
 zerocollab-motion save scene.json --workspace D:\Media\demo
 zerocollab-motion preview project:my-scene --workspace D:\Media\demo
 zerocollab-motion frame scene.json --at-ms 0 --at-ms 500
+zerocollab-motion frame scene.json --at-frame 239 --at-frame 240
 zerocollab-motion export scene.json --profile webm --ffmpeg C:\Tools\ffmpeg.exe
 zerocollab-motion inspect D:\Media\clip.webm --ffmpeg C:\Tools\ffmpeg.exe
 zerocollab-motion import-asset D:\Media\image.png --asset-id hero --kind image
@@ -36,9 +56,11 @@ Local voice synthesis remains optional. Configure `<workspace>/voices/registry.j
 
 Run `zerocollab-motion-mcp --workspace D:\Media\demo --ffmpeg C:\Tools\ffmpeg.exe`, or `zerocollab-motion mcp` with the same options. Configure that executable and argv in any stdio MCP client. No network daemon is required. If the client restricts PATH/Windows environment discovery, pass `--browser <absolute-Chromium-executable>` (or configure `ZEROCOLLAB_MOTION_BROWSER` in its server environment).
 
-Tools cover list/get/validate/patch/save/import, HTML previews, PNG frames, export, inspect, capabilities, recording encode and job status/cancel. Render/export/inspect/recording tools return a job id and integer generation. Poll `motion_job_status`; cancel with the exact id/generation via `motion_job_cancel`. The engine releases admission only after owned workers are joined. Jobs are scoped to that server instance; output files persist after it exits. Shut down the client normally to join outstanding work.
+Start with `motion_guide` and `motion_launch_project`. The project tool accepts an optional film manifest and local originals, and returns the copy's paths, schema and commands. For screenshot-based JSON scenes, use `motion_recipes`, `motion_compose` with a named recipe, and `motion_frame(storyboard=true)`. Queued jobs return an id and generation to poll or cancel. [Agent authoring skill](Docs/motion-skills/SKILL.md)
 
 ## Optional desktop recording adapter
+
+Use `zerocollab-motion import-take path/to/clip.webm --scene-id walkthrough --workspace D:\Media\demo` to turn a completed room recording and its adjacent `sidecar.json` into an editable scene. MCP clients can call `motion_import_take` with the same file and scene ID. The resulting `project:walkthrough` preserves the recorded viewport and frame rate. Input events add a cursor layer and `camera.follow`; remove the composition’s `camera` field for the original full view. A take without input events uses the full view automatically. Keep the original clip available for future renders.
 
 The app retains live project-browser capture and input privacy. It invokes this CLI only when recording is requested. Configure the app's local TOML with an explicit argv list, for example:
 

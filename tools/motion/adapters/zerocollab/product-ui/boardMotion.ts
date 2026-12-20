@@ -19,6 +19,9 @@ type Endpoints = (event: Move) => { before: CardPositions; after: CardPositions 
 
 /** Authored status boundaries, independent of later text/scroll snapshots. */
 export function boardMotion(layer: UiLayer) {
+  // A focused card updates in place. Only a full board has a second lane
+  // to animate the old snapshot into; a flight here would double the text.
+  const hasLanes = layer.component === 'board';
   const events: Move[] = [];
   let before = layer.data;
   for (const state of layer.states ?? []) {
@@ -39,7 +42,7 @@ export function boardMotion(layer: UiLayer) {
     return { latest, reflow };
   };
   const prepare = (frame: number, fps: RationalFps, reduced: boolean, endpoints: Endpoints) => {
-    if (reduced) return;
+    if (reduced || !hasLanes) return;
     const { latest, reflow } = activeMoves(frame);
     const needed = new Set<Move>();
     if (reflow && frameToMilliseconds(frame - reflow.frame, fps) < BOARD_REFLOW_MS) needed.add(reflow);
@@ -52,7 +55,7 @@ export function boardMotion(layer: UiLayer) {
     const cards = new Map(Array.from(host.querySelectorAll<HTMLElement>('[data-task-id]'))
       .map(card => [card.dataset.taskId!, card]));
     const ageOf = (event: Move) => frameToMilliseconds(frame - event.frame, fps);
-    if (!reduced && reflow && ageOf(reflow) < BOARD_REFLOW_MS) {
+    if (!reduced && hasLanes && reflow && ageOf(reflow) < BOARD_REFLOW_MS) {
       const positions = endpoints(reflow);
       const remaining = 1 - ease(progress(ageOf(reflow), BOARD_REFLOW_MS));
       for (const [id, card] of cards) {
@@ -71,7 +74,7 @@ export function boardMotion(layer: UiLayer) {
         continue;
       }
       if (age < BOARD_FLIGHT_MS + BOARD_CUE_MS) card.classList.add('bd-motion-cue');
-      if (age >= BOARD_FLIGHT_MS) continue;
+      if (age >= BOARD_FLIGHT_MS || !hasLanes) continue;
       const positions = endpoints(event);
       const from = positions.before.get(id), to = positions.after.get(id);
       if (!from || !to || !from.width || !from.height) continue;

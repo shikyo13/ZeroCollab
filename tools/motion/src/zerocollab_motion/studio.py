@@ -29,7 +29,7 @@ KIT = ROOT / 'kit'
 BUNDLED = KIT / 'scenes'
 # core.js is the shared motion-core library (S1, frontend 1f9560e4); it is inlined first when it ships.
 SCRIPTS = ('core.js', 'motion.js', 'boot.js')
-V2_SCRIPTS = ('core.js', 'motion.js', 'render2.js')
+V2_SCRIPTS = ('core.js', 'motion.js', 'sculpture.js', 'render2.js')
 OPTIONAL_SCRIPTS = ('core.js',)
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
 MAX_SCENE_BYTES = 256 * 1024
@@ -208,15 +208,6 @@ def render_plan(scene, composition=None):
             'duration_ms': motion_scene.frame_ms(comp['duration'], comp['fps'])}
 
 
-def require_silent_composition(scene, composition, runtime=None):
-    """Sound requires a host-installed worker before admission or page startup."""
-    if scene['version'] == 2:
-        from zerocollab_motion.audio import contains_sound, require_worker
-        comp = next(c for c in scene['compositions'] if c['id'] == composition)
-        if contains_sound(comp):
-            require_worker(runtime)
-
-
 MAX_INLINE_ASSET_BYTES = 64 * 1024 * 1024  # total raw bytes in one generated page
 
 
@@ -272,7 +263,7 @@ def resolved_frame_input(scene, composition, runtime):
     return frame
 
 
-def catalogue(runtime):
+def catalogue(runtime, *, include_retired=False):
     """Scenes by ref. Only names that come from a directory listing are ever opened."""
     found, invalid = {}, []
     folders = [('bundled', BUNDLED)]
@@ -282,6 +273,8 @@ def catalogue(runtime):
         if not folder.is_dir():
             continue
         for path in sorted(folder.glob('*.json')):
+            if source == 'bundled' and path.name == 'launch-film.json' and not include_retired:
+                continue
             try:
                 scene = load(path)
                 found[f'{source}:{scene["id"]}'] = (source, scene)
@@ -472,7 +465,6 @@ async def export_video(scene, reduced, out, work, job, ffmpeg, *, check_cancel=N
     from zerocollab_motion.render import file_io
 
     check = check_cancel or (lambda: None)
-    require_silent_composition(scene, job.get('composition') or render_plan(scene).get('composition'), runtime)
     page = work / 'scene.html'
     options = {'render': True, 'reduced': bool(reduced), 'transparent': job.get('transparent', False),
                **({'composition': job['composition']} if job.get('composition') else {})}
@@ -486,11 +478,13 @@ async def export_video(scene, reduced, out, work, job, ffmpeg, *, check_cancel=N
             plan, assets = await page_plan(page, job, work, check) if contains_sound(comp) else ({'sounds': []}, {})
             if plan['sounds']:
                 job['audio_phase'] = 'preparing'
-                cache = await voice_cache(runtime)
+                has_voiceover = any(item['type'] == 'voiceover' for item in plan['sounds'])
+                cache = await voice_cache(runtime) if has_voiceover else None
                 audio = await prepared.enter_async_context(prepare(
                     plan, assets, job['fps'], job['frames'], ffmpeg, work, cache,
                     lambda ref: resolved_asset_path(ref, runtime),
-                    profile_name=job.get('profile', 'webm'), check_cancel=check))
+                    profile_name=job.get('profile', 'webm'), master_gain_db=comp.get('master_gain_db', 0),
+                    check_cancel=check))
                 options['voice_captions'] = audio.captions
                 job['audio'] = audio.receipt
                 job['audio_phase'] = 'ready'
@@ -663,15 +657,28 @@ def save_scene(runtime, scene, overwrite=False):
                          f"First: {found[0]['path']}: {found[0]['message']}")
     data = json.dumps(scene, indent=1, ensure_ascii=False)
     if len(data.encode()) > MAX_SCENE_BYTES:
-        raise ValueError(f'scene is larger than {MAX_SCENE_BYTES // 1024} KB')
+        # Full-length cursor tracks can fit the scene limit without pretty-print whitespace.
+        data = json.dumps(scene, separators=(',', ':'), ensure_ascii=False)
+        if len(data.encode()) > MAX_SCENE_BYTES:
+            raise ValueError(f'scene is larger than {MAX_SCENE_BYTES // 1024} KB')
     folder = base / 'scenes'
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{scene['id']}.json"
     if path.exists() and not overwrite:
         raise ValueError(f"project:{scene['id']} already exists; pass overwrite true to replace it")
     partial = folder / f".{scene['id']}.{uuid.uuid4().hex[:6]}.tmp"
-    partial.write_text(data, 'utf-8')
-    os.replace(partial, path)
+    try:
+        partial.write_text(data, 'utf-8')
+        if overwrite:
+            os.replace(partial, path)
+        elif os.name == 'nt':
+            os.rename(partial, path)  # Windows refuses a rename onto an existing name.
+        else:
+            os.link(partial, path)  # Atomic no-replace publication, including concurrent CLI/MCP callers.
+    except FileExistsError as exc:
+        raise ValueError(f"project:{scene['id']} already exists; pass overwrite true to replace it") from exc
+    finally:
+        partial.unlink(missing_ok=True)
     return f"project:{scene['id']}"
 
 
@@ -685,9 +692,11 @@ def contact_sheet(pngs, times):
     sheet = Image.new('RGB', (cols * w, rows * h), '#000000')
     draw = ImageDraw.Draw(sheet)
     for i, (png, ms) in enumerate(zip(pngs, times)):
-        frame = Image.open(io.BytesIO(png)).convert('RGB').resize((w, h))
+        with Image.open(io.BytesIO(png)) as original:
+            frame = original.convert('RGB')
+        frame.thumbnail((w, h), Image.Resampling.LANCZOS)
         x, y = (i % cols) * w, (i // cols) * h
-        sheet.paste(frame, (x, y))
+        sheet.paste(frame, (x + (w - frame.width) // 2, y + (h - frame.height) // 2))
         draw.rectangle((x, y, x + 110, y + 26), fill='#000000')
         draw.text((x + 8, y + 6), f'{ms / 1000:.2f} s', fill='#ffffff')
     out = io.BytesIO()

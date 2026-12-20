@@ -22,9 +22,16 @@ class Profile:
     filters: tuple = ()
     sequence: bool = False
     audio: str = ''
+    audio_flags: tuple = ()
 
 
 PROFILES = {
+    'mp4': Profile('mp4', 'video/mp4', 'libx264', 'mp4',
+                   ('-vf', 'scale=out_color_matrix=bt709:out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2',
+                    '-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709',
+                    '-color_trc', 'iec61966-2-1', '-crf', '17', '-preset', 'medium',
+                    '-movflags', '+faststart'), filters=('scale', 'pad'), audio='aac',
+                   audio_flags=('-b:a', '256k')),
     'webm': Profile('webm', 'video/webm', 'libvpx-vp9', 'webm',
                     ('-pix_fmt', 'yuv420p', '-b:v', '0', '-crf', '30', '-deadline', 'good',
                      '-cpu-used', '4', '-row-mt', '1', '-tile-columns', '2'), audio='libopus'),
@@ -57,7 +64,7 @@ def output_args(name, *, audio=False):
     if audio and not selected.audio:
         raise ValueError(f'{name} does not support audio')
     return ['-c:v', selected.encoder, *selected.flags, '-threads', '2',
-            *(['-c:a', selected.audio] if audio else ['-an']), '-f', selected.muxer]
+            *(['-c:a', selected.audio, *selected.audio_flags] if audio else ['-an']), '-f', selected.muxer]
 
 
 def inventory(listing):

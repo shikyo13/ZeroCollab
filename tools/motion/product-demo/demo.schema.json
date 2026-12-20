@@ -1,0 +1,225 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "product",
+    "headline",
+    "closing",
+    "accent",
+    "background",
+    "ink",
+    "viewport",
+    "shots"
+  ],
+  "properties": {
+    "product": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 70
+    },
+    "headline": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "closing": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "accent": {
+      "$ref": "#/$defs/color"
+    },
+    "background": {
+      "$ref": "#/$defs/color"
+    },
+    "ink": {
+      "$ref": "#/$defs/color"
+    },
+    "viewport": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16384
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "logo": {
+      "$ref": "#/$defs/path"
+    },
+    "soundtrack": {
+      "$ref": "#/$defs/path"
+    },
+    "soundtrackCredit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "shots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 36,
+      "items": {
+        "$ref": "#/$defs/shot"
+      }
+    }
+  },
+  "dependentRequired": {
+    "soundtrack": [
+      "soundtrackCredit"
+    ]
+  },
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 230,
+      "pattern": "^(?![A-Za-z]:)(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*[\\\\?#]).+$"
+    },
+    "point": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "rect": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "shot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "frames",
+        "before",
+        "proof"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][a-zA-Z0-9_-]{0,59}$"
+        },
+        "kind": {
+          "enum": [
+            "establish",
+            "interaction",
+            "layers",
+            "detail",
+            "close"
+          ]
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 24,
+          "maximum": 3600
+        },
+        "before": {
+          "$ref": "#/$defs/path"
+        },
+        "after": {
+          "$ref": "#/$defs/path"
+        },
+        "headline": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "proof": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "target": {
+          "$ref": "#/$defs/rect"
+        },
+        "pointerFrom": {
+          "$ref": "#/$defs/point"
+        },
+        "actionAt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "startFrame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 4
+        },
+        "layers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "rect"
+            ],
+            "properties": {
+              "rect": {
+                "$ref": "#/$defs/rect"
+              },
+              "label": {
+                "type": "string",
+                "maxLength": 38
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "interaction"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "actionAt",
+              "target"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "layers"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "layers"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Product demo film"
+}
