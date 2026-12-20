@@ -25,7 +25,6 @@ NEXT = {'positions': 'critique', 'critique': 'proposal', 'proposal': 'verdicts',
 STAGE_SECONDS = 15 * 60
 MAX_RETURNS = MAX_EDITS = 2
 MAX_PARTICIPANTS = 8
-KEEP = 40
 NOTE_LIMIT = 4000
 MAX_INPUTS = 8
 MAX_ATTACHMENTS = 6
@@ -76,9 +75,7 @@ class DecisionFlow:
             self.save()
 
     def save(self):
-        finished = [d for d in self.items if d['stage'] in CLOSED]
-        while len(self.items) > KEEP and finished:
-            self.items.remove(finished.pop(0))
+        # Notes link back to these full discussions, including stopped rounds.
         write_json(self.path, self.items)
 
     def find(self, identifier):
@@ -156,11 +153,28 @@ class DecisionFlow:
         return [c for c in self.here(d, 'verdicts')
                 if c['kind'] == 'verdict' and c.get('proposal_id') == current['id']]
 
+    def outstanding(self, d, current):
+        answers = {a['challenge_id']: a['status'] for a in current.get('answers', [])}
+        superseded = set(d.get('superseded', []))
+        return [c['id'] for c in d['contributions'] if c['kind'] == 'challenge'
+                and c.get('round', 1) == d.get('round', 1) and c['id'] not in superseded
+                and answers.get(c['id']) not in ('accepted', 'rejected')]
+
     def outcome(self, d):
+        current = self.proposal(d)
         votes = {c['author']: c['verdict'] for c in self.verdicts(d)}
-        if not self.proposal(d) or set(votes) != set(d['participants']):
+        if not current or set(votes) != set(d['participants']):
             return 'unresolved'
-        return 'agreed' if all(v == 'agree' for v in votes.values()) else 'dissent'
+        if 'dissent' in votes.values():
+            return 'dissent'
+        superseded = set(d.get('superseded', []))
+        independent = {c['author'] for c in d['contributions'] if c['kind'] == 'position'
+                       and c.get('round', 1) == d.get('round', 1) and c['id'] not in superseded
+                       and c.get('context') == 'fresh'}
+        if (set(votes) != independent or self.outstanding(d, current)
+                or current.get('unresolved') or any(v != 'agree' for v in votes.values())):
+            return 'unresolved'
+        return 'agreed'
 
     def tally(self, d):
         """The team's verdicts on the current proposal: agree, dissent, and who gave none."""
@@ -240,11 +254,8 @@ class DecisionFlow:
                       actions=[] if reader else self.actions(d))
         if reader:
             result['token'] = self.token(d)
-        if current and current['kind'] == 'proposal':
-            answered = {a['challenge_id'] for a in current.get('answers', [])}
-            # Challenges the lead did not answer stay visible instead of being silently dropped.
-            result['unanswered_challenges'] = [c['id'] for c in d['contributions']
-                                               if c['kind'] == 'challenge' and c['id'] not in answered | superseded]
+        if current:
+            result['unanswered_challenges'] = self.outstanding(d, current)
         return result
 
     def receipt(self, d, actor, recorded=()):
@@ -544,6 +555,8 @@ class DecisionFlow:
             unvoted = [p for p in d['participants'] if p not in votes]
             lines.append(f'Verdicts from {len(votes)} of {len(d["participants"])}'
                          + (f'; missing: {", ".join(unvoted)}' if unvoted else '') + '.')
+            if pending := self.outstanding(d, current):
+                lines.append('Open or unanswered challenges: ' + ', '.join(pending))
             lines.append(current['text'])
             for key, label in (('agreed', 'Agreed'), ('unresolved', 'Unresolved'), ('would_change', 'Would change it')):
                 if current.get(key):
@@ -964,7 +977,8 @@ class DecisionFlow:
             d['epoch'] += 1
             d['stage'] = 'verdicts'
             self.contribute(d, 'user', 'edit', text=text(body.get('text'), 'Edited proposal', 8000),
-                            edits=current['id'], tasks=current.get('tasks', []))
+                            edits=current['id'], tasks=current.get('tasks', []), answers=current.get('answers', []),
+                            unresolved=current.get('unresolved', []))
             self.enter(d, 'verdicts')
         elif action == 'return':
             # Request changes: a question, and optionally comments on points of the shown proposal and marked-up

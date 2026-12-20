@@ -41,7 +41,7 @@ from zerocollab.coordination.project_room import ROOM_TOOL_PROVIDERS, ProjectRoo
 from zerocollab.coordination.room_goals import RoomGoals
 from zerocollab.coordination.ready_wakes import ReadyWakes
 from zerocollab.coordination.response_claims import ResponseClaims
-from zerocollab.coordination.manager_wakes import ManagerWakes, install as install_manager_wakes
+from zerocollab.coordination.manager_wakes import CHECKIN_PROVIDERS, ManagerWakes, install as install_manager_wakes
 import zerocollab.storage.project_registry as project_registry
 import zerocollab.integrations.live_feed as live_feed
 import zerocollab.integrations.room_markup as room_markup
@@ -2157,7 +2157,7 @@ class RoomRuntime:
             async with asyncio.timeout(None) as deadline:
                 run.begin(deadline)
                 provider = self.states[name]["provider"]
-                if run.manager_audit and provider not in ('codex', 'api', 'claude'):
+                if run.manager_audit and provider not in CHECKIN_PROVIDERS:
                     raise ValueError('Audit runner changed or lacks verified pre-input permissions')
                 if provider == "api":
                     await self.local_turn(run, prompt)

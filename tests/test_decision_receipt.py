@@ -97,6 +97,42 @@ class Receipt(unittest.TestCase):
         self.flow.queue(self.d, ['qa'])
         self.assertIn('Resume this agent', self.d['turns']['qa']['detail'])
 
+    def test_votes_do_not_replace_independent_positions_or_resolve_challenges(self):
+        d, flow = self.d, self.flow
+        d['participants'] = NAMES[:3]
+        d['contributions'] = d['contributions'][:3]
+        for row in d['contributions']:
+            row['context'] = 'fresh'
+        third = d['contributions'].pop()
+        challenges = [flow.contribute(d, name, 'challenge', text='Check evidence')['id'] for name in d['participants']]
+        d['stage'] = 'proposal'
+        proposal = flow.contribute(d, 'opus', 'proposal', text='Test', answers=[])
+        d['stage'] = 'verdicts'
+        for name in d['participants']:
+            flow.contribute(d, name, 'verdict', proposal_id=proposal['id'], verdict='agree')
+        d['stage'] = 'review'
+        self.assertEqual(flow.tally(d)['agree'], 3)
+        self.assertEqual(flow.outcome(d), 'unresolved')
+        self.assertEqual(flow.view(d)['unanswered_challenges'], challenges)
+        d['contributions'].append(third)
+        self.assertEqual(flow.outcome(d), 'unresolved')
+        proposal['answers'] = [dict(challenge_id=key, status='accepted') for key in challenges]
+        self.assertEqual(flow.outcome(d), 'agreed')
+        proposal['answers'][0]['status'] = 'open'
+        self.assertEqual(flow.outcome(d), 'unresolved')
+        proposal['answers'][0]['status'] = 'rejected'
+        third['context'] = 'prior'
+        self.assertEqual(flow.outcome(d), 'unresolved')
+        next(c for c in d['contributions'] if c['kind'] == 'verdict')['verdict'] = 'dissent'
+        self.assertEqual(flow.outcome(d), 'dissent')
+
+    def test_saved_discussions_survive_more_than_forty_and_restart(self):
+        self.flow.runtime.project_room = SimpleNamespace(path=self.flow.path.with_name('coordination.json'))
+        self.flow.items = [dict(self.d, id=str(i), stage='recorded') for i in range(50)]
+        self.flow.save()
+        self.flow.load()
+        self.assertEqual([d['id'] for d in self.flow.items], list(map(str, range(50))))
+
     def test_no_token_for_a_non_participant(self):
         self.assertNotIn('token', self.flow.receipt(self.d, 'astra'))
         self.assertIn('owe a submission', self.flow.receipt(self.d, 'qa')['next'])

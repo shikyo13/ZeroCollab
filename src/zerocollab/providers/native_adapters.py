@@ -252,6 +252,7 @@ def install_antigravity_room(run):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, ensure_ascii=False), 'utf-8')
     run.room_mcp_backup = (path, original)
+    return name
 
 
 def restore_room_server(run):
@@ -684,10 +685,19 @@ async def antigravity(run, prompt):
     # Official per-process mode; global settings and sign-in remain untouched.
     args = command("antigravity") + ["--input-format", "stream-json", "--output-format", "stream-json",
                                     "--print-timeout", str(run.limits['turn_max_seconds']) + 's']
-    if run.automatic_tool_approvals:
+    server = install_antigravity_room(run)
+    audit = bool(getattr(run, 'manager_audit', None))
+    if audit:
+        # The room enforces the check-in tool contract on its own session.
+        # Do not inherit normal execution permissions or an old conversation.
+        args += ['--disable-slash-commands', '--settings', json.dumps({
+            'agentMode': '', 'toolPermission': 'request-review', 'allowNonWorkspaceAccess': False,
+            'permissions': {'allow': [f'mcp({server}/*)'],
+                            'deny': ['command(*)', 'unsandboxed(*)', 'write_file(*)',
+                                     'read_url(*)', 'execute_url(*)']}})]
+    elif run.automatic_tool_approvals:
         args.append('--dangerously-skip-permissions')
-    install_antigravity_room(run)
-    if run.previous_session:
+    if not audit and run.previous_session:
         args += ['--conversation', run.previous_session['id']]
     selected_model = run.settings['model']
     option = next((m for m in run.manager.controls.catalogs[run.name]['models'] if m['value'] == selected_model), {})

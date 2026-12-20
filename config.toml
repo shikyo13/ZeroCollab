@@ -29,7 +29,7 @@ managed = true
 provider = "antigravity"
 color = "#4285f4"
 label = "Gemini (Antigravity)"
-model = "gemini-3.8-flash-medium"
+model = "gemini-4-neon-high"
 
 [agents.bonsai]
 type = "api"

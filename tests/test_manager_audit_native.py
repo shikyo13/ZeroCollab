@@ -1,5 +1,6 @@
 """Audit authority blockers with runner/RPC stand-ins; no CLI/model calls."""
 import asyncio
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,6 +217,23 @@ class RunAuthorityChecks(unittest.IsolatedAsyncioTestCase):
         manager.states['lead']['provider'] = 'claude'
         other = Run(manager, 'lead', fresh.entry)
         self.assertEqual(other.previous_session, {'id': 'old'})
+
+    async def test_antigravity_checkin_uses_only_the_current_room_grant(self):
+        run = self.make_run()
+        run.previous_session = {'id': 'ordinary'}
+        run.manager.controls.catalogs = {'lead': {'models': []}}
+        with patch.object(native, 'command', return_value=['agy']), \
+                patch.object(native, 'install_antigravity_room', return_value='zerocollab_coordination_2'), \
+                patch.object(native, 'spawn', side_effect=RuntimeError('before launch')) as launch:
+            with self.assertRaisesRegex(RuntimeError, 'before launch'):
+                await native.antigravity(run, 'check')
+        args = launch.call_args.args[1]
+        self.assertNotIn('--dangerously-skip-permissions', args)
+        self.assertNotIn('--conversation', args)
+        policy = json.loads(args[args.index('--settings') + 1])['permissions']
+        self.assertIn('command(*)', policy['deny'])
+        self.assertIn('write_file(*)', policy['deny'])
+        self.assertEqual(policy['allow'], ['mcp(zerocollab_coordination_2/*)'])
 
     async def test_ordinary_permissions_and_session_unchanged(self):
         run = self.make_run(audit=False)

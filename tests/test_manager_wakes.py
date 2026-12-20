@@ -110,6 +110,14 @@ class SchedulerChecks(unittest.TestCase):
         self.assertFalse(self.m.tick())
         self.assertEqual(self.queued, [])
 
+    def test_antigravity_can_receive_a_scheduled_checkin(self):
+        self.r.states['lead']['provider'] = 'antigravity'
+        self.actionable()
+        self.enable()
+        self.assertTrue(self.due())
+        request = self.queued[-1]['routing'] | {'chain': self.queued[-1]['chain']}
+        self.assertTrue(self.m.accepts(request))
+
     def test_stop_and_provider_change_before_dispatch_drop(self):
         self.actionable()
         self.enable()

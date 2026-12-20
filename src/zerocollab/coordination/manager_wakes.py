@@ -15,6 +15,7 @@ from zerocollab.coordination.coordination_state import pending_human_wait, wait_
 
 INTERVAL_MIN = 15
 INTERVAL_MAX = 240
+CHECKIN_PROVIDERS = ('codex', 'api', 'claude', 'antigravity')
 TURN_CREDITS = 12
 HOUR = 3600
 CLAIMS_KEPT = 128
@@ -105,8 +106,8 @@ class ManagerWakes:
             code, reason = 'paused', 'Resume this teammate before enabling automatic check-ins.'
         elif state.get('state') in ('blocked', 'login_required'):
             code, reason = 'signed_out_or_blocked', 'This teammate needs its sign-in or blocker resolved before check-ins.'
-        elif state.get('provider') not in ('codex', 'api', 'claude'):
-            code, reason = 'runner_without_audit_restriction', 'Automatic check-ins currently support Codex, Claude and local-model teammates.'
+        elif state.get('provider') not in CHECKIN_PROVIDERS:
+            code, reason = 'runner_without_audit_restriction', 'Automatic check-ins support Codex, Claude, Antigravity and local-model teammates.'
         elif not self.adapter_ready:
             code, reason = 'adapter_not_integrated', 'Automatic check-ins are unavailable until the room runtime is updated.'
         return dict(id=name, label=state.get('label') or name or '', eligible=not code,
@@ -199,7 +200,7 @@ class ManagerWakes:
         state = r.states.get(cfg.get('manager'), {})
         if not state or state.get('archived'):
             return 'Manager unavailable'
-        if state.get('provider') not in ('codex', 'api', 'claude'):
+        if state.get('provider') not in CHECKIN_PROVIDERS:
             return 'Runner has no verified audit restriction'
         if not self.adapter_ready:
             return 'Restricted audit adapters are not integrated'
