@@ -888,8 +888,14 @@ pub(crate) fn room_binary() -> Result<PathBuf> {
     let mut dir = env::current_exe()?;
     dir.pop();
     #[cfg(test)]
-    if dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
+    if dir.ends_with("deps") {
         dir.pop();
+    } else if dir.ends_with("out")
+        && let Some(build) = dir.ancestors().nth(3)
+        && build.ends_with("build")
+        && let Some(profile) = build.parent() {
+        // Cargo also places unit-test executables under build/<crate>/<hash>/out.
+        dir = profile.to_owned();
     }
     Ok(dir.join(file))
 }

@@ -683,12 +683,16 @@ fn signed_in_project_handoff() -> Result<()> {
     let dir = temporary_room()?;
     let mut settings = config(&room.data.db)?;
     settings["agents"]["gemini"]["model"] = json!("gemini-4-neon-xhigh");
+    for (agent, level) in [("codex","xhigh"),("gemini","xhigh"),("opus","high")] {
+        settings["agents"][agent]["effort"] = json!(level);
+    }
+    let mut turn = 0;
     save(&room.data.db, &settings)?;
     let folder = dir.path().to_str().unwrap();
     start_project(
         &mut room,
         folder,
-        "Disposable integration check. Each participant must independently read the current sample.txt with Linework and query the current project journal using the supplied zc-room-mcp path with --journal records. In text report the exact value from the file and the latest record value. Both change after each handoff. Codex hand off to gemini. Gemini hand off to opus. Opus verify and finish.",
+        "Disposable integration check. Each participant must independently read the current sample.txt with Linework and query the current project journal using the supplied zc-room-mcp path with --journal records. In text report the exact value from the file and the latest record value. Both change after each handoff. First Codex hands off to gemini. Gemini hands off to opus. Opus independently verifies and hands back to codex. On return from opus, Codex checks the new sample and finishes. Use room_turn for each handoff and finish. All your normal tools and sources are available.",
         0,
     )?;
     let mut team = LocalTeam::connect(&room, &json!({"folder":folder}))?;
@@ -712,18 +716,18 @@ fn signed_in_project_handoff() -> Result<()> {
                 [&job.key], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             eprintln!(
-                "provider={} requested={} reported={} tools={} staged={action:?} recipient={to:?}",
-                answer["provider"],
-                answer["model"],
-                answer["reported_model"],
-                answer["tools"],
+                "provider={} requested={} reported={} effort={} observed_effort={} session={} tools={} staged={action:?} recipient={to:?}",
+                answer["provider"], answer["model"], answer["reported_model"], answer["effort"],
+                answer["reported_effort"], answer["session"], answer["tools"],
             );
-            let (expected, dest) = match text(&answer, "provider") {
-                "codex" => ("handoff", Some("gemini")),
-                "gemini" => ("handoff", Some("opus")),
-                "opus" => ("finish", None),
-                _ => bail!("Unexpected provider"),
+            let (expected, dest) = match (turn, text(&answer, "provider")) {
+                (0, "codex") => ("handoff", Some("gemini")),
+                (1, "gemini") => ("handoff", Some("opus")),
+                (2, "opus") => ("handoff", Some("codex")),
+                (3, "codex") => ("finish", None),
+                _ => bail!("Unexpected handoff"),
             };
+            turn += 1;
             ensure!(action.as_deref() == Some(expected), "Missing explicit {expected}");
             if dest.is_some() {
                 ensure!(to.as_deref() == dest, "Wrong recipient");
@@ -744,6 +748,7 @@ fn signed_in_project_handoff() -> Result<()> {
         }
         team.next_poll = std::time::Instant::now();
     }
+    assert_eq!(turn, 4);
     assert_eq!(config(&room.data.db)?["goal"]["status"], "review");
     assert_eq!(
         room.data
