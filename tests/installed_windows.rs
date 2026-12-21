@@ -17,6 +17,9 @@ use windows::{
     core::w,
 };
 
+// Label of the network worker's invitation field in project settings.
+const INVITATION: &str = "One-use invitation from a trusted worker";
+
 struct Com;
 impl Drop for Com {
     fn drop(&mut self) {
@@ -189,7 +192,8 @@ impl Desktop {
             ensure!(el.CurrentHasKeyboardFocus()?.as_bool() && GetForegroundWindow() == self.hwnd);
             ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == keys.len() as u32);
         }
-        if name == "Worker invitation" {
+        // The invitation field is a password field and exposes no text.
+        if name == INVITATION {
             return Ok(());
         }
         let entered = Instant::now();
@@ -386,7 +390,52 @@ impl Desktop {
         );
         Ok(())
     }
+    // One line per step from ZC_STEPS: click:Name, mouse:Name, type:Field=Value,
+    // find:Name, enter, wait:ms, capture:tag or dump.
+    fn steps(&self, script: &str) -> Result<()> {
+        for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (op, arg) = line.split_once(':').unwrap_or((line, ""));
+            match op {
+                "click" => self.click(arg)?,
+                "mouse" => self.click_with_mouse(arg)?,
+                "type" => {
+                    let (field, value) = arg.split_once('=').context("Use type:Field=Value")?;
+                    self.type_into(field, value)?
+                }
+                "find" => {
+                    self.find(arg, None)?;
+                    println!("found {arg}");
+                }
+                "enter" => {
+                    self.check()?;
+                    let keys = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_RETURN,
+                                dwFlags: flags,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                    unsafe {
+                        ensure!(GetForegroundWindow() == self.hwnd, "Test window not foreground");
+                        ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 2);
+                    }
+                    println!("pressed enter");
+                }
+                "wait" => std::thread::sleep(Duration::from_millis(arg.parse()?)),
+                "capture" => self.capture_named(arg)?,
+                "dump" => self.dump(),
+                _ => bail!("Unknown step {op}"),
+            }
+        }
+        Ok(())
+    }
     fn run(&self, phase: &str) -> Result<()> {
+        if phase == "steps" {
+            return self.steps(&env::var("ZC_STEPS")?);
+        }
         self.find("Board", None)?;
         if !matches!(
             phase,
@@ -748,9 +797,9 @@ impl Desktop {
                     self.click("Resume project")?;
                 }
                 self.click("Network worker")?;
-                self.find("Worker invitation", None)?;
+                self.find(INVITATION, None)?;
                 if phase == "netconnect" {
-                    self.type_into("Worker invitation", &env::var("ZC_BRIEF")?)?;
+                    self.type_into(INVITATION, &env::var("ZC_BRIEF")?)?;
                     self.click("Connect worker")?;
                     self.click("Live")?;
                     self.find("Work in progress", None)?;
