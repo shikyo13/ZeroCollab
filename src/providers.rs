@@ -584,7 +584,14 @@ fn handoff(text: &str) -> V {
             caption,
             "example" | "sample" | "template" | "quoted" | "illustration" | "suppose"
         ) || caption.starts_with("suppose ")
-            || (caption.starts_with("example ") && lead.ends_with(':'))
+            || (caption.starts_with("example ") && lead.ends_with([':', '>']))
+            || ["do not ", "don't ", "never "].iter().any(|prefix| {
+                caption.strip_prefix(*prefix).is_some_and(|verb| {
+                    verb.starts_with("send ")
+                        || verb.starts_with("execute ")
+                        || verb.starts_with("use this")
+                })
+            })
             || matches!(
                 caption,
                 "example would be" | "example below" | "example format"
@@ -595,8 +602,14 @@ fn handoff(text: &str) -> V {
                 "for example",
                 "for instance",
                 "like so",
+                "like this",
                 "e.g",
+                "eg",
+                "could be",
+                "would look",
                 "would look like",
+                "use this shape",
+                "expected output",
                 "such as",
                 "say",
             ]
@@ -1278,6 +1291,15 @@ mod tests {
             format!("e.g.\n\n{finish}"),
             format!("Like so\n{finish}"),
             format!("Such as:\n{finish}"),
+            format!("The other agent might reply like this:\n{finish}"),
+            format!("Something like this:\n{finish}"),
+            format!("Here is how it would look:\n{finish}"),
+            format!("A reply could be:\n{finish}"),
+            format!("Use this shape:\n{finish}"),
+            format!("Expected output:\n{finish}"),
+            format!("Do not send this:\n{finish}"),
+            format!("eg:\n{finish}"),
+            format!("Example reply ->\n{finish}"),
             format!("Say:\n{finish}"),
             format!("Suppose the agent sends:\n{finish}"),
             format!("An example would be\n{finish}"),
@@ -1311,6 +1333,8 @@ mod tests {
             "Fixed the prompt template:",
             "Audited all quoted materials below:",
             "Verified all 300 example rows:",
+            "Fixed the example parser:",
+            "Do not scale this experiment.",
         ] {
             let report = r#"{"decision":"handoff","to":"opus","text":"Review"}"#;
             assert_eq!(handoff(&format!("{lead}\n{report}"))["decision"], "handoff");
