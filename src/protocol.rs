@@ -82,14 +82,17 @@ pub fn project_tools() -> V {
                 "Track a release request, its references and its status. A saved request is not a deployment."
             }
             "room_repository" => {
-                "Request a repository addition or primary change. Use your own tools on connected workspaces."
+                "List linked repositories and request status with action list. Suggest an absolute path with action add (secondary) or replace (primary), reason and optional create. The owner can apply it from Requests. Check state applied before relying on the change."
             }
             "room_team_builder" => {
-                "Get the current team or send profile proposals and challenges to the owner."
+                "Use get for members, assigned drafts and proposals. Use suggest with reason and member {id, template: existing teammate handle, model, effort, background, rationale}. Submit assigned drafts or challenges with action submit, proposal_id, revision and payload {members, coverage, summary}. The owner can add each teammate from Requests."
             }
             _ => continue,
         };
         item["description"] = json!(description);
+        if item["name"] == "room_repository" {
+            item["inputSchema"]["required"] = json!([]);
+        }
         if item["name"] == "room_read" {
             item["inputSchema"]["properties"]["limit"]["default"] = json!(0);
         }
@@ -155,7 +158,9 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
     for (key, rule) in props {
         if let Some(value) = args.get(key) {
             ensure!(matches_schema(rule, value), "Invalid {name} argument {key}")
-        } else if name == "room_turn" && key != "action" {
+        } else if (name == "room_turn" && key != "action")
+            || (name == "room_repository" && matches!(key.as_str(), "reason" | "path"))
+        {
             continue;
         } else {
             args.insert(

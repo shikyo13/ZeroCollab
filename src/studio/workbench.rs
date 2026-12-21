@@ -603,6 +603,10 @@ impl Studio {
             let key=self.desk.handle.trim().to_string();
             self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim(),"env_account":self.desk.env_account}));
         }
+        if exists && ui.button("Propose a team").clicked() {
+            let drafter = self.desk.editing.clone();
+            self.control("team_draft", &drafter, json!({"text":"Assess the goal, current team and project evidence. Propose any missing roles and explain their coverage.","run":true}));
+        }
         if ui.button("Cancel").clicked(){self.desk.saved("role");}
     });
 });
@@ -965,6 +969,7 @@ impl Studio {
         }
         let mut pin = None;
         let mut resolve = None;
+        let mut proposal = None;
         for r in items(&self.admin.value, "records") {
             let k = field(r, "kind");
             if k != kind
@@ -1017,6 +1022,30 @@ impl Studio {
                         ui.label(field(r, "result"));
                     }
                 } else if let Some(id) = r["id"].as_i64() {
+                    let response = match (k, field(r, "proposal")) {
+                        ("room_repository", "add") => Some(("Link folder", "link_repository")),
+                        ("room_repository", "replace") => Some(("Make active", "repository")),
+                        ("room_team_builder", "member") => Some(("Add teammate", "add_proposed_member")),
+                        _ => None,
+                    };
+                    if let Some((label, op)) = response {
+                        ui.horizontal_wrapped(|ui| {
+                            if primary(ui, p, label, !self.pending && (op != "repository" || !self.files.dirty())) {
+                                proposal = Some((op, String::new(), json!({"request":id})));
+                            }
+                            if op == "add_proposed_member" {
+                                ui.menu_button("Ask for a second opinion", |ui| {
+                                    for key in self.runtime["agents"].as_object().into_iter().flat_map(|o| o.keys()) {
+                                        if ui.button(format!("@{key}")).clicked() {
+                                            proposal = Some(("team_draft", key.clone(),
+                                                json!({"challenge":id,"text":"Check the proposed role against the project needs","run":true})));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
                     if self.desk.resolution == Some(id) {
                         ui.text_edit_multiline(&mut self.desk.drafts[3]);
                         if primary(ui, p, "Resolve", !self.desk.drafts[3].trim().is_empty()) {
@@ -1032,6 +1061,9 @@ impl Studio {
                     }
                 }
             });
+        }
+        if let Some((op, agent, body)) = proposal {
+            self.control(op, &agent, body);
         }
         if let Some((id, on)) = pin {
             self.control("pin", "", json!({"id":id,"enabled":on}));

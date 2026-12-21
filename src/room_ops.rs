@@ -631,6 +631,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 scheduler::interrupt(db, agent, "Teammate stopped")?;
             }
         }
+        "team_draft" => requests::draft(db, c, agent, b)?,
+        "add_proposed_member" => requests::add_member(db, c, b)?,
         "add_member" | "edit_member" => {
             label(name)?;
             let engine = text(b, "engine");

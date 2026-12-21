@@ -28,6 +28,8 @@ mod legacy;
 pub(crate) mod materials;
 #[path = "room_ops.rs"]
 mod ops;
+#[path = "room_requests.rs"]
+mod requests;
 #[path = "room_scheduler.rs"]
 mod scheduler;
 #[cfg(test)]
@@ -49,6 +51,7 @@ INSERT OR IGNORE INTO channels(id,title) VALUES('general','General');
 CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,channel TEXT NOT NULL REFERENCES channels,actor TEXT NOT NULL,body TEXT NOT NULL,task TEXT,kind TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS posts_by_channel ON posts(channel,id DESC);
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,kind TEXT,task TEXT,actor TEXT,recipient TEXT,body TEXT,ref TEXT,state TEXT,result TEXT,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS proposals(record INTEGER PRIMARY KEY REFERENCES records(id),operation TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS markup_drafts(id TEXT PRIMARY KEY, actor TEXT NOT NULL, material TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_files(record INTEGER NOT NULL REFERENCES records(id), path TEXT NOT NULL, location TEXT NOT NULL, hash TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(record,path));
 CREATE TRIGGER IF NOT EXISTS updated_brief AFTER UPDATE OF title,details ON work
@@ -509,6 +512,12 @@ impl Room {
         if matches!(action, "file_task" | "publish_file") {
             return self.file_command(cmd);
         }
+        if action == "control" && matches!(op, "link_repository" | "repository")
+            && let Some(id) = b["request"].as_i64()
+        {
+            self.apply_repository(id, op == "link_repository")?;
+            return Ok(String::new());
+        }
         if action == "control" && (op.starts_with("project_") || op == "repository") {
             self.project(op, b)?;
             return Ok(String::new());
@@ -619,7 +628,7 @@ fn starts_team(cmd: &V) -> bool {
     match text(cmd, "action") {
         "control" => {
             cmd["op"] == "run"
-                || (matches!(text(cmd, "op"), "goal" | "retry") && cmd["body"]["run"] == true)
+                || (matches!(text(cmd, "op"), "goal" | "retry" | "team_draft") && cmd["body"]["run"] == true)
         }
         "create" | "update" | "message" => cmd["run"] == true,
         _ => false,

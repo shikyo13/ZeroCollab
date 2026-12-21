@@ -25,11 +25,11 @@ Use Rust 1.94 or later with the MSVC toolchain, Windows build tools, CMake and W
 ```powershell
 cargo test --locked --release
 cargo build --locked --release
-wix build -arch x64 -bindpath build/cargo/release -bindpath . -pdbtype none -o build/ZeroCollab-0.10.7-x64.msi installer.wxs
+wix build -arch x64 -bindpath build/cargo/release -bindpath . -intermediatefolder build/cargo/wix -pdbtype none -o build/ZeroCollab-0.10.7-x64.msi installer.wxs
 ```
 
 `cargo run --release --locked` starts the desktop during development. Build all binaries before using provider workers. Live account and installed UI checks are opt-in.
 
-For a separate build drive, set `CARGO_TARGET_DIR` and use its `release` folder as the WiX bind path. `ZC_TEST_TEMP` selects a directory for disposable test rooms. `ZC_EVIDENCE` selects the parent folder for retained live test records. Keep both outside the checkout.
+For a separate build drive, set `CARGO_TARGET_DIR` and use its `release` folder as the WiX bind path and its `wix` folder for intermediates. Reuse that folder on each build so WiX replaces its cabinet. `ZC_TEST_TEMP` selects a directory for disposable test rooms. `ZC_EVIDENCE` selects the parent folder for retained live test records. Keep both outside the checkout.
 
 [Source map](Docs/INDEX.md) · [Archived pre-Rust release 0.1.9](https://github.com/shikyo13/ZeroCollab/tree/archive/pre-rust-0.1.9)

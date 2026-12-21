@@ -239,6 +239,7 @@ fn invoke(
     let external = match name {
         "room_task" => action != "get",
         "room_review" | "room_followup" => true,
+        "room_repository" | "room_team_builder" => !matches!(action, "list" | "get" | "status"),
         "room_update" => ["supersedes", "resolves"]
             .iter()
             .any(|k| !text(args, k).is_empty() || args[*k].is_number()),
@@ -731,7 +732,8 @@ fn invoke(
                 json!({"posted":true,"post":id,"url":format!("/uploads/{id}")})
             }
         }
-        "room_repository" | "room_team_builder" | "room_release" | "room_browser" => {
+        "room_repository" | "room_team_builder" => requests::tool(tx, &c, task, actor, name, args)?,
+        "room_release" | "room_browser" => {
             if matches!(action, "list" | "get" | "status") {
                 json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
             } else {
