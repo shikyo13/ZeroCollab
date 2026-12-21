@@ -234,10 +234,34 @@ pub(super) fn revisit(db: &Connection, c: &V, parent: &str) -> Result<()> {
 }
 
 fn ballot(action: &str, reply: &str) -> &'static str {
-    let Some((vote, reason)) = reply.trim().split_once(char::is_whitespace) else {
+    let reply = reply.trim();
+    let heading = reply.trim_start_matches('#').trim_start();
+    let (body, tagged) = match heading.split_once(char::is_whitespace) {
+        Some((prefix, body))
+            if prefix.eq_ignore_ascii_case("vote:")
+                || (reply.starts_with('#') && prefix.eq_ignore_ascii_case("vote")) =>
+        {
+            (body.trim_start(), true)
+        }
+        _ => (reply, false),
+    };
+    let Some((vote, reason)) = body.split_once(char::is_whitespace) else {
         return "UNCLASSIFIED";
     };
-    if reason.trim().is_empty()
+    // Accept explicitly marked ballots while keeping ordinary prose such as
+    // "no reason to object" out of the roll call.
+    let label = vote
+        .trim_end_matches([':', ',', '.'])
+        .trim_matches(['*', '_'])
+        .trim_end_matches([':', ',', '.']);
+    let marked;
+    let vote = if label != vote || tagged {
+        marked = label.to_ascii_uppercase();
+        marked.as_str()
+    } else {
+        label
+    };
+    if !reason.chars().any(char::is_alphanumeric)
         || !(matches!(action, "answer" | "note") || action.eq_ignore_ascii_case(vote))
     {
         return "UNCLASSIFIED";
@@ -680,11 +704,21 @@ mod tests {
         assert_eq!(ballot("answer", "YES"), "UNCLASSIFIED");
         assert_eq!(ballot("note", "YES The \"control\" held.\n# Checks"), "YES");
         assert_eq!(ballot("note", "NO The control failed."), "NO");
+        assert_eq!(ballot("note", "**YES** The result held."), "YES");
+        assert_eq!(ballot("answer", "No, the control failed."), "NO");
+        assert_eq!(ballot("yes", "YES: two replications."), "YES");
+        assert_eq!(ballot("note", "**ABSTAIN:** missing data."), "ABSTAIN");
+        assert_eq!(ballot("note", "Yes or no?"), "UNCLASSIFIED");
+        assert_eq!(ballot("yes", "**NO** conflicting evidence"), "UNCLASSIFIED");
         assert_eq!(
             ballot("note", "{\"text\":\"YES Invalid \"quote\"\"}"),
             "UNCLASSIFIED"
         );
         assert_eq!(ballot("answer", "ABSTAIN unclear"), "ABSTAIN");
+        assert_eq!(ballot("note", "YES.\nThe replication held."), "YES");
+        assert_eq!(ballot("note", "## Vote\nYES The data match."), "YES");
+        assert_eq!(ballot("answer", "Vote: No Unstable effect."), "NO");
+        assert_eq!(ballot("note", "Vote: NO"), "UNCLASSIFIED");
         act(&mut room, "panel_save")?;
         assert!(state(&room.data.db, "general")?.is_null());
         assert_eq!(

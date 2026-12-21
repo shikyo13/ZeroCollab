@@ -649,15 +649,20 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         "Save a local note about this workspace"
                     };
                     let caption = ui.small(if self.hosted { "Message" } else { "Note" });
-                    let edit = ui
-                        .add_enabled(
-                            !self.pending && !self.locked,
-                            TextEdit::multiline(&mut self.message)
-                                .desired_width(width)
-                                .desired_rows(3)
-                                .hint_text(hint),
-                        )
-                        .labelled_by(caption.id);
+                    let edit = ScrollArea::vertical()
+                        .id_salt(("compose", &self.channel))
+                        .max_width(width)
+                        .max_height((ui.ctx().content_rect().height() * 0.2).max(72.))
+                        .show(ui, |ui| {
+                            ui.add_enabled(
+                                !self.locked && (self.native || !self.pending),
+                                TextEdit::multiline(&mut self.message)
+                                    .id_salt(("message", &self.channel))
+                                    .desired_width(width)
+                                    .desired_rows(3)
+                                    .hint_text(hint),
+                            )
+                        }).inner.labelled_by(caption.id);
                     #[cfg(windows)]
                     if self.native && ui.add_enabled(!self.pending && !self.locked,Button::new(if self.dictating(){"Stop mic"}else{"Voice"})).on_hover_text("Type by voice on this PC").clicked(){
                         edit.request_focus();
@@ -713,6 +718,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                                 packet
                             }else{json!({"action":"message","update":self.message})};
                             self.change(packet);
+                            edit.request_focus();
                         }
                     }
                 });

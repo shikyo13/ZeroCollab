@@ -115,14 +115,17 @@ struct ChatDraft {
     request: Option<(String, V)>,
 }
 
-fn matches_sent(
+fn acknowledge_message(
     request: &V,
-    message: &str,
+    message: &mut String,
     quote: Option<i64>,
     attachment: &V,
     share: bool,
 ) -> bool {
-    if request["update"] != message || request["quote"] != json!(quote) {
+    let Some(sent) = request["update"].as_str() else {
+        return false;
+    };
+    if !message.starts_with(sent) || request["quote"] != json!(quote) {
         return false;
     }
     let mut file = request["attachment"].clone();
@@ -131,7 +134,13 @@ fn matches_sent(
         .and_then(|o| o.remove("include"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    file == *attachment && share == include
+    if file != *attachment || share != include {
+        return false;
+    }
+    // A slow save may overlap the next keystrokes. Only the submitted
+    // prefix belongs to the receipt. Preserve any subsequent input.
+    message.drain(..sent.len());
+    true
 }
 
 pub struct Studio {
@@ -871,14 +880,13 @@ impl Studio {
                             .is_some_and(|(id, _)| v["request_id"] == *id)
                     }) {
                         let (_, packet) = draft.request.take().unwrap();
-                        if matches_sent(
+                        if acknowledge_message(
                             &packet,
-                            &draft.message,
+                            &mut draft.message,
                             draft.quote,
                             &draft.attachment,
                             draft.share,
                         ) {
-                            draft.message.clear();
                             draft.attachment = V::Null;
                             draft.share = false;
                             draft.quote = None;
@@ -933,17 +941,19 @@ impl Studio {
                         self.trail();
                     }
                     "message" => {
-                        let keep = self.outgoing.take().is_some_and(|(_, request)| {
-                            !matches_sent(
+                        let sent = if let Some((_, request)) = self.outgoing.take() {
+                            acknowledge_message(
                                 &request,
-                                &self.message,
+                                &mut self.message,
                                 self.desk.quote,
                                 &self.resources.draft,
                                 self.resources.share,
                             )
-                        });
-                        if !keep {
+                        } else {
                             self.message.clear();
+                            true
+                        };
+                        if sent {
                             self.resources.clear_draft();
                             self.desk.quote = None;
                             if self.desk.route > 1 {
@@ -1368,6 +1378,37 @@ fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
     assert!(studio.keep_running());
     studio.runtime["paused"] = json!(true);
     assert!(!studio.keep_running());
+}
+
+#[cfg(test)]
+#[test]
+fn typing_during_send_keeps_the_next_message() {
+    for switch in [false, true] {
+        let mut s = Studio::new(Source::Room {
+            path: Default::default(),
+            create: false,
+        });
+        s.switch_chat("a");
+        s.outgoing = Some((
+            "r1".into(),
+            json!({"action":"message","update":"one","channel":"a","quote":3}),
+        ));
+        s.pending = true;
+        s.desk.quote = Some(3);
+        s.message = "oneone more".into();
+        if switch {
+            s.switch_chat("b");
+            s.message = "another channel".into();
+        }
+        s.accept(json!({"type":"saved","action":"message","request_id":"r1"}));
+        if switch {
+            assert_eq!(s.message, "another channel");
+            s.switch_chat("a");
+        }
+        assert_eq!(s.message, "one more");
+        assert!(s.desk.quote.is_none());
+        assert!(s.outgoing.is_none());
+    }
 }
 
 #[cfg(test)]

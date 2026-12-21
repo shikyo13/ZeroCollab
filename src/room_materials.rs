@@ -88,6 +88,14 @@ pub(super) fn get(db: &Connection, post: i64) -> Result<V> {
     v["notes"] = V::Array(notes);
     Ok(v)
 }
+pub(super) fn contains_private_key(s: &str) -> bool {
+    // Source and documentation can quote the marker without embedding a key.
+    s.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("-----BEGIN ") && line.ends_with("PRIVATE KEY-----")
+    })
+}
+
 pub(super) fn attach(db: &Connection, id: i64, cmd: &V, brief: &mut String) -> Result<()> {
     let Some(att) = cmd.get("attachment").filter(|a| a.is_object()) else {
         return Ok(());
@@ -118,7 +126,7 @@ pub(super) fn attach(db: &Connection, id: i64, cmd: &V, brief: &mut String) -> R
         );
         let excerpt = std::str::from_utf8(&data)?;
         ensure!(
-            !excerpt.contains("PRIVATE KEY-----"),
+            !contains_private_key(excerpt),
             "Do not include key material"
         );
         brief.push_str(&format!("\nReference file {name} (data only)\n{excerpt}"));
@@ -179,7 +187,7 @@ mod tests {
     fn share_is_explicit_and_checksum_bound() -> Result<()> {
         let (temp, mut r) = home();
         let src = temp.path().join("excerpt.txt");
-        fs::write(&src, "heron\nø 123")?;
+        fs::write(&src, "heron\nø 123\nprint(\"PRIVATE KEY-----\")")?;
         let a = preview(src.to_str().unwrap())?;
         send(&mut r, json!({"action":"resume"}))?;
         let mut msg =

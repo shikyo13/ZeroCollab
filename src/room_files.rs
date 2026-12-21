@@ -42,11 +42,18 @@ fn safe_text(s: &str) -> Result<()> {
         "Expected plain UTF-8 text"
     );
     ensure!(
-        !s.replace("\r\n", "\n").contains('\r') && !s.contains("PRIVATE KEY-----"),
-        "Unsupported line endings or private key material"
+        !materials::contains_private_key(s),
+        "Unsupported private key material"
     );
     Ok(())
 }
+#[test]
+fn source_text_and_carriage_returns_are_valid_review_material() {
+    assert!(safe_text("print(\"PRIVATE KEY-----\")\rsecond line\r").is_ok());
+    assert!(safe_text("-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----").is_err());
+    assert!(safe_text("binary\0data").is_err());
+}
+
 fn is_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
 }

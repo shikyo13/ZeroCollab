@@ -127,6 +127,9 @@ impl Desktop {
             );
             std::thread::park_timeout(Duration::from_millis(20));
         }
+        self.type_focused(name, value, el)
+    }
+    fn type_focused(&self, name: &str, value: &str, el: IUIAutomationElement) -> Result<()> {
         self.check()?;
         // Windows creates the character messages for actual keyboard input.
         // Run only in the dedicated guest with the launched form in front.
@@ -494,12 +497,18 @@ impl Desktop {
                     self.click("Just post")?;
                     self.type_into("Message", message)?;
                     self.click("Send")?;
+                    self.find(message, None)?;
+                    let edit = self.find("Message", Some(UIA_EditControlTypeId.0))?;
+                    self.type_focused("Message", "check the denominator", edit)?;
+                    self.click("Send")?;
+                    self.find("check the denominator", None)?;
                 } else {
                     self.find(&self.title, None)?;
                     self.capture_named("board")?;
                     self.click("Chat")?;
                 }
                 self.find(message, None)?;
+                self.find("check the denominator", None)?;
                 self.capture_named("chat")?;
                 self.click("Live")?;
                 self.find("Live", None)?;

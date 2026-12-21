@@ -567,13 +567,22 @@ fn handoff(text: &str) -> V {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let example = lead.ends_with(':')
-            && lead.split(|ch: char| !ch.is_alphabetic()).any(|word| {
+        // A quoted decision can be the last block in a reply. Keep its
+        // introduction even across blank lines and Markdown fences.
+        let intro = lead.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let example = intro.ends_with("for instance")
+            || intro.ends_with("like so")
+            || intro.ends_with("e.g")
+            || intro.ends_with("would look like")
+            || intro.split(|ch: char| !ch.is_alphabetic()).any(|word| {
                 matches!(
                     word,
                     "example" | "sample" | "template" | "quoted" | "illustration"
                 )
-            });
+            }) && (lead.ends_with(':')
+                || intro.ends_with("would be")
+                || intro.ends_with("example")
+                || intro.ends_with("below"));
         let separated = !example
             && gap.rsplit_once('\n').map_or(
                 gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
@@ -1246,6 +1255,11 @@ mod tests {
             format!("Work incomplete. Do not do this: {finish} Tests still fail."),
             format!("Example: {finish}"),
             format!("Example format:\n{finish}"),
+            format!("For instance:\n{finish}"),
+            format!("e.g.\n\n{finish}"),
+            format!("Like so\n{finish}"),
+            format!("An example would be\n{finish}"),
+            format!("For instance:\n```json\n{finish}\n```"),
             format!("Example format:\n```json\n{finish}\n```"),
             format!("Example:\n```\n{finish}\n```"),
             format!("Results\n```json\n{finish}\n```\nTests failed."),
