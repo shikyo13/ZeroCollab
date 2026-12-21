@@ -37,7 +37,7 @@ impl Look {
             sheet.draw(g, at, size, self);
         }
     }
-    fn initial(key: &str) -> Self {
+    pub(super) fn initial(key: &str) -> Self {
         if let Some(s) = DEFAULTS.get(id(key)) {
             return *s;
         }

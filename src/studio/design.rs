@@ -102,7 +102,7 @@ impl Tiles {
         }
     }
 }
-fn split_pixel(c: C) -> (C, C) {
+pub(super) fn split_pixel(c: C) -> (C, C) {
     let [r, g, b, a] = c.to_array();
     let lo = r.min(g).min(b);
     let diff = r.max(g).max(b) - lo;

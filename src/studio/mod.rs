@@ -2,6 +2,8 @@ mod activity;
 mod board_motion;
 mod board_view;
 mod comic;
+#[cfg(all(test, feature = "preview"))]
+mod comic_specimen;
 mod crew;
 mod dashboard;
 mod design;
@@ -12,6 +14,7 @@ mod finder;
 mod handoff;
 #[cfg(test)]
 mod interaction_tests;
+mod poses;
 mod resources;
 mod rooms;
 mod shell;
