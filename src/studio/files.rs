@@ -606,15 +606,10 @@ impl Studio {
                         },
                     );
                 }
+                // Nothing is open yet. Main screens carry no instructions.
                 if v.is_null() {
                     ui.add_space(12.);
-                    ui.label(title("Choose the code your team can see", 21.));
-                    ui.add_space(12.);
-                    for (i,(a,b)) in [("Start a conversation","Prepare a message with the file and its revision. You choose when to send."),("Queue a change","The lead delegates. A different provider reviews the edits together. Add a read-only .test.mjs file to compare both versions locally."),("Keep your checkout","Inspect the result and choose whether to create a new local branch. Your active branch stays in place.")].iter().enumerate(){
-                        ui.label(title(*a,16.).color(p.stages[i+1]));
-                        ui.label(*b);
-                        ui.add_space(9.);
-                    }
+                    ui.label(title("Choose a file", 21.));
                     return;
                 }
                 if review && versions.len() > 1 {
