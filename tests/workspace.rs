@@ -509,6 +509,22 @@ fn human_gate_and_evidence_identity() {
     );
 }
 #[test]
+fn team_handoff_is_explicit_and_isolated_from_the_answer() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handoff.json");
+    let data = json!({"reply_to":"start","next":"opus","ask":"Inspect the source"});
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_zc-room-mcp"))
+        .env("ZEROCOLLAB_TURN", "a".repeat(32))
+        .env("ZEROCOLLAB_HANDOFF", &path)
+        .args(["--call","team_handoff",&data.to_string()])
+        .output()?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let saved: V = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(saved, json!({"key":"a".repeat(32),"report":data}));
+    Ok(())
+}
+
+#[test]
 fn local_worker_uses_only_the_selected_loopback_model() -> anyhow::Result<()> {
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -589,7 +605,9 @@ fn local_worker_uses_only_the_selected_loopback_model() -> anyhow::Result<()> {
             assert!(result["error"].as_str().unwrap().contains("different"));
         } else {
             assert_eq!(result["reported_model"], model);
-            assert_eq!(result["report"]["text"], "seven");
+            let message = json!({"decision":"answer","accept":true,"to":"","text":"seven"}).to_string();
+            assert_eq!(result["response"], message);
+            assert_eq!(result["report"], json!({"decision":"note","text":message}));
         }
     }
     Ok(())

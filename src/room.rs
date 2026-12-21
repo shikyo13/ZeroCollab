@@ -33,6 +33,9 @@ mod scheduler;
 #[cfg(test)]
 #[path = "room_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "room_verification_tests.rs"]
+mod verification_tests;
 #[path = "room_view.rs"]
 mod view;
 
@@ -814,6 +817,8 @@ struct Flight {
     stop: Arc<AtomicBool>,
     rx: Receiver<Result<V>>,
     tools: Receiver<(String, String)>,
+    pending_events: std::cell::RefCell<Vec<(String, String)>>,
+    received: Option<Result<V>>,
     started: std::time::Instant,
     timeout: Duration,
 }
@@ -826,21 +831,58 @@ impl Drop for Flight {
 
 impl Flight {
     fn drain(&self, db: &mut Connection) -> Result<()> {
-        let mut iter = self.tools.try_iter().peekable();
-        if iter.peek().is_some() {
+        let mut events = self.pending_events.borrow_mut();
+        events.extend(self.tools.try_iter());
+        if !events.is_empty() {
             let tx = db.transaction()?;
             {
                 let mut write = tx.prepare_cached(
                     "INSERT INTO tool_events(token,label,event) VALUES(?1,?2,?3)",
                 )?;
-                for (label, event) in iter {
+                for (label, event) in events.iter() {
                     write.execute(params![self.key, label, event])?;
                 }
             }
             tx.commit()?;
+            events.clear();
         }
         Ok(())
     }
+
+    // Retain channel deliveries across database errors. A different turn
+    // can still finish even when this turn's events cannot be written yet.
+    fn poll(&mut self, db: &mut Connection) -> Result<bool> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE token=?1 AND state='running')",
+            [&self.key],
+            |r| r.get::<_, bool>(0),
+        )? {
+            self.drain(db)?;
+            return Ok(true);
+        }
+        if self.received.is_none() {
+            self.received = match self.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("Provider disconnected"))),
+                Err(mpsc::TryRecvError::Empty) if self.started.elapsed() >= self.timeout => {
+                    Some(Err(anyhow::anyhow!("Turn timed out")))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+        }
+        self.drain(db)?;
+        match &self.received {
+            None => return Ok(false),
+            Some(Ok(result)) => {
+                if let Err(error) = scheduler::finish(db, &self.key, result) {
+                    scheduler::failure(db, &self.key, &format!("{error:#}"))?;
+                }
+            }
+            Some(Err(error)) => scheduler::failure(db, &self.key, &format!("{error:#}"))?,
+        }
+        Ok(true)
+    }
+
     fn launch(frame: V, folder: Option<PathBuf>, seconds: u64) -> Result<Self> {
         let timeout = if seconds == 0 {
             Duration::MAX
@@ -904,6 +946,8 @@ impl Flight {
             stop,
             rx,
             tools,
+            pending_events: Default::default(),
+            received: None,
             started: std::time::Instant::now(),
             timeout,
         })
@@ -988,37 +1032,18 @@ impl LocalTeam {
         }
         let db = &mut room.data.db;
         let mut i = 0;
+        let mut poll_error = None;
         while i < self.active.len() {
-            let job = &self.active[i];
-            job.drain(db)?;
-            if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE token=?1 AND state='running')",
-                [&job.key],
-                |r| r.get::<_, bool>(0),
-            )? {
-                self.active.swap_remove(i);
-                continue;
-            }
-            let outcome = match job.rx.try_recv() {
-                Ok(result) => {
-                    job.drain(db)?;
-                    result.and_then(|v| scheduler::finish(db, &job.key, &v))
+            match self.active[i].poll(db) {
+                Ok(true) => {
+                    self.active.swap_remove(i);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("Provider disconnected"))
-                }
-                Err(mpsc::TryRecvError::Empty) if job.started.elapsed() >= job.timeout => {
-                    Err(anyhow::anyhow!("Turn timed out"))
-                }
-                Err(mpsc::TryRecvError::Empty) => {
+                Ok(false) => i += 1,
+                Err(e) => {
+                    poll_error.get_or_insert(e);
                     i += 1;
-                    continue;
                 }
-            };
-            if let Err(e) = outcome {
-                scheduler::failure(db, &job.key, &format!("{e:#}"))?;
             }
-            self.active.swap_remove(i);
         }
         let c = config(db)?;
         let slots = c["limits"]["parallel_agents"].as_u64().unwrap_or_default() as usize;
@@ -1060,7 +1085,7 @@ impl LocalTeam {
         }
         if !self.active.is_empty() {
             self.next_poll = std::time::Instant::now() + Duration::from_millis(120);
-            return Ok(false);
+            return poll_error.map_or(Ok(false), Err);
         }
         let future: Option<i64> = db.query_row("SELECT min(due-unixepoch()) FROM jobs WHERE state='queued' AND due>unixepoch() AND (phase!='project' OR json_extract(info,'$.folder')=?1)",[self.folder.as_deref()],|r|r.get(0))?;
         let checkins = c["audit"]["enabled"] == true && db.query_row(
@@ -1128,10 +1153,11 @@ pub(crate) fn run(
                         before != (team.used, team.active.len(), room.data.db.total_changes())
                 }
                 Err(e) => {
-                    status = format!("Local queue interrupted. {e:#}");
-                    scheduler::interrupt(&room.data.db, "", &status)?;
-                    local = None;
-                    publish(json!({"type":"room_error","text":status}))?;
+                    let detail = format!("Local queue retrying. {e:#}");
+                    if status != detail {
+                        status = detail;
+                        publish(json!({"type":"room_error","text":status}))?;
+                    }
                     refresh = true;
                 }
             }

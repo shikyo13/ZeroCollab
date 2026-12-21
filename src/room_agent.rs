@@ -73,6 +73,67 @@ pub(super) fn reveal(db: &Connection, panel: &str, stage: i64, ending: bool) -> 
     Ok(())
 }
 
+// The tool call is a turn-scoped choice, not an execution receipt. The
+// scheduler commits it with the answer after checking identity and steering.
+fn choose_turn(tx: &Connection, key: &str, args: &V, info: &V) -> Result<V> {
+    let mut choice = crate::protocol::arguments("room_turn", args.clone())?;
+    let action = text(&choice, "action").to_owned();
+    let phase: String = tx.query_row(
+        "SELECT phase FROM jobs WHERE state='running' AND token=?1",
+        [key],
+        |row| row.get(0),
+    )?;
+    let allowed = match phase.as_str() {
+        "project" => matches!(action.as_str(), "continue" | "handoff" | "finish" | "delegate" | "block" | "panel"),
+        "answer" if info["panel"].is_string() => {
+            action == "vote" && info["round"] == 3 && choice["vote"].is_string()
+        }
+        "delegate" => matches!(action.as_str(), "delegate" | "block"),
+        "deliver" | "correct" => matches!(action.as_str(), "deliver" | "block"),
+        "review" => matches!(action.as_str(), "approve" | "revise" | "block"),
+        _ => action == "block",
+    };
+    ensure!(allowed, "Cannot apply {action} in this {phase} turn");
+    // Return incomplete calls to the caller while it can still supply the
+    // missing fields. Delivery rechecks the current roster and work state.
+    let recipient = text(&choice, "to").trim().trim_start_matches('@');
+    match action.as_str() {
+        "delegate" if phase == "project" => {
+            let tasks = choice["tasks"].as_array().filter(|v| !v.is_empty())
+                .context("Supply tasks for parallel work or use handoff with a recipient")?;
+            for task in tasks {
+                ensure!(
+                    !text(task, "to").trim().trim_start_matches('@').is_empty()
+                        && (!text(task, "title").trim().is_empty() || !text(task, "details").trim().is_empty()),
+                    "Supply a recipient and either title or details for each assignment"
+                );
+            }
+        }
+        "delegate" | "handoff" => ensure!(!recipient.is_empty(), "Choose a team handle for the 'to' field"),
+        "deliver" => {
+            ensure!(choice["accept"] == true, "Accept the assignment with accept=true");
+            ensure!(!recipient.is_empty(), "Choose a reviewer for the 'to' field");
+        }
+        _ => {}
+    }
+    if action == "vote" {
+        choice["decision"] = json!("answer");
+    } else {
+        choice["decision"] = json!(action);
+        choice.as_object_mut().unwrap().remove("vote");
+    }
+    choice.as_object_mut().unwrap().remove("action");
+    let binding = json!({"token":key,"report":choice});
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET info=json_set(info,'$.turn_action',json(?2)) WHERE state='running' AND token=?1",
+            params![key, binding.to_string()],
+        )? == 1,
+        "Superseded turn"
+    );
+    Ok(json!({"staged":action,"executed":false,"delivery":"With your final reply"}))
+}
+
 fn invoke(
     tx: &Connection,
     key: &str,
@@ -109,6 +170,7 @@ fn invoke(
             )?;
             json!({"sealed":true,"pending":tx.last_insert_rowid(),"executed":false,"delivery":"After reveal"})
         }
+        "room_turn" => choose_turn(tx, key, args, info)?,
         "tools_listed" => json!({"active":true}),
         "room_read" => read(tx, &c, &actor, args)?,
         "room_update" => {
@@ -462,8 +524,11 @@ fn invoke(
                     goal["owner"] == actor && goal["id"] == args["goal_id"],
                     "Goal changed"
                 );
-                activity(tx, &task, &actor, "goal_report", text(args, "evidence"))?;
-                json!({"evidence_saved":true,"next":"Return the result in your handoff with decision finish or block."})
+                ensure!(goal["id"] == task, "Use room_turn for the current assignment");
+                let op = if action == "complete" { "finish" } else { "block" };
+                let staged = choose_turn(tx, key, &json!({"action":op,"text":args["evidence"]}), info)?;
+                activity(tx, task, actor, "goal_report", text(args, "evidence"))?;
+                staged
             } else {
                 c["goal"].clone()
             }
@@ -513,6 +578,18 @@ fn invoke(
                 "Stale decision round. Read the current decision and contribute to the assigned round."
             );
             ensure!(args["payload"].is_object(), "Provide the contribution");
+            // The evidence and the ballot have independent meanings. A malformed
+            // ballot leaves the evidence intact and never supplies a decision.
+            let ballot = if stage == 3 && let Some(vote) = args["payload"].get("vote") {
+                match vote.as_str() {
+                    Some("YES" | "NO" | "ABSTAIN") => {
+                        choose_turn(tx, key, &json!({"action":"vote","vote":vote}), info)?
+                    }
+                    _ => json!({"staged":false,"error":"Use YES, NO or ABSTAIN in the vote field"}),
+                }
+            } else {
+                V::Null
+            };
             let response = args["payload"].to_string();
             let record = ops::ticket(tx, "decision", &response, &actor, "", id, &task)?;
             activity(
@@ -522,7 +599,7 @@ fn invoke(
                 "panel_submission",
                 &format!("Saved response {record}"),
             )?;
-            json!({"saved":record,"stage":stage,"next":"Include this contribution in your final answer to end your turn."})
+            json!({"saved":record,"stage":stage,"ballot":ballot,"next":"Include this contribution in your final answer to end your turn."})
         }
         "room_decision" if action == "get" => {
             let mut current = decisions::state(tx, channel)?;

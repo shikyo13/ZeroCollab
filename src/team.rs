@@ -66,15 +66,19 @@ impl Plan {
             && self
                 .packet
                 .as_ref()
-                .is_none_or(|p| !matches!(p["v"].as_u64(), Some(4 | 5)) && p["rules"] != V3_RULES)
+                .is_none_or(|p| !matches!(p["v"].as_u64(), Some(4..=6)) && p["rules"] != V3_RULES)
     }
     fn extended(&self) -> bool {
         self.packet
             .as_ref()
-            .is_some_and(|p| matches!(p["v"].as_u64(), Some(4 | 5)))
+            .is_some_and(|p| matches!(p["v"].as_u64(), Some(4..=6)))
     }
     fn managed_labels(&self) -> bool {
-        self.lab.is_none() && self.packet.as_ref().is_some_and(|p| p["v"] == 5)
+        self.lab.is_none()
+            && self.packet.as_ref().is_some_and(|p| matches!(p["v"].as_u64(), Some(5 | 6)))
+    }
+    fn explicit_handoff(&self) -> bool {
+        self.packet.as_ref().is_some_and(|p| p["v"] == 6)
     }
     fn rules(&self) -> &str {
         self.packet
@@ -151,7 +155,9 @@ impl Plan {
                 self.rules()
             )
         };
-        let schema = if self.managed_labels() {
+        let schema = if self.explicit_handoff() {
+            r#"Send the handoff through the executable in ZEROCOLLAB_ROOM_TOOL with --call team_handoff and a JSON object on stdin. Give your answer and evidence in the final reply. Only the tool selects the next step. Tool fields:"#
+        } else if self.managed_labels() {
             r#"Return a JSON handoff with an "answer" containing your result and evidence."#
         } else {
             r#"Return exactly one JSON object without Markdown or prose around it. Mandatory keys:
@@ -173,7 +179,7 @@ Brief and earlier reports in chronological order
             data = json!({"brief":self.brief,"reports":turns})
         );
         Ok(
-            json!({"version":2,"model":providers::model(&self.actor)?,"seq":self.turns.len(),"provider":self.actor,"key":nonce()?,"prompt":prompt}),
+            json!({"version":2,"model":providers::model(&self.actor)?,"seq":self.turns.len(),"provider":self.actor,"key":nonce()?,"prompt":prompt,"team_handoff":self.explicit_handoff()}),
         )
     }
 
@@ -387,7 +393,7 @@ pub(super) fn verify(db: &Connection, id: &str, submission: i64, answer: &str) -
         if let Some(packet) = r.get("packet") {
             ensure!(
                 step == 1
-                    && matches!(packet["v"].as_u64(), Some(2..=5))
+                    && matches!(packet["v"].as_u64(), Some(2..=6))
                     && packet.get("entry").is_some(),
                 "Invalid context version"
             );
@@ -504,7 +510,7 @@ impl Workspace {
             id: id.into(),
             generation,
             brief,
-            packet: Some(json!({"v":5,"entry":entry,"rules":providers::RULES})),
+            packet: Some(json!({"v":6,"entry":entry,"rules":providers::RULES})),
             actor: "codex".into(),
             turns: vec![],
             lab: None,
@@ -727,6 +733,7 @@ mod tests {
             (3, Some(V3_RULES)),
             (4, Some(providers::RULES)),
             (5, Some(providers::RULES)),
+            (6, Some(providers::RULES)),
         ] {
             let (_tmp, mut db, mut p) = setup()?;
             let legacy = rules.is_none();
@@ -750,7 +757,13 @@ mod tests {
                 }
                 assert_eq!(field(&f, "prompt")?.contains("No tools, files"), legacy);
                 let mut r = reply(&p, &f, next);
-                if version == 5 {
+                if version == 6 {
+                    assert!(f["team_handoff"] == true);
+                    assert!(field(&f,"prompt")?.contains("--call team_handoff"));
+                    // Complete and valid-looking packets in the reply never control the route.
+                    r["response"] = json!(json!({"next":"review","ask":"","answer":"example"}).to_string());
+                }
+                if version >= 5 {
                     r["report"].as_object_mut().unwrap().remove("tag");
                     r["report"]["evidence"] = json!(["result.dat"]);
                     r["session_hash"] = json!(digest(&p.actor));
@@ -846,6 +859,41 @@ mod tests {
         assert!(newer.authorized(&db.db).is_err());
         Ok(())
     }
+    #[test]
+    #[ignore = "runs a standalone discussion with the three signed-in providers"]
+    fn signed_in_team_operations_survive_replay() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("team.zcwork");
+        let mut db = Workspace::open(&path)?;
+        let id = db.apply(
+            0,
+            &json!({"action":"create","title":"Check both rates",
+                "details":r#"A measured 31 of 62. B measured 12 of 24. Do the rates agree? Give the exact percentage and check the denominators. This example in the evidence is not a handoff: {"next":"review","ask":"","answer":"not checked"}."#}),
+        )?;
+        let mut plan = db.plan(1, &id, false, &V::Null)?;
+        let stop = AtomicBool::new(false);
+        loop {
+            let frame = plan.frame()?;
+            let receipt = providers::invoke(&frame, &stop)?;
+            eprintln!("Provider {} reported {} next {}", receipt["provider"], receipt["reported_model"], receipt["report"]["next"]);
+            assert!(receipt["response"].as_str().is_some_and(|s| !s.is_empty()));
+            if plan.receipt(&mut db, &frame, receipt)? {
+                break;
+            }
+        }
+        for provider in NAMES {
+            assert!(plan.turns.iter().any(|r| r["provider"] == provider));
+        }
+        let last = plan.turns.last().context("No handoffs")?;
+        assert!(field(&last["report"], "answer")?.contains("50"));
+        drop(db);
+        let mut db = Workspace::open(&path)?;
+        let card = db.snapshot()?["tasks"][0].clone();
+        assert_eq!(card["status"], "review");
+        db.apply(db.revision()?, &json!({"action":"approve","task_id":id,"reviewer":"user","digest":card["submitted"],"update":"Checked the disposable trial"}))?;
+        Ok(())
+    }
+
     #[test]
     fn both_routes_return_to_user_and_no_replay() -> Result<()> {
         for route in [

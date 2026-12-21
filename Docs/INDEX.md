@@ -1,6 +1,6 @@
 # ZeroCollab
 
-[Running a project and building the app](../README.md) · [Approved completion plan](COMPLETION-PLAN.md)
+[Running a project and building the app](../README.md) · [Approved completion plan](COMPLETION-PLAN.md) · [Product requirements and progress](PRODUCT.md)
 
 | Area | Source |
 | --- | --- |

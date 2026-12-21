@@ -9,7 +9,6 @@ fn main() -> anyhow::Result<()> {
         println!("{}", protocol::project_tools());
         return Ok(());
     }
-    let run = Run::from_env()?;
     if std::env::args().nth(1).as_deref() == Some("--call") {
         let name = std::env::args()
             .nth(2)
@@ -19,12 +18,18 @@ fn main() -> anyhow::Result<()> {
         } else {
             serde_json::from_reader(std::io::stdin().lock())?
         };
+        #[cfg(feature = "desktop")]
+        if name == "team_handoff" {
+            println!("{}", zerocollab::providers::stage_team_handoff(&args)?);
+            return Ok(());
+        }
+        let run = Run::from_env()?;
         let args = protocol::arguments(&name, args)?;
         let answer = run.send(&name, &args, 0)?;
         println!("{answer}");
         return Ok(());
     }
-    protocol::serve(&run, std::io::stdin().lock(), std::io::stdout().lock())
+    protocol::serve(&Run::from_env()?, std::io::stdin().lock(), std::io::stdout().lock())
 }
 
 #[cfg(feature = "desktop")]

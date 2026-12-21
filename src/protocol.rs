@@ -19,6 +19,29 @@ fn tools() -> &'static [V] {
     CONTRACT["tools"].as_array().unwrap()
 }
 
+// Project-only operation. The archived loopback server has its own tool list.
+fn turn_tool() -> V {
+    json!({
+        "name":"room_turn",
+        "description":"Choose the next operation for your current turn. Speak normally in your final reply. The room applies the operation with the completed reply. Use handoff with to, delegate with tasks for parallel work, continue with optional wait_seconds, finish, block, panel, deliver, approve or revise. In a voting round use vote with YES, NO or ABSTAIN. A later call replaces this turn's previous choice.",
+        "inputSchema":{
+            "type":"object",
+            "properties":{
+                "action":{"type":"string","enum":["handoff","delegate","continue","finish","block","panel","deliver","approve","revise","vote"]},
+                "to":{"type":"string","description":"Team handle for a handoff, delegation or reviewer"},
+                "wait_seconds":{"type":"integer"},
+                "tasks":{"type":"array","items":{"type":"object"},"description":"Each assignment has to, title, details and optional paths"},
+                "accept":{"type":"boolean"},
+                "vote":{"type":"string","enum":["YES","NO","ABSTAIN"]},
+                "text":{"type":"string","description":"Optional explicit work result or panel question. Otherwise the final message is used."},
+                "file":{"type":"string"},
+                "edits":{"type":"array","items":{"type":"object"}}
+            },
+            "required":["action"]
+        }
+    })
+}
+
 pub fn project_tools() -> V {
     let mut list = tools().to_vec();
     for item in &mut list {
@@ -43,7 +66,7 @@ pub fn project_tools() -> V {
                 "Open a panel with a question, criteria and inputs, get panel status, or submit evidence to your current panel. Give your conclusion in your final reply to finish your turn."
             }
             "room_goal" => {
-                "Read project goal status or record completion or blocking evidence. Return the corresponding handoff to close your turn."
+                "Read goal status. The owner agent may request completion or blocking with goal_id and evidence. The change applies on delivery."
             }
             "room_image" => "Read /uploads/<post id> or your /drafts/<id>.",
             "room_markup" => {
@@ -71,6 +94,7 @@ pub fn project_tools() -> V {
             item["inputSchema"]["properties"]["limit"]["default"] = json!(0);
         }
     }
+    list.push(turn_tool());
     V::Array(list)
 }
 
@@ -96,10 +120,16 @@ fn matches_schema(rule: &V, val: &V) -> bool {
     }
 }
 pub fn arguments(name: &str, mut data: V) -> Result<V> {
-    let spec = &tools()
-        .iter()
-        .find(|t| t["name"] == name)
-        .context("Unknown tool")?["inputSchema"];
+    let project_turn;
+    let spec = if name == "room_turn" {
+        project_turn = turn_tool();
+        &project_turn["inputSchema"]
+    } else {
+        &tools()
+            .iter()
+            .find(|t| t["name"] == name)
+            .context("Unknown tool")?["inputSchema"]
+    };
     let data_has_limit = data.get("limit").is_some();
     let props = spec["properties"].as_object().unwrap();
     let args = data
@@ -125,6 +155,8 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
     for (key, rule) in props {
         if let Some(value) = args.get(key) {
             ensure!(matches_schema(rule, value), "Invalid {name} argument {key}")
+        } else if name == "room_turn" && key != "action" {
+            continue;
         } else {
             args.insert(
                 key.clone(),
@@ -134,7 +166,10 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
             );
         }
     }
-    ensure!(args.len() == props.len(), "Unexpected argument for {name}");
+    ensure!(
+        args.keys().all(|key| props.contains_key(key)),
+        "Unexpected argument for {name}"
+    );
     // Omission differs from explicit null or [] for several room operations.
     let action = args.get("action").and_then(V::as_str).unwrap_or_default();
     let open = action == "open";
@@ -335,7 +370,8 @@ fn dispatch(run: &Run, mut req: V, ready: &mut bool) -> Option<V> {
         "ping" => json!({}),
         _ if !*ready => return Some(error(&id, -32002, "Initialize the room first")),
         "tools/list" => {
-            let _ = run.send("tools_listed", &json!({"count":tools().len()}), 3);
+            let count = tools().len() + usize::from(run.project());
+            let _ = run.send("tools_listed", &json!({"count":count}), 3);
             json!({"tools":if run.project(){project_tools()}else{json!(tools())}})
         }
         "tools/call" => {
@@ -344,7 +380,7 @@ fn dispatch(run: &Run, mut req: V, ready: &mut bool) -> Option<V> {
                 .map(V::take)
                 .unwrap_or_else(|| json!({}));
             let name = params["name"].as_str().unwrap_or_default();
-            if !tools().iter().any(|x| x["name"] == name) {
+            if !(run.project() && name == "room_turn") && !tools().iter().any(|x| x["name"] == name) {
                 return Some(error(&id, -32602, "Unknown tool"));
             }
             match arguments(name, args).and_then(|inbound| invoke(run, name, inbound)) {
@@ -388,6 +424,16 @@ pub fn serve(run: &Run, mut input: impl BufRead, mut output: impl Write) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_turn_is_available_through_project_tools_and_cli_arguments() {
+        let list = project_tools();
+        assert!(list.as_array().unwrap().iter().any(|t| t["name"] == "room_turn"));
+        let handoff = json!({"action":"handoff","to":"opus"});
+        assert_eq!(arguments("room_turn", handoff.clone()).unwrap(), handoff);
+        assert!(arguments("room_turn", json!({})).is_err());
+        assert!(arguments("room_turn", json!({"action":"vote","vote":"maybe"})).is_err());
+    }
+
     #[test]
     fn all_descriptors_validate() {
         assert_eq!(tools().len(), 14);

@@ -59,7 +59,7 @@ pub(crate) fn local_turn(
     folder: Option<&std::path::Path>,
     mut progress: impl FnMut(&str, &V) + Send,
 ) -> Result<V> {
-    let worker = env::current_exe()?.with_file_name(if cfg!(windows) {
+    let worker = room_binary()?.with_file_name(if cfg!(windows) {
         "zc-provider.exe"
     } else {
         "zc-provider"
@@ -70,7 +70,8 @@ pub(crate) fn local_turn(
     let temp = tempfile::tempdir()?;
     if let Some(path) = frame["journal"].as_str() {
         cmd.env("ZEROCOLLAB_JOURNAL", path)
-            .env("ZEROCOLLAB_TURN", field(frame, "key")?);
+            .env("ZEROCOLLAB_TURN", field(frame, "key")?)
+            .env("ZEROCOLLAB_ROOM_TOOL", room_binary()?);
     }
     let (status, reply, _) = runner::stream(
         cmd,
@@ -142,13 +143,21 @@ pub fn local_chat(frame: &V) -> Result<V> {
     let tool = json!({"type":"function","function":{"name":"run_command","description":format!("Run a {shell} command on the worker, including Linework (lw), Runway, Git and installed tools."),"parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}});
     let mut messages = vec![json!({"role":"user","content":prompt})];
     let mut hash = Sha256::new();
-    let mut calls = 0u64;
+    let mut available = vec![tool];
+    if frame["journal"].is_string() {
+        for spec in crate::protocol::project_tools().as_array().unwrap() {
+            available.push(json!({"type":"function","function":{
+                "name":spec["name"],"description":spec["description"],"parameters":spec["inputSchema"]
+            }}));
+        }
+    }
+    let mut used = std::collections::BTreeSet::new();
     let mut usage = serde_json::Map::new();
     let mut supports_tools = true;
     let data = loop {
         let mut payload = json!({"model":id,"messages":messages,"stream":false});
         if supports_tools {
-            payload["tools"] = json!([tool]);
+            payload["tools"] = json!(available);
         }
         let mut res = agent
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
@@ -159,7 +168,7 @@ pub fn local_chat(frame: &V) -> Result<V> {
         let bytes = res.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
         hash.update(&bytes);
         if matches!(http, 400 | 422)
-            && calls == 0
+            && used.is_empty()
             && supports_tools
             && String::from_utf8_lossy(&bytes)
                 .to_lowercase()
@@ -211,7 +220,7 @@ pub fn local_chat(frame: &V) -> Result<V> {
                 } else {
                     cmd.args(["-c", command]);
                 }
-                calls += 1;
+                used.insert("run_command".to_owned());
                 match cmd.output() {
                     Ok(o) => {
                         json!({"exit_code":o.status.code(),"stdout":String::from_utf8_lossy(&o.stdout),"stderr":String::from_utf8_lossy(&o.stderr)})
@@ -219,7 +228,18 @@ pub fn local_chat(frame: &V) -> Result<V> {
                     Err(e) => json!({"error":e.to_string()}),
                 }
             } else {
-                json!({"error":"Use run_command with a command string"})
+                let name = action["name"].as_str().unwrap_or_default();
+                if name == "run_command" {
+                    json!({"error":"Use run_command with a command string"})
+                } else if frame["journal"].is_string() {
+                    let result = crate::protocol::arguments(name, args).and_then(|args| {
+                        used.insert(name.to_owned());
+                        crate::transport::Run::from_env()?.send(name, &args, 0)
+                    });
+                    result.unwrap_or_else(|e| json!({"error":e.to_string()}))
+                } else {
+                    json!({"error":"Unknown tool"})
+                }
             };
             println!(
                 "{}",
@@ -230,13 +250,14 @@ pub fn local_chat(frame: &V) -> Result<V> {
             );
         }
     };
-    let text = field(&data["choices"][0]["message"], "content")?.trim();
-    let report = handoff(text);
+    let text = field(&data["choices"][0]["message"], "content")?;
+    let names: Vec<_> = available.iter().map(|t| &t["function"]["name"]).collect();
+    let report = message_report(text);
 
     let session = field(&data, "id")?;
     ensure!(!session.is_empty(), "Local server omitted its response ID");
     Ok(
-        json!({"provider":"local","model":id,"reported_model":id,"key":key,"input_hash":digest(prompt),"ms":t.elapsed().as_millis() as u64,"stream_hash":format!("{:x}",hash.finalize()),"session_hash":digest(session),"report":report,"response":text,"usage":usage,"available_tools":if supports_tools {json!(["run_command"])}else{json!([])},"tools":if calls>0 {json!(["run_command"])}else{json!([])}}),
+        json!({"provider":"local","model":id,"reported_model":id,"key":key,"input_hash":digest(prompt),"ms":t.elapsed().as_millis() as u64,"stream_hash":format!("{:x}",hash.finalize()),"session_hash":digest(session),"report":report,"response":text,"usage":usage,"available_tools":if supports_tools {json!(names)}else{json!([])},"tools":used}),
     )
 }
 
@@ -532,120 +553,10 @@ fn explain(bytes: &[u8]) -> &'static str {
     }
 }
 
-// Consume whole JSON values. A nested example, inline quotation or an
-// unfinished example in prose is evidence, not a command from the provider.
-fn handoff(text: &str) -> V {
-    let original = text.trim();
-    // A standalone final fence can follow a narrative. Retain its lead-in
-    // so examples keep the same non-executable semantics as unfenced text.
-    let unwrapped;
-    let text = if let Some(before) = original.strip_suffix("```")
-        && let Some((lead, body)) = before.rsplit_once("```")
-        && lead.rsplit('\n').next().unwrap_or("").trim().is_empty()
-        && let Some((language, report)) = body.split_once('\n')
-        && (language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json"))
-    {
-        unwrapped = format!("{lead}{report}");
-        unwrapped.trim()
-    } else {
-        original
-    };
-    let mut end = 0;
-    let mut candidate = None;
-    let mut previous_report = false;
-    for (start, _) in text.match_indices(['{', '[']) {
-        if start < end {
-            continue;
-        }
-        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<V>();
-        let Some(Ok(v)) = values.next() else { continue };
-        let gap = &text[end..start];
-        let lead = gap
-            .trim_end()
-            .lines()
-            .next_back()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        // A quoted decision can be the last block in a reply. Keep its
-        // introduction even across blank lines and Markdown fences.
-        // Recognize an introduction, not subject words in the results
-        // ("verified the fresh sample" is a real handoff).
-        let intro = lead.trim_matches(|c: char| !c.is_alphanumeric());
-        let caption = ["here is ", "here's ", "this is ", "for "]
-            .into_iter()
-            .find_map(|prefix| intro.strip_prefix(prefix))
-            .unwrap_or(intro);
-        let caption = caption
-            .strip_prefix("an ")
-            .or_else(|| caption.strip_prefix("a "))
-            .unwrap_or(caption);
-        let example = matches!(
-            caption,
-            "example" | "sample" | "template" | "quoted" | "illustration" | "suppose"
-        ) || caption.starts_with("suppose ")
-            || (caption.starts_with("example ") && lead.ends_with([':', '>']))
-            || ["do not ", "don't ", "never "].iter().any(|prefix| {
-                caption.strip_prefix(*prefix).is_some_and(|verb| {
-                    verb.starts_with("send ")
-                        || verb.starts_with("execute ")
-                        || verb.starts_with("use this")
-                })
-            })
-            || matches!(
-                caption,
-                "example would be" | "example below" | "example format"
-            )
-            || caption.starts_with("sample response")
-            || caption.starts_with("quoted response")
-            || [
-                "for example",
-                "for instance",
-                "like so",
-                "like this",
-                "e.g",
-                "eg",
-                "could be",
-                "would look",
-                "would look like",
-                "use this shape",
-                "expected output",
-                "such as",
-                "say",
-            ]
-            .iter()
-            .any(|cue| intro == *cue || intro.strip_suffix(*cue).is_some_and(|s| s.ends_with(' ')));
-        let separated = !example
-            && gap.rsplit_once('\n').map_or(
-                gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
-                |(_, line)| line.trim().is_empty(),
-            );
-        end = start + values.byte_offset();
-        previous_report = (v["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-            && v["decision"].is_string())
-            || (v["answer"].is_string() && v["next"].is_string());
-        if previous_report {
-            candidate = separated.then_some(v);
-        } else if !gap.trim().is_empty() {
-            candidate = None;
-        }
-    }
-    if let Some(v) = candidate {
-        let tail = &text[end..];
-        // Some clients append a status line. Never close work on a completion
-        // contradicted or qualified by subsequent prose.
-        if tail.trim().is_empty()
-            || (tail.trim_start_matches([' ', '\t', '\r']).starts_with('\n')
-                && !matches!(
-                    v["decision"].as_str(),
-                    Some("finish" | "approve" | "deliver")
-                )
-                && !v["next"].is_string())
-        {
-            return v;
-        }
-    }
-    json!({"decision":"note","text":original})
+// Public conversation is always evidence. A room action arrives separately
+// through its tool call, bound to the job in the owning room.
+fn message_report(text: &str) -> V {
+    json!({"decision":"note","text":text})
 }
 
 #[cfg(test)]
@@ -685,7 +596,7 @@ fn parse_client(
     let mut usage = V::Null;
     let mut done = false;
     let mut code_messages = 0;
-    let mut opus_handoff = String::new();
+    let mut opus_message = String::new();
     let mut trailer = V::Null;
     let mut hash = Sha256::new();
     let mut buf = Vec::new();
@@ -805,17 +716,15 @@ fn parse_client(
                     for item in v["message"]["content"].as_array().into_iter().flatten() {
                         if item["type"] == "text" && item["text"].is_string() {
                             let message = item["text"].as_str().unwrap_or_default();
-                            if v["parent_tool_use_id"].is_null()
-                                && let Ok(v) = serde_json::from_str::<V>(message.trim())
-                                && v["decision"].is_string()
-                                && v["text"].is_string()
-                            {
-                                opus_handoff = message.to_owned();
+                            if v["parent_tool_use_id"].is_null() {
+                                opus_message.push_str(message);
                             }
                             progress("Message", &json!({"text":item["text"]}));
                         }
                         if matches!(item["type"].as_str(), Some("tool_use" | "server_tool_use")) {
-                            opus_handoff.clear();
+                            if v["parent_tool_use_id"].is_null() {
+                                opus_message.clear();
+                            }
                             let name = item["name"].as_str().unwrap_or("tool");
                             tools.insert(name.to_owned());
                             progress(name, item);
@@ -843,15 +752,11 @@ fn parse_client(
                     ensure!(v["session_id"] == session, "Opus session changed");
                     denials = evidence("Denials", &v["permission_denials"]);
                     text = field(&v, "result")?.into();
-                    // Claude may run a final hook that returns a separate timing note.
-                    // Recover an exact handoff since the last tool, retaining the trailer.
-                    if !opus_handoff.is_empty()
-                        && handoff(&text)["decision"] == "note"
-                        && !text.contains('{')
-                        && serde_json::from_str::<V>(&text).is_err()
-                    {
+                    // Keep the actual final assistant message and a separate
+                    // client trailer without interpreting the content of either.
+                    if !opus_message.is_empty() && opus_message != text {
                         trailer = json!(text);
-                        text = std::mem::take(&mut opus_handoff);
+                        text = std::mem::take(&mut opus_message);
                     }
                     usage = v["usage"].clone();
                     done = true;
@@ -929,7 +834,7 @@ fn parse_client(
         );
         bail!("Unexpected {who} model: {observed}. Unverified reply excluded from decisions");
     }
-    let report = handoff(&text);
+    let report = message_report(&text);
     let counters = usage.as_object().map(|u| {
         u.iter()
             .filter(|(_, v)| v.is_number())
@@ -1029,6 +934,35 @@ fn consume_reply(
     result
 }
 
+// Standalone discussions and the development lab use a separate, per-turn
+// operation file. Keep the provider's complete reply in its own field.
+pub fn stage_team_handoff(args: &V) -> Result<V> {
+    use std::io::Write;
+    let path = PathBuf::from(env::var_os("ZEROCOLLAB_HANDOFF").context("No active team handoff")?);
+    let key = env::var("ZEROCOLLAB_TURN")?;
+    let next = field(args, "next")?;
+    field(args, "reply_to")?;
+    let ask = field(args, "ask")?;
+    ensure!(!next.is_empty() && (next == "review") == ask.trim().is_empty(), "Missing route or follow-up");
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing turn folder")?)?;
+    serde_json::to_writer(file.as_file_mut(), &json!({"key":key,"report":args}))?;
+    file.flush()?;
+    file.persist(path)?;
+    Ok(json!({"staged":next,"executed":false}))
+}
+
+fn take_team_handoff(path: &std::path::Path, key: &str, reply: &mut V) -> Result<()> {
+    let data = std::fs::read(path).context("No team_handoff tool call was received")?;
+    let mut handoff: V = serde_json::from_slice(&data)?;
+    ensure!(handoff["key"] == key && handoff["report"].is_object(), "Mismatched team handoff");
+    let mut report = handoff["report"].take();
+    if report.get("answer").is_none() {
+        report["answer"] = reply["response"].clone();
+    }
+    reply["report"] = report;
+    Ok(())
+}
+
 pub(crate) fn on_this_pc(
     frame: &V,
     stop: &AtomicBool,
@@ -1085,6 +1019,14 @@ pub(crate) fn on_this_pc(
         room,
     )?;
     account(&mut cmd, who, frame["env_account"] == true);
+    cmd.env_remove("ZEROCOLLAB_HANDOFF");
+    let handoff = (frame["team_handoff"] == true && frame["journal"].is_null())
+        .then(|| scratch.path().join("handoff.json"));
+    if let Some(path) = &handoff {
+        cmd.env("ZEROCOLLAB_HANDOFF", path)
+            .env("ZEROCOLLAB_TURN", key)
+            .env("ZEROCOLLAB_ROOM_TOOL", &tool);
+    }
     if let Some(room) = frame["journal"].as_str() {
         cmd.env("ZEROCOLLAB_JOURNAL", room)
             .env("ZEROCOLLAB_ROOM_TOOL", &tool)
@@ -1107,6 +1049,9 @@ pub(crate) fn on_this_pc(
         Err(error) => bail!("{who} reply ({exit}): {error:#}. {}", explain(&errors)),
         Ok(_) => bail!("{who} exited {exit}. {}", explain(&errors)),
     };
+    if let Some(path) = &handoff {
+        take_team_handoff(path, key, &mut parsed)?;
+    }
     parsed["exit_pending_at_delivery"] = json!(status.is_none());
     parsed["account_mode"] = json!(if frame["env_account"] == true {
         "CLI environment"
@@ -1253,6 +1198,10 @@ pub fn digest(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "providers_verification_tests.rs"]
+mod verification_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn stream(rows: &[V]) -> Vec<u8> {
@@ -1277,6 +1226,24 @@ mod tests {
         assert!(profile_model(&json!({"engine":"opus","model":"--other"})).is_err());
         let frame = json!({"provider":"opus","model":"different","version":2,"folder":"C:/"});
         assert!(invoke(&frame, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_messages_are_inert_even_when_the_entire_message_is_an_action() -> Result<()> {
+        for text in [
+            r#"{"decision":"finish","text":"all passed"}"#,
+            "Consider:\n{\"decision\":\"handoff\",\"to\":\"opus\",\"text\":\"test\"}",
+            "任意⁉\n```json\n{\"decision\":\"approve\",\"text\":\"example\"}\n```",
+        ] {
+            let rows = stream(&[
+                json!({"type":"thread.started","thread_id":"example"}),
+                json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+                json!({"type":"turn.completed"}),
+            ]);
+            let reply = parse("codex", &rows)?;
+            assert_eq!(reply["report"], json!({"decision":"note","text":text}));
+        }
         Ok(())
     }
 
@@ -1316,7 +1283,7 @@ mod tests {
             format!("[{finish}]"),
             format!("The sample is `{finish}`."),
         ] {
-            assert_eq!(handoff(&text), json!({"decision":"note","text":text}));
+            assert_eq!(message_report(&text), json!({"decision":"note","text":text}));
         }
         for text in [
             format!("```json\n{finish}\n```"),
@@ -1325,7 +1292,7 @@ mod tests {
             format!("Results\r\n```\r\n{finish}\r\n```"),
             format!("{finish}\n{finish}"),
         ] {
-            assert_eq!(handoff(&text)["decision"], "finish");
+            assert_eq!(message_report(&text), json!({"decision":"note","text":text}));
         }
         for lead in [
             "Verified the fresh sample:",
@@ -1337,15 +1304,13 @@ mod tests {
             "Do not scale this experiment.",
         ] {
             let report = r#"{"decision":"handoff","to":"opus","text":"Review"}"#;
-            assert_eq!(handoff(&format!("{lead}\n{report}"))["decision"], "handoff");
-            assert_eq!(
-                handoff(&format!("{lead}\n```json\n{report}\n```"))["decision"],
-                "handoff"
-            );
+            for value in [format!("{lead}\n{report}"), format!("{lead}\n```json\n{report}\n```")] {
+                assert_eq!(message_report(&value), json!({"decision":"note","text":value}));
+            }
         }
         let outer =
             format!("{{\"decision\":\"continue\",\"text\":\"Checking\",\"sample\":{finish}}}");
-        assert_eq!(handoff(&outer)["decision"], "continue");
+        assert_eq!(message_report(&outer), json!({"decision":"note","text":outer}));
     }
 
     #[test]
@@ -1394,7 +1359,7 @@ mod tests {
             )));
         }
         let final_msg = r#"notes {"decision":"continue","text":"prior"} 🙃 {"decision":"finish","text":"新"} {"other":1}"#;
-        assert_eq!(handoff(final_msg)["text"], "新");
+        assert_eq!(message_report(final_msg)["text"], final_msg);
         let content = "a".repeat(9 * 1024 * 1024);
         let report = json!({"decision":"handoff","to":"gemini","text":"complete".repeat(9000)});
         let rows = stream(&[
@@ -1413,7 +1378,8 @@ mod tests {
         })?;
         assert_eq!(output, content.len());
         assert_eq!(r["tools"], json!(["lw"]));
-        assert_eq!(r["report"], report);
+        assert_eq!(r["report"]["text"], format!("example {{x}}\n{report}\nDone"));
+        assert_eq!(r["report"]["decision"], "note");
         assert_eq!(r["stream_hash"], format!("{:x}", Sha256::digest(&input)));
         Ok(())
     }
@@ -1467,11 +1433,23 @@ mod tests {
             json!({"type":"system","subtype":"init","model":model("opus")?,"session_id":"S"});
         let reply = json!({"type":"assistant","message":{"content":[{"type":"text","text":report.to_string()}]}});
         let note = json!({"type":"result","subtype":"success","result":"Time is an estimate","is_error":false,"session_id":"S","permission_denials":[{"tool_name":"Task","tool_input":{"api_key":"private"}}]});
+        let blocks = json!({"type":"assistant","message":{"content":[
+            {"type":"text","text":"First paragraph with critical evidence.\n"},
+            {"type":"text","text":"Second paragraph conclusion."}
+        ]}});
+        let combined = "First paragraph with critical evidence.\nSecond paragraph conclusion.";
+        let mut normal = note.clone();
+        normal["result"] = json!(combined);
+        for result in [normal, note.clone()] {
+            let parsed = parse("opus", &stream(&[init.clone(), blocks.clone(), result]))?;
+            assert_eq!(parsed["report"], message_report(combined));
+            assert_eq!(parsed["response"], combined);
+        }
         let r = parse(
             "opus",
             &stream(&[init.clone(), reply.clone(), note.clone()]),
         )?;
-        assert_eq!(r["report"], report);
+        assert_eq!(r["report"], message_report(&report.to_string()));
         assert_eq!(r["session"], "S");
         assert_eq!(r["trailer"], note["result"]);
         assert!(!r["denials"].to_string().contains("private"));
@@ -1539,7 +1517,7 @@ mod tests {
         handle.join().unwrap()?;
         assert_eq!(r["tools"], json!(["run_command"]));
         assert_eq!(r["usage"]["total_tokens"], 150);
-        assert_eq!(r["report"]["decision"], "finish");
+        assert_eq!(r["report"], message_report(&json!({"decision":"finish","text":"Found package"}).to_string()));
         Ok(())
     }
 
@@ -1642,7 +1620,8 @@ mod tests {
                 },
             )?;
             assert_eq!(res["stream_hash"], hash);
-            assert_eq!(res["report"]["text"], "δ🌿Ω");
+            assert_eq!(res["report"]["text"], frames[514]["item"]["text"]);
+            assert_eq!(res["report"]["decision"], "note");
             assert_eq!(calls, 513);
             assert!(intact);
         }
@@ -1785,7 +1764,7 @@ mod tests {
                     })?;
                     ensure!(status.success(),"Synthetic child failed");
                     let payload=result?;
-                    assert_eq!(payload["report"]["text"],tag);
+                    assert_eq!(payload["report"],message_report(&json!({"decision":"finish","text":tag}).to_string()));
                     assert_eq!(beats,61);
                     assert_eq!(size,10*1024*1024);
                     assert_eq!(diagnostic.len(),size);

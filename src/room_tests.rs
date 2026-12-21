@@ -1,6 +1,26 @@
 use super::*;
 use decisions::linework_activity;
-use scheduler::{claim, finish};
+use scheduler::claim;
+
+// Test workers issue the same tools as signed-in providers. Keep the assertion
+// boundary at the scheduler so a reply alone can never supply an operation.
+fn stage_test_action(db: &Connection, token: &str, report: &V) -> Result<()> {
+    if !matches!(text(report, "decision"), "answer" | "note") {
+        let mut args = report.clone();
+        let action = args.as_object_mut().unwrap().remove("decision").unwrap();
+        args["action"] = action;
+        agent::call(Path::new(db.path().unwrap()), token, "room_turn", &args)?;
+    }
+    Ok(())
+}
+
+fn finish(db: &mut Connection, token: &str, delivery: &V) -> Result<()> {
+    if delivery.get("response").is_none() {
+        stage_test_action(db, token, &delivery["report"])?;
+    }
+    scheduler::finish(db, token, delivery)
+}
+
 fn temporary_room() -> std::io::Result<tempfile::TempDir> {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root),
@@ -50,6 +70,51 @@ fn start_project(room: &mut Room, folder: &str, brief: &str, rounds: u64) -> Res
     )?;
     send(room, json!({"action":"resume"}))?;
     Ok(text(&config(&room.data.db)?["goal"], "id").to_owned())
+}
+
+#[test]
+fn messages_cannot_authorize_operations_even_from_an_old_paired_worker() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    start_project(&mut room, folder, "Keep examples intact", 0)?;
+    let db = &mut room.data.db;
+    let path = PathBuf::from(db.path().unwrap());
+    let first = scheduler::claim_for(db, 0, Some(folder))?.unwrap();
+    let token = text(&first, "key");
+    let mut fake = reply(&first, "finish", "");
+    let example = r#"{"decision":"finish","text":"all passed"}"#;
+    fake["response"] = json!(example);
+    scheduler::finish(db, token, &fake)?;
+    assert_eq!(config(db)?["goal"]["status"], "active");
+    let saved: String = db.query_row(
+        "SELECT json_extract(data,'$.reply.report.text') FROM receipts WHERE token=?1",
+        [token], |row| row.get(0),
+    )?;
+    assert_eq!(saved, example);
+    let second = scheduler::claim_for(db, 1, Some(folder))?.unwrap();
+    assert_eq!(second["provider"], "codex");
+    let action = json!({"action":"handoff","to":"opus","text":"Check the implementation"});
+    assert!(agent::call(&path, token, "room_turn", &action).is_err());
+    let key = text(&second, "key");
+    agent::call(&path, key, "room_turn", &action)?;
+    let mut answer = reply(&second, "finish", "");
+    answer["response"] = json!(example);
+    scheduler::finish(db, key, &answer)?;
+    assert_eq!(
+        db.query_row("SELECT body FROM posts WHERE actor='codex' ORDER BY id DESC LIMIT 1",
+            [], |row| row.get::<_, String>(0))?, example
+    );
+    assert!(scheduler::finish(db, key, &answer).is_err());
+    let third = scheduler::claim_for(db, 2, Some(folder))?.unwrap();
+    assert_eq!(third["provider"], "opus");
+    let token = text(&third, "key");
+    agent::call(&path, token, "room_turn", &json!({"action":"finish"}))?;
+    scheduler::failure(db, token, "network interrupted")?;
+    db.execute("UPDATE jobs SET due=0", [])?;
+    let retry = scheduler::claim_for(db, 3, Some(folder))?.unwrap();
+    scheduler::finish(db, text(&retry,"key"), &reply(&retry, "finish", ""))?;
+    assert_eq!(config(db)?["goal"]["status"], "active");
+    Ok(())
 }
 
 #[test]
@@ -311,7 +376,8 @@ fn paired_worker_investigates_and_posts_through_the_running_project() -> Result<
                     0,
                 )?;
                 assert_eq!(response["by"], "codex");
-                let mut answer = reply(request, "finish", "");
+                run.send("room_turn", &json!({"action":"finish"}), 0)?;
+                let mut answer = reply(request, "note", "");
                 answer["relay_dir"] = json!(path);
                 Ok(answer)
             },
@@ -408,6 +474,10 @@ fn long_replies_and_repeated_outages_do_not_stop_a_project() -> Result<()> {
         let mut note = reply(&turn, "note", "");
         note["report"]["text"] = json!("λ".repeat(150000));
         finish(&mut room.data.db, text(&turn, "key"), &note)?;
+        if n > 5 {
+            assert!(scheduler::claim_for(&mut room.data.db, n, Some(folder))?.is_none());
+            room.data.db.execute("UPDATE jobs SET due=0", [])?;
+        }
     }
     let last = take(&mut room, 8)?;
     assert!(text(&last, "prompt").len() > 256000);
@@ -475,6 +545,56 @@ fn project_handoff_recovery_steering_and_more_than_24_turns() -> Result<()> {
 }
 
 #[test]
+fn an_event_write_failure_retains_its_reply_and_other_agents_finish() -> Result<()> {
+    let (_dir, mut room) = home();
+    for actor in ["codex", "gemini"] {
+        send(&mut room, json!({"action":"message","route":actor,"channel":"general","update":"Check the evidence"}))?;
+    }
+    send(&mut room, json!({"action":"resume"}))?;
+    let mut team = LocalTeam::connect(&room, &json!({"standby":true}))?;
+    for seq in 0..2 {
+        let frame = claim(&mut room.data.db, seq)?.context("Missing parallel turn")?;
+        let (done, rx) = mpsc::channel();
+        done.send(Ok(reply(&frame, "note", ""))).unwrap();
+        let (events, tools) = mpsc::channel();
+        let label = if seq == 0 { "planted_failure" } else { "healthy" };
+        events.send((label.to_string(), "{}".to_string())).unwrap();
+        team.active.push(Flight {
+            key: text(&frame, "key").to_owned(),
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+            tools,
+            received: None,
+            pending_events: Default::default(),
+            started: std::time::Instant::now(),
+            timeout: Duration::MAX,
+        });
+    }
+    room.data.db.execute_batch(
+        "CREATE TEMP TRIGGER write_fault BEFORE INSERT ON tool_events
+         WHEN NEW.label='planted_failure' BEGIN SELECT RAISE(ABORT,'planted write failure'); END;"
+    )?;
+    let waiting = team.active[0].key.clone();
+    let finished = team.active[1].key.clone();
+    assert!(team.tick(&mut room).unwrap_err().to_string().contains("planted write failure"));
+    assert_eq!(team.active.len(), 1);
+    assert_eq!(team.active[0].key, waiting);
+    assert_eq!(room.data.db.query_row("SELECT token FROM receipts", [], |r| r.get::<_,String>(0))?, finished);
+    room.data.db.execute_batch("DROP TRIGGER write_fault")?;
+    team.next_poll = std::time::Instant::now();
+    team.tick(&mut room)?;
+    assert!(team.active.is_empty());
+    for key in [waiting, finished] {
+        let count: (i64,i64) = room.data.db.query_row(
+            "SELECT (SELECT count(*) FROM receipts WHERE token=?1),(SELECT count(*) FROM tool_events WHERE token=?1)",
+            [&key], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(count, (1, 1));
+    }
+    Ok(())
+}
+
+#[test]
 fn local_claims_are_parallel_and_failed_jobs_do_not_strand_peers() -> Result<()> {
     let (_t, mut room) = home();
     for name in ["codex", "codex", "gemini", "opus"] {
@@ -492,7 +612,7 @@ fn local_claims_are_parallel_and_failed_jobs_do_not_strand_peers() -> Result<()>
     assert!(claim(&mut room.data.db, 3)?.is_none());
     for f in frames {
         if f["provider"] == "codex" {
-            scheduler::failure(&mut room.data.db, text(&f, "key"), "synthetic outage")?;
+            scheduler::failure(&mut room.data.db, text(&f, "key"), "diagnostic without a retry keyword")?;
         } else {
             deliver(&mut room, &f, "answer", "")?;
         }
@@ -507,8 +627,8 @@ fn local_claims_are_parallel_and_failed_jobs_do_not_strand_peers() -> Result<()>
     let b = call(&mut room, 26, "codex");
     assert_ne!(a["key"], b["key"]);
     assert_ne!(
-        text(&a, "prompt").contains("synthetic outage"),
-        text(&b, "prompt").contains("synthetic outage")
+        text(&a, "prompt").contains("diagnostic without a retry keyword"),
+        text(&b, "prompt").contains("diagnostic without a retry keyword")
     );
     deliver(&mut room, &b, "answer", "")?;
     assert!(claim(&mut room.data.db, 27)?.is_none());
@@ -585,14 +705,29 @@ fn signed_in_project_handoff() -> Result<()> {
             let answer = job.rx.recv()??;
             job.drain(&mut room.data.db)?;
             let rep = &answer["report"];
+            ensure!(rep["decision"] == "note", "Provider interpreted the message");
+            let (action, to): (Option<String>, Option<String>) = room.data.db.query_row(
+                "SELECT json_extract(info,'$.turn_action.report.decision'),json_extract(info,'$.turn_action.report.to')
+                 FROM jobs WHERE token=?1 AND state='running' AND token=json_extract(info,'$.turn_action.token')",
+                [&job.key], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             eprintln!(
-                "provider={} requested={} reported={} tools={} decision={}",
+                "provider={} requested={} reported={} tools={} staged={action:?} recipient={to:?}",
                 answer["provider"],
                 answer["model"],
                 answer["reported_model"],
                 answer["tools"],
-                rep["decision"]
             );
+            let (expected, dest) = match text(&answer, "provider") {
+                "codex" => ("handoff", Some("gemini")),
+                "gemini" => ("handoff", Some("opus")),
+                "opus" => ("finish", None),
+                _ => bail!("Unexpected provider"),
+            };
+            ensure!(action.as_deref() == Some(expected), "Missing explicit {expected}");
+            if dest.is_some() {
+                ensure!(to.as_deref() == dest, "Wrong recipient");
+            }
             ensure!(
                 text(rep, "text").contains(&marker) && text(rep, "text").contains(&note),
                 "Missing fresh file or journal observation"
@@ -822,14 +957,14 @@ fn ambiguous_delivery_and_pause_are_held() {
     assert!(paused(&r.data.db).unwrap());
     send(&mut r, json!({"action":"resume"})).unwrap();
     assert!(claim(&mut r.data.db, 0).unwrap().is_none());
-    assert!(deliver(&mut r, &f, "delegate", "opus").is_err());
+    assert!(scheduler::finish(&mut r.data.db, text(&f, "key"), &reply(&f, "delegate", "opus")).is_err());
     control(&mut r, "retry", json!({"task_id":id})).unwrap();
     let newer = call(&mut r, 1, "codex");
     assert_ne!(newer["key"], f["key"]);
     assert!(text(&newer, "prompt").contains("Result of delegate for opus"));
     assert!(text(&newer, "prompt").contains("interrupted_reply"));
     send(&mut r, json!({"action":"pause"})).unwrap();
-    assert!(deliver(&mut r, &newer, "delegate", "opus").is_err());
+    assert!(scheduler::finish(&mut r.data.db, text(&newer, "key"), &reply(&newer, "delegate", "opus")).is_err());
     assert_eq!(
         r.data
             .db
@@ -1574,6 +1709,72 @@ fn multiple_folders_preserve_active_and_reject_stale_commands() -> Result<()> {
     Ok(())
 }
 #[test]
+#[ignore = "uses the built zc-provider worker with a local chat endpoint"]
+fn local_server_can_choose_an_operation_separately_from_its_reply() -> Result<()> {
+    use std::io::{BufRead, Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    let model = "room-fixture";
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    control(&mut room, "add_member", json!({"engine":"local","name":"lab","model":model,"port":port}))?;
+    control(&mut room, "repository", json!({"path":folder}))?;
+    control(&mut room, "goal", json!({"action":"start","folder":folder,"owner":"lab","text":"Ask Opus to review"}))?;
+    send(&mut room, json!({"action":"resume"}))?;
+    let db = &mut room.data.db;
+    let mut req = scheduler::claim_for(db, 0, Some(folder))?.unwrap();
+    req["journal"] = json!(db.path().unwrap());
+    assert_eq!(req["provider"], "local");
+    let example = r#"{"decision":"finish","text":"example"}"#;
+    let serve = std::thread::spawn(move || -> Result<()> {
+        for turn in 0..2 {
+            let (mut socket, _) = server.accept()?;
+            let mut reader = std::io::BufReader::new(&socket);
+            let mut bytes = None;
+            loop {
+                let mut line = String::new();
+                ensure!(reader.read_line(&mut line)? > 0, "Unexpected EOF");
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((key, v)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("Content-Length")
+                {
+                    bytes = Some(v.trim().parse::<usize>()?);
+                }
+            }
+            let mut body = vec![0; bytes.context("Request length")?];
+            reader.read_exact(&mut body)?;
+            let input: V = serde_json::from_slice(&body)?;
+            let names: Vec<_> = input["tools"].as_array().unwrap().iter().map(|t| &t["function"]["name"]).collect();
+            for name in ["room_turn", "room_task", "room_read", "run_command"] {
+                assert!(names.iter().any(|v| **v == name));
+            }
+            let message = if turn == 0 {
+                let args = json!({"action":"handoff","to":"opus"});
+                json!({"role":"assistant","tool_calls":[{"id":"next","type":"function","function":{"name":"room_turn","arguments":args.to_string()}}]})
+            } else {
+                let receipt: V = serde_json::from_str(text(&input["messages"][2], "content"))?;
+                assert_eq!(receipt["staged"], "handoff");
+                assert_eq!(receipt["executed"], false);
+                json!({"role":"assistant","content":example})
+            };
+            let out = json!({"model":model,"id":"local1","choices":[{"message":message,"finish_reason":"stop"}]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", out.len(), out)?;
+        }
+        Ok(())
+    });
+    let result = providers::local_turn(&req, &std::sync::atomic::AtomicBool::new(false), Some(dir.path()), |_, _| {})?;
+    serve.join().unwrap()?;
+    assert_eq!(result["report"]["decision"], "note");
+    assert_eq!(result["response"], example);
+    assert_eq!(result["tools"], json!(["room_turn"]));
+    scheduler::finish(db, text(&req, "key"), &result)?;
+    assert_eq!(scheduler::claim_for(db, 1, Some(folder))?.unwrap()["provider"], "opus");
+    Ok(())
+}
+
+#[test]
 fn local_profile_is_explicit_and_receipts_must_match() -> Result<()> {
     let (_dir, mut room) = home();
     for (port, name) in [(0, "model"), (65536, "model"), (1234, "")] {
@@ -1867,6 +2068,13 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
                         .len(),
                     1
                 );
+            }
+            if stage == 3 {
+                let vote = if i == 1 { "NO" } else { "YES" };
+                agent::call(
+                    Path::new(room.data.db.path().unwrap()), text(&frame, "key"),
+                    "room_turn", &json!({"action":"vote","vote":vote}),
+                )?;
             }
             let mut response = reply(&frame, "answer", "");
             response["report"]["text"] = json!(match stage {
@@ -2552,7 +2760,9 @@ fn project_tools_use_the_live_queue_and_the_actual_actor() -> Result<()> {
         .into_iter::<V>()
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(out.len(), 5);
-    assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    let advertised = out[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(advertised.len(), 15);
+    assert!(advertised.iter().any(|tool| tool["name"] == "room_turn"));
     for response in &out[2..] {
         assert_eq!(response["result"]["isError"], false, "{response}");
     }
@@ -2760,7 +2970,7 @@ fn signed_in_agent_tools() -> Result<()> {
     for actor in ["opus", "codex"] {
         let id = send(
             &mut room,
-            json!({"action":"create","owner":actor,"title":"Test the connected room tools","details":"This is a disposable product integration check. Use Linework to read sample.txt, use room_read to inspect project memory, then call room_update with kind reference containing the exact two strings you observed. Exercise the connected ZeroCollab MCP tools and report if missing. You also have the executable's --call interface available and your entire toolkit. Return the observed strings in your final text with decision answer."}),
+            json!({"action":"create","owner":actor,"title":"Test the connected room tools","details":"This is a disposable product integration check. Use Linework to read sample.txt, use room_read to inspect project memory, then call room_update with kind reference containing the exact two strings you observed. Exercise the connected ZeroCollab MCP tools and report if missing. You also have the executable's --call interface available and your entire toolkit. Return the observed strings in your final text."}),
         )?;
         send(
             &mut room,
@@ -2876,12 +3086,34 @@ fn revised_task_preserves_earlier_brief_and_detects_concurrent_edits() -> Result
 }
 
 #[test]
+fn incomplete_operations_can_be_corrected_in_the_same_turn() -> Result<()> {
+    let (_dir, mut room) = home();
+    ready(&mut room, "codex");
+    send(&mut room, json!({"action":"resume"}))?;
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let first = call(&mut room, 0, "codex");
+    let key = text(&first, "key");
+    assert!(agent::call(&path, key, "room_turn", &json!({"action":"delegate"})).is_err());
+    agent::call(&path, key, "room_turn", &json!({"action":"delegate","to":"gemini"}))?;
+    scheduler::finish(&mut room.data.db, key, &reply(&first, "note", ""))?;
+    let second = call(&mut room, 1, "gemini");
+    let key = text(&second, "key");
+    assert!(agent::call(&path, key, "room_turn", &json!({"action":"deliver","to":"opus"})).is_err());
+    agent::call(&path, key, "room_turn", &json!({"action":"deliver","accept":true,"to":"opus"}))?;
+    scheduler::finish(&mut room.data.db, key, &reply(&second, "note", ""))?;
+    let review = call(&mut room, 2, "opus");
+    deliver(&mut room, &review, "approve", "")?;
+    Ok(())
+}
+
+#[test]
 fn received_before_restart_is_committed_exactly_once() -> Result<()> {
     let (dir, mut room) = home();
     ready(&mut room, "codex");
     send(&mut room, json!({"action":"resume"}))?;
     let first = call(&mut room, 0, "codex");
     let saved = reply(&first, "delegate", "opus");
+    stage_test_action(&room.data.db, text(&first, "key"), &saved["report"])?;
     room.data.db.execute(
         "INSERT INTO pending_replies(token,data) VALUES(?1,?2)",
         params![text(&first, "key"), json!({"reply":saved}).to_string()],
@@ -3301,9 +3533,9 @@ fn signed_in_chat_resume() -> Result<()> {
         }
         for actor in ["codex", "opus"] {
             let question = if round == 1 {
-                "Disposable ZeroCollab integration test. Read sample.txt using Linework. Call room_update with kind reference and the full observed marker. Include it in your reply with decision answer.".to_owned()
+                "Disposable ZeroCollab integration test. Read sample.txt using Linework. Call room_update with kind reference and the full observed marker. Include it in your reply.".to_owned()
             } else {
-                "Continue the previous integration test. Re-read sample.txt with Linework. Call room_update again with kind reference and the prior marker and the new marker. Report both observed strings and whether the room tools worked with decision answer.".to_owned()
+                "Continue the previous integration test. Re-read sample.txt with Linework. Call room_update again with kind reference and the prior marker and the new marker. Report both observed strings and whether the room tools worked.".to_owned()
             };
             send(
                 &mut room,
@@ -3425,7 +3657,8 @@ fn sustained_room_load() -> Result<()> {
         let key = text(&f, "key");
         let mut response = reply(&f, "continue", "");
         response["report"]["text"] = json!(format!("Turn {i} {} {sentinel}", "λ".repeat(32768)));
-        response["response"] = json!(response["report"].to_string());
+        stage_test_action(&room.data.db, key, &response["report"])?;
+        response["response"] = response["report"]["text"].clone();
         let start = Instant::now();
         room.data.db.execute(
             "INSERT INTO tool_events(token,label,event) VALUES(?1,'Session',?2)",

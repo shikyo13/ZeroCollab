@@ -38,7 +38,7 @@ pub(super) fn instruction(stage: u64) -> Result<&'static str> {
             "As lead, propose a precise decision using the revealed checks. Respond to each challenge by author. Resolve conflicting claims with evidence. Preserve open questions and dissent."
         }
         3 => {
-            "Assess the proposal independently. Start your reply with exactly YES, NO or ABSTAIN as a separate first word, then a space and your reasoning. Never treat the majority as evidence."
+            "Assess the proposal independently. Cast a ballot with room_turn (action vote and vote YES, NO or ABSTAIN). Explain your reasoning in your own words. Never treat the majority as evidence."
         }
         _ => bail!("Unknown decision round"),
     })
@@ -233,40 +233,8 @@ pub(super) fn revisit(db: &Connection, c: &V, parent: &str) -> Result<()> {
     Ok(())
 }
 
-fn ballot(action: &str, reply: &str) -> &'static str {
-    let reply = reply.trim();
-    let heading = reply.trim_start_matches('#').trim_start();
-    let (body, tagged) = match heading.split_once(char::is_whitespace) {
-        Some((prefix, body))
-            if prefix.eq_ignore_ascii_case("vote:")
-                || (reply.starts_with('#') && prefix.eq_ignore_ascii_case("vote")) =>
-        {
-            (body.trim_start(), true)
-        }
-        _ => (reply, false),
-    };
-    let Some((vote, reason)) = body.split_once(char::is_whitespace) else {
-        return "UNCLASSIFIED";
-    };
-    // Accept explicitly marked ballots while keeping ordinary prose such as
-    // "no reason to object" out of the roll call.
-    let label = vote
-        .trim_end_matches([':', ',', '.'])
-        .trim_matches(['*', '_'])
-        .trim_end_matches([':', ',', '.']);
-    let marked;
-    let vote = if label != vote || tagged {
-        marked = label.to_ascii_uppercase();
-        marked.as_str()
-    } else {
-        label
-    };
-    if !reason.chars().any(char::is_alphanumeric)
-        || !(matches!(action, "answer" | "note") || action.eq_ignore_ascii_case(vote))
-    {
-        return "UNCLASSIFIED";
-    }
-    match vote {
+fn ballot(choice: &str) -> &'static str {
+    match choice {
         "YES" => "YES",
         "NO" => "NO",
         "ABSTAIN" => "ABSTAIN",
@@ -274,14 +242,13 @@ fn ballot(action: &str, reply: &str) -> &'static str {
     }
 }
 fn roll_call(db: &Connection, id: &str) -> Result<String> {
-    let mut q=db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.report.decision'),json_extract(r.data,'$.reply.report.text') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=3 AND t.visible=1 ORDER BY t.actor")?;
+    let mut q=db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.report.vote') FROM panel_turns t JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=3 AND t.visible=1 ORDER BY t.actor")?;
     let mut rows = q.query([id])?;
     let mut lines = Vec::new();
     while let Some(row) = rows.next()? {
         let who: String = row.get(0)?;
-        let action = row.get_ref(1)?.as_str().unwrap_or_default();
-        let reply = row.get_ref(2)?.as_str().unwrap_or_default();
-        lines.push(format!("@{who} {}", ballot(action, reply)));
+        let vote = row.get_ref(1)?.as_str().unwrap_or_default();
+        lines.push(format!("@{who} {}", ballot(vote)));
     }
     Ok(lines.join("   ·   "))
 }
@@ -304,20 +271,11 @@ pub(super) fn linework_activity(db: &Connection, token: &str) -> Result<i64> {
 // Only revealed, accepted turns count. A supervisor's account of the
 // investigation cannot replace its ballots or erase a scope warning.
 pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
-    let Some((question, expected, requested_linework)) = db
+    let Some((question, expected)) = db
         .query_row(
-            "SELECT p.question,json_array_length(p.roster),
-                instr(lower(coalesce(w.details,p.question)),'linework') > 0
-             FROM panels p LEFT JOIN project_panels x ON x.panel=p.id
-             LEFT JOIN work w ON w.id=x.parent WHERE p.id=?1",
+            "SELECT question,json_array_length(roster) FROM panels WHERE id=?1",
             [id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            },
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
         .optional()?
     else {
@@ -342,7 +300,7 @@ pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
         if !r.get::<_, bool>(2)? {
             missing.push(format!("@{}", r.get::<_, String>(0)?));
         }
-        if requested_linework && linework_activity(db, r.get_ref(3)?.as_str()?)? == 0 {
+        if linework_activity(db, r.get_ref(3)?.as_str()?)? == 0 {
             no_linework.push(format!("@{}", r.get::<_, String>(0)?));
         }
     }
@@ -549,7 +507,7 @@ pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
                     "DELETE FROM jobs WHERE task IN (SELECT task FROM panel_turns WHERE panel=?1)",
                     [id],
                 )?;
-                let mut q=db.prepare_cached("SELECT t.actor,t.task,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.report.decision') FROM panel_turns t LEFT JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=?2 ORDER BY t.actor")?;
+                let mut q=db.prepare_cached("SELECT t.actor,t.task,json_extract(r.data,'$.reply.report.text'),json_extract(r.data,'$.reply.report.vote') FROM panel_turns t LEFT JOIN receipts r ON t.arrived=1 AND r.id=(SELECT max(id) FROM receipts WHERE task=t.task) WHERE t.panel=?1 AND t.stage=?2 ORDER BY t.actor")?;
                 let mut it = q.query(params![id, stage])?;
                 while let Some(r) = it.next()? {
                     let body = r
@@ -557,7 +515,7 @@ pub(super) fn control(db: &Connection, c: &V, op: &str, b: &V) -> Result<()> {
                         .unwrap_or_else(|| "No response received".to_owned());
                     let mut caption = NAMES[stage as usize].to_owned();
                     if stage == 3 && r.get_ref(2)?.as_str().is_ok() {
-                        let verdict = ballot(r.get_ref(3)?.as_str().unwrap_or_default(), &body);
+                        let verdict = ballot(r.get_ref(3)?.as_str().unwrap_or_default());
                         caption = if verdict == "UNCLASSIFIED" {
                             "Unclassified reply · not counted as a vote".to_owned()
                         } else {
@@ -648,7 +606,7 @@ mod tests {
             json!({"id":panel["id"],"stage":panel["stage"],"text":"Ship after the audit"}),
         )
     }
-    fn answer(room: &mut Room, seq: u64, stage: usize, body: &str) -> Result<()> {
+    fn answer(room: &mut Room, seq: u64, stage: usize, body: &str, vote: &str) -> Result<()> {
         let v = scheduler::claim(&mut room.data.db, seq)?.context("Expected a queued response")?;
         let prompt = text(&v, "prompt");
         assert!(!prompt.contains(&format!("SECRET{stage}")));
@@ -672,7 +630,23 @@ mod tests {
         let mut result = json!({"provider":v["provider"],"key":v["key"],"model":v["model"],"ms":3,"input_hash":providers::digest(prompt),"session_hash":"a".repeat(64),"stream_hash":"b".repeat(64),"report":{"decision":"answer","accept":true,"text":body,"to":""}});
         if stage == 3 && seq == 9 {
             result["report"]["decision"] = json!("approve");
-            result["report"]["text"] = json!("not a vote SECRET3");
+            result["report"]["text"] = json!("YES SECRET3 quoted example without a ballot");
+            let id: String = room.data.db.query_row(
+                "SELECT json_extract(info,'$.panel') FROM jobs WHERE token=?1",
+                [text(&v, "key")], |row| row.get(0),
+            )?;
+            let submitted = agent::call(
+                Path::new(room.data.db.path().unwrap()), text(&v, "key"),
+                "room_decision", &json!({"action":"submit","decision_id":id,
+                    "payload":{"text":"Separate contribution","vote":"yes"}}),
+            )?;
+            assert_eq!(submitted["ballot"]["staged"], false);
+            assert!(submitted["saved"].is_i64());
+        } else if stage == 3 {
+            agent::call(
+                Path::new(room.data.db.path().unwrap()), text(&v, "key"),
+                "room_turn", &json!({"action":"vote","vote":vote}),
+            )?;
         }
         scheduler::finish(&mut room.data.db, text(&v, "key"), &result)?;
         Ok(())
@@ -687,7 +661,7 @@ mod tests {
             assert!(act(&mut room, "panel_reveal").is_err());
             for i in 0..count {
                 let vote = if i == 1 { "NO" } else { "YES" };
-                answer(&mut room, seq, stage, &format!("{vote} SECRET{stage} {i}"))?;
+                answer(&mut room, seq, stage, &format!("{vote} SECRET{stage} {i}"), vote)?;
                 if stage == 0 && i == 0 {
                     let root = room.root.clone();
                     drop(room);
@@ -730,26 +704,12 @@ mod tests {
                 && summary.contains(" YES")
                 && summary.contains(" NO")
         );
-        assert_eq!(ballot("answer", "no reason to object"), "UNCLASSIFIED");
-        assert_eq!(ballot("no", "YES conflict"), "UNCLASSIFIED");
-        assert_eq!(ballot("answer", "YES"), "UNCLASSIFIED");
-        assert_eq!(ballot("note", "YES The \"control\" held.\n# Checks"), "YES");
-        assert_eq!(ballot("note", "NO The control failed."), "NO");
-        assert_eq!(ballot("note", "**YES** The result held."), "YES");
-        assert_eq!(ballot("answer", "No, the control failed."), "NO");
-        assert_eq!(ballot("yes", "YES: two replications."), "YES");
-        assert_eq!(ballot("note", "**ABSTAIN:** missing data."), "ABSTAIN");
-        assert_eq!(ballot("note", "Yes or no?"), "UNCLASSIFIED");
-        assert_eq!(ballot("yes", "**NO** conflicting evidence"), "UNCLASSIFIED");
-        assert_eq!(
-            ballot("note", "{\"text\":\"YES Invalid \"quote\"\"}"),
-            "UNCLASSIFIED"
-        );
-        assert_eq!(ballot("answer", "ABSTAIN unclear"), "ABSTAIN");
-        assert_eq!(ballot("note", "YES.\nThe replication held."), "YES");
-        assert_eq!(ballot("note", "## Vote\nYES The data match."), "YES");
-        assert_eq!(ballot("answer", "Vote: No Unstable effect."), "NO");
-        assert_eq!(ballot("note", "Vote: NO"), "UNCLASSIFIED");
+        assert_eq!(ballot("YES"), "YES");
+        assert_eq!(ballot("NO"), "NO");
+        assert_eq!(ballot("ABSTAIN"), "ABSTAIN");
+        for invalid in ["", "answer", "No, the control failed.", "**YES**", "Vote: NO", "YES outside the vote field"] {
+            assert_eq!(ballot(invalid), "UNCLASSIFIED");
+        }
         act(&mut room, "panel_save")?;
         assert!(state(&room.data.db, "general")?.is_null());
         assert_eq!(
@@ -790,6 +750,7 @@ mod tests {
                     seq,
                     stage,
                     &format!("{vote} SECRET{stage} group {i}"),
+                    vote,
                 )?;
                 seq += 1;
                 if stage == 0 && i == 0 {
@@ -833,7 +794,7 @@ mod tests {
     fn partial_round_names_missing_members_and_cannot_be_saved_as_agreement() -> Result<()> {
         let (_dir, mut r) = home();
         start_case(&mut r)?;
-        answer(&mut r, 0, 0, "SECRET0")?;
+        answer(&mut r, 0, 0, "SECRET0", "")?;
         assert!(act(&mut r, "panel_reveal").is_err());
         assert!(act(&mut r, "panel_save").is_err());
         act(&mut r, "panel_end")?;
