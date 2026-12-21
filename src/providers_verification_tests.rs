@@ -433,6 +433,34 @@ fn codex_session_metadata_is_current_thread_specific_and_never_inferred() -> Res
 }
 
 #[test]
+fn claude_effort_comes_from_this_turns_transcript_only() -> Result<()> {
+    let projects = tempfile::tempdir()?;
+    let folder = projects.path().join("E--work");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(
+        folder.join("current.jsonl"),
+        concat!(
+            "{\"type\":\"assistant\",\"effort\":\"high\"}\n",
+            "{\"type\":\"user\",\"effort\":\"low\"}\n",
+            "{\"type\":\"assistant\",\"effort\":\"xhigh\"}\n",
+            "{\"type\":\"result\"}\n"
+        ),
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let mut reply = json!({"session":"current","reported_effort":null});
+    assert!(claude_identity(projects.path(), now + 60, &mut reply).is_none());
+    assert!(reply["reported_effort"].is_null());
+    reply["session"] = json!("other");
+    assert!(claude_identity(projects.path(), now - 60, &mut reply).is_none());
+    reply["session"] = json!("current");
+    claude_identity(projects.path(), now - 60, &mut reply).context("transcript")?;
+    assert_eq!(reply["reported_effort"], "xhigh");
+    Ok(())
+}
+
+#[test]
 fn take_team_handoff_empty_answer_falls_back_to_response() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("handoff.json");

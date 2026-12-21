@@ -298,10 +298,11 @@ pub fn reference_url(url: &str) -> bool {
 pub(crate) fn devices() -> V {
     V::Array(NAMES.into_iter().map(|k|json!({"name":k,"model":model(k).unwrap_or_default(),"path":executable(k).ok()})).collect())
 }
+fn user_home() -> Option<PathBuf> {
+    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
 fn executable(who: &str) -> Result<PathBuf> {
-    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .context("Missing user home")?;
+    let home = user_home().context("Missing user home")?;
     let mut paths = Vec::new();
     let cmd = match who {
         "codex" => "codex",
@@ -1026,6 +1027,47 @@ fn codex_identity(index: &std::path::Path, since: i64, reply: &mut V) -> Option<
     Some(())
 }
 
+// Claude's stream never states its effort, but the CLI records it on every
+// reply in the session's own transcript. Read it from a transcript this turn
+// wrote, and never fill in a requested setting as a reported one.
+fn claude_identity(projects: &std::path::Path, since: i64, reply: &mut V) -> Option<()> {
+    if reply["reported_effort"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some(());
+    }
+    let session = reply["session"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '.']))?;
+    let name = format!("{session}.jsonl");
+    let file = std::fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .map(|dir| dir.path().join(&name))
+        .find(|path| path.is_file())?;
+    let written = std::fs::metadata(&file)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    if written < since {
+        return None;
+    }
+    let text = std::fs::read_to_string(&file).ok()?;
+    let last = text
+        .lines()
+        .rev()
+        .filter(|line| line.contains("\"effort\""))
+        .filter_map(|line| serde_json::from_str::<V>(line).ok())
+        .find(|v| v["type"] == "assistant")?;
+    let effort = last["effort"].as_str().filter(|s| !s.trim().is_empty())?;
+    reply["reported_effort"] = json!(effort);
+    Some(())
+}
+
 pub(crate) fn on_this_pc(
     frame: &V,
     stop: &AtomicBool,
@@ -1115,10 +1157,19 @@ pub(crate) fn on_this_pc(
         Ok(_) => bail!("{who} exited {exit}. {}", explain(&errors)),
     };
     if who == "codex"
-        && let Some(home) = env::var_os("CODEX_SQLITE_HOME").or_else(|| env::var_os("CODEX_HOME"))
-            .map(PathBuf::from).or_else(|| env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
-                .map(|dir| PathBuf::from(dir).join(".codex"))) {
+        && let Some(home) = env::var_os("CODEX_SQLITE_HOME")
+            .or_else(|| env::var_os("CODEX_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|dir| dir.join(".codex")))
+    {
         codex_identity(&home.join("state_5.sqlite"), started, &mut parsed);
+    }
+    if who == "opus"
+        && let Some(home) = env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|dir| dir.join(".claude")))
+    {
+        claude_identity(&home.join("projects"), started, &mut parsed);
     }
     if let Some(path) = &handoff {
         take_team_handoff(path, key, &mut parsed)?;
