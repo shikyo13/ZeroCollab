@@ -391,6 +391,19 @@ fn costs() {
 }
 
 #[test]
+fn quoted_receipt_does_not_create_a_team_run() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Workspace::open(&root.path().join("review.zcwork")).unwrap();
+    let id = change(&mut db, json!({"action":"create","owner":"team","title":"Read the example"}));
+    change(&mut db, json!({"action":"update","task_id":id,"status":"working"}));
+    change(&mut db, json!({"action":"submit","task_id":id,"reviewer":"user","update":"Example\nReceipt 001"}));
+    let digest = db.snapshot().unwrap()["tasks"][0]["submitted"].clone();
+    change(&mut db, json!({"action":"approve","task_id":id,"reviewer":"user","digest":digest,"update":"Verified"}));
+    change(&mut db, json!({"action":"update","task_id":id,"status":"done"}));
+    assert_eq!(db.snapshot().unwrap()["tasks"][0]["status"], "done");
+}
+
+#[test]
 fn altered_history_cannot_be_approved_or_closed() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("review.zcwork");

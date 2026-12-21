@@ -234,8 +234,16 @@ impl Workspace {
                         submission_matches(submitted.as_deref(), Some(&body)),
                         "The original evidence is missing or changed"
                     );
-                    if (actor == "team" || (owner == "team" && body.contains("\nReceipt ")))
-                        && kind != "revise"
+                    // Team submissions follow a handoff in the same transaction.
+                    // Quoted receipt text is ordinary evidence.
+                    if kind != "revise"
+                        && (actor == "team"
+                            || (owner == "team"
+                                && tx.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM history WHERE task=?1 AND id=?2 AND kind='handoff')",
+                                    params![id, submission - 1],
+                                    |r| r.get::<_, bool>(0),
+                                )?))
                     {
                         team::verify(tx, &id, submission, &body)
                             .context("Team evidence is incomplete or changed. Request changes.")?;

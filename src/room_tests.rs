@@ -2958,7 +2958,7 @@ fn signed_in_agent_tools() -> Result<()> {
     eprintln!("Evidence {}", path.display());
     let mut room = Room::open(path.join("Studio"), true)?;
     let mut settings = config(&room.data.db)?;
-    settings["agents"]["opus"]["model"] = json!("opus");
+    settings["agents"]["opus"]["model"] = json!(providers::model("opus")?);
     save(&room.data.db, &settings)?;
     let project = path.join("Work");
     fs::create_dir(&project)?;
@@ -4262,5 +4262,84 @@ fn peer_followups_resolve_as_one_transaction() -> Result<()> {
         resolve(json!([a, b]))?["results"].as_array().unwrap().len(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn card_moves_record_approval_and_working_never_pauses_the_goal() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().to_str().unwrap();
+    let id = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Measure the control"}),
+    )?;
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":id,"status":"working"}),
+    )?;
+    send(
+        &mut room,
+        json!({"action":"submit","task_id":id,"reviewer":"user","update":"Raw table attached"}),
+    )?;
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":id,"status":"done"}),
+    )?;
+    let (status, submitted, approved): (String, Option<String>, Option<String>) =
+        room.data.db.query_row(
+            "SELECT status,submitted,approved FROM work WHERE id=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    assert_eq!(status, "done");
+    assert!(submitted.is_some());
+    assert_eq!(approved, submitted);
+    let goal = start_project(&mut room, folder, "Replicate the result", 0)?;
+    control(&mut room, "move_card", json!({"task_id":goal,"status":"blocked"}))?;
+    assert_eq!(config(&room.data.db)?["goal"]["status"], "blocked");
+    control(
+        &mut room,
+        "move_card",
+        json!({"task_id":goal,"status":"working"}),
+    )?;
+    assert_eq!(config(&room.data.db)?["goal"]["status"], "active");
+    let status: String =
+        room.data
+            .db
+            .query_row("SELECT status FROM work WHERE id=?1", [&goal], |r| r.get(0))?;
+    assert_eq!(status, "working");
+    let pending: String = room.data.db.query_row(
+        "SELECT state FROM jobs WHERE task=?1", [&goal], |r| r.get(0),
+    )?;
+    assert_eq!(pending, "queued");
+    Ok(())
+}
+
+#[test]
+fn board_approval_rechecks_evidence_and_never_signs_for_a_peer() -> Result<()> {
+    for reviewer in ["user", "gemini"] {
+        let (_dir, mut room) = home();
+        let id = ready(&mut room, "opus");
+        control(&mut room, "move_card", json!({"task_id":id,"status":"working"}))?;
+        send(&mut room, json!({"action":"submit","task_id":id,"reviewer":reviewer,"update":"Trial A"}))?;
+        if reviewer == "user" {
+            room.data.db.execute(
+                "UPDATE history SET body='Trial B' WHERE task=?1 AND kind='submit'", [&id],
+            )?;
+        }
+        let moved = control(&mut room, "move_card", json!({"task_id":id,"status":"done"}));
+        let t = &room.data.snapshot()?["tasks"][0];
+        assert!(t["approved"].is_null());
+        if reviewer == "user" {
+            assert!(moved.unwrap_err().to_string().contains("original evidence"));
+            assert_eq!(t["status"], "review");
+        } else {
+            moved?;
+            assert_eq!(t["status"], "done");
+            assert_eq!(t["reviewer"], "gemini");
+        }
+    }
     Ok(())
 }

@@ -115,6 +115,30 @@ pub(crate) fn local_prompt(frame: &V) -> Result<&str> {
     Ok(prompt)
 }
 
+// A server may explicitly reject function calling. An error message
+// mentioning tools (for example a schema error) cannot turn them off.
+fn tools_unsupported(body: &[u8]) -> bool {
+    let Ok(response) = serde_json::from_slice::<V>(body) else {
+        return false;
+    };
+    let error = &response["error"];
+    match error["code"].as_str().or_else(|| error["type"].as_str()) {
+        Some("unsupported_tools" | "tools_not_supported") => true,
+        Some("unsupported_parameter" | "unknown_parameter" | "unrecognized_request_argument") => {
+            error["param"] == "tools"
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn tool_negotiation_does_not_use_error_prose() {
+    assert!(!tools_unsupported(br#"{"error":{"message":"tool schema error","param":"tools"}}"#));
+    assert!(!tools_unsupported(br#"{"error":{"code":"unsupported_parameter","param":"temperature","message":"tools"}}"#));
+    assert!(tools_unsupported(br#"{"error":{"code":"unsupported_parameter","param":"tools"}}"#));
+    assert!(tools_unsupported(br#"{"error":{"code":"tools_not_supported"}}"#));
+}
+
 // Tool calls execute under the same user and in the selected folder as signed-in clients.
 pub fn local_chat(frame: &V) -> Result<V> {
     let t = Instant::now();
@@ -170,9 +194,8 @@ pub fn local_chat(frame: &V) -> Result<V> {
         if matches!(http, 400 | 422)
             && used.is_empty()
             && supports_tools
-            && String::from_utf8_lossy(&bytes)
-                .to_lowercase()
-                .contains("tool")
+            && messages.len() == 1
+            && tools_unsupported(&bytes)
         {
             supports_tools = false;
             println!(

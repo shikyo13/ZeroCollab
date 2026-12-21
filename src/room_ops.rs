@@ -397,7 +397,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         files::load(db, id)?.is_none(),
                         "Use the file review to manage this change"
                     );
-                    if matches!(desired, "done" | "blocked" | "review") {
+                    if desired == "done"
+                        || (c["goal"]["id"] != id && matches!(desired, "blocked" | "review"))
+                    {
                         cancel_pending(db, id)?;
                         db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
                     }
@@ -405,23 +407,52 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         db.execute("DELETE FROM archived_cards WHERE task=?1", [id])?;
                     }
                     if current == "review" && desired == "done" {
-                        db.execute("UPDATE work SET status='done',updated=unixepoch('subsec'),changed=?2 WHERE id=?1",params![id,revision(db)?+1])?;
+                        let (evidence, reviewer, approval): (Option<String>, Option<String>, Option<String>) =
+                            db.query_row(
+                                "SELECT submitted,reviewer,approved FROM work WHERE id=?1",
+                                [id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )?;
+                        // The owner can approve work addressed to them. A status
+                        // move cannot impersonate another reviewer.
+                        if let Some(digest) = evidence.as_deref()
+                            && (reviewer.as_deref() == Some("user") || approval == evidence)
+                        {
+                            if approval != evidence {
+                                Workspace::apply_in(
+                                    db,
+                                    revision(db)?,
+                                    &json!({"action":"approve","task_id":id,"reviewer":"user",
+                                        "digest":digest,"update":"Approved by moving to Done"}),
+                                )?;
+                            }
+                            Workspace::apply_in(
+                                db,
+                                revision(db)?,
+                                &json!({"action":"update","task_id":id,"status":"done"}),
+                            )?;
+                        } else {
+                            db.execute("UPDATE work SET status='done',updated=unixepoch('subsec'),changed=?2 WHERE id=?1",params![id,revision(db)?+1])?;
+                        }
                     } else {
                         db.execute("UPDATE work SET status=?2,submitted=NULL,reviewer=NULL,approved=NULL,updated=unixepoch('subsec'),changed=?3 WHERE id=?1",params![id,desired,revision(db)?+1])?;
                     }
                     if c["goal"]["id"] == id {
-                        goal_tree(
-                            db,
-                            c,
-                            id,
-                            if desired == "done" {
-                                "complete"
-                            } else {
-                                "pause"
-                            },
-                        )?;
+                        // Working means work on the goal goes ahead; it never pauses it.
+                        let action = match desired {
+                            "done" => "complete",
+                            "working" => "resume",
+                            _ => "pause",
+                        };
+                        goal_tree(db, c, id, action)?;
+                        if action == "resume" {
+                            db.execute("UPDATE jobs SET state='queued',due=unixepoch() WHERE task=?1 AND state='blocked'",[id])?;
+                            // Resuming reopens paused cards in the tree; the goal card stays where it was put.
+                            db.execute("UPDATE work SET status='working' WHERE id=?1", [id])?;
+                        }
                         c["goal"]["status"] = json!(match desired {
                             "done" => "complete",
+                            "working" => "active",
                             "review" => "review",
                             "blocked" => "blocked",
                             _ => "paused",
