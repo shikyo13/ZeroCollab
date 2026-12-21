@@ -1402,8 +1402,24 @@ fn system_reduced_motion() -> bool {
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        flush_hidden_uploads(ctx, frame);
         self.draw(ctx)
+    }
+}
+
+// A minimized window has no surface to draw to, so egui-wgpu writes each
+// frame's textures and vertices to the GPU queue and then skips the submit.
+// Closing a busy room minimizes it while agents keep working and Live keeps
+// animating, so those writes would pile up by gigabytes. Submitting nothing
+// flushes them each frame without stopping the room's work.
+fn flush_hidden_uploads(ctx: &egui::Context, frame: &eframe::Frame) {
+    if ctx.input(|i| i.viewport().minimized) == Some(true)
+        && let Some(render) = frame.wgpu_render_state()
+    {
+        render
+            .queue
+            .submit(std::iter::empty::<eframe::wgpu::CommandBuffer>());
     }
 }
 
