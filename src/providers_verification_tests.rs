@@ -82,10 +82,12 @@ const REAL_10_HANDOFF: &[&str] = &[
 
 #[test]
 fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
+    // The effort variable is the client's own setting. A blank profile keeps
+    // it; an explicit profile effort replaces it in the provider command.
+    const EFFORT: &str = "CLAUDE_CODE_EFFORT_LEVEL";
     let required_removed = [
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        "CLAUDE_CODE_EFFORT_LEVEL",
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
         "MAX_THINKING_TOKENS",
@@ -109,6 +111,7 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
             "inherit_tools failed to explicitly env_remove {key}"
         );
     }
+    assert_eq!(direct.get(EFFORT), None, "inherit_tools overrode the client's effort");
 
     // Verify every CLI provider command invokes inherit_tools as well.
     for (who, requested, level) in [
@@ -134,9 +137,9 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
                 )
             })
             .collect();
-        for key in required_removed {
+        for key in required_removed.iter().chain([&EFFORT]) {
             assert_eq!(
-                envs.get(key),
+                envs.get(*key),
                 Some(&None),
                 "{who} command failed to scrub {key}"
             );
@@ -161,8 +164,8 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !text.contains("MAX=1") && !text.contains("EFFORT=low"),
-        "scrubbed override leaked into child process: {text}"
+        !text.contains("MAX=1") && text.contains("EFFORT=low"),
+        "scrubbed override leaked or client effort was lost: {text}"
     );
     Ok(())
 }

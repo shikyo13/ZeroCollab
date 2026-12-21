@@ -2865,8 +2865,9 @@ fn project_tools_use_the_live_queue_and_the_actual_actor() -> Result<()> {
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(out.len(), 5);
     let advertised = out[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(advertised.len(), 15);
+    assert_eq!(advertised.len(), 16);
     assert!(advertised.iter().any(|tool| tool["name"] == "room_turn"));
+    assert!(advertised.iter().any(|tool| tool["name"] == "room_browser"));
     for response in &out[2..] {
         assert_eq!(response["result"]["isError"], false, "{response}");
     }
