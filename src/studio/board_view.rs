@@ -1,6 +1,9 @@
 use super::*;
 use crate::board::{Card, LANES, TITLES};
 
+// A deletion has no destination column but shares the same Undo notice.
+const DELETE_CARD: usize = LANES.len();
+
 fn approves_on_move(c: &Card, lane: usize) -> bool {
     lane == 4 && c.lane == 3 && c.data["reviewer"] == "user"
         && c.data["submitted"].is_string() && c.data["approved"] != c.data["submitted"]
@@ -1229,8 +1232,12 @@ impl Studio {
     /// once the room confirms it. Goal moves reach the whole goal tree, so
     /// they are changed back from the goal bar instead.
     fn move_card(&mut self, c: &Card, lane: usize) {
-        self.control("move_card", "", json!({"task_id":c.id(),"status":LANES[lane]}));
-        self.motion.undo = (self.runtime["goal"]["id"] != c.id()).then(|| {
+        if lane == DELETE_CARD {
+            self.control("delete_card", "", json!({"task_id":c.id()}));
+        } else {
+            self.control("move_card", "", json!({"task_id":c.id(),"status":LANES[lane]}));
+        }
+        self.motion.undo = (lane == DELETE_CARD || self.runtime["goal"]["id"] != c.id()).then(|| {
             super::board_motion::MoveUndo {
                 task: c.id().to_owned(),
                 title: field(&c.data, "title").to_owned(),
@@ -1253,7 +1260,11 @@ impl Studio {
             return;
         }
         let area = ui.max_rect();
-        let text = format!("Moved “{}” to {}", u.title, TITLES[u.to]);
+        let text = if u.to == DELETE_CARD {
+            format!("Deleted “{}”", u.title)
+        } else {
+            format!("Moved “{}” to {}", u.title, TITLES[u.to])
+        };
         let task = u.task.clone();
         let mut undo = false;
         let shown = egui::Area::new(egui::Id::new("board-undo"))
@@ -1439,6 +1450,9 @@ ui.label("Paired Rust lab");
             }
             if self.native && !active_team && t["edit"].is_null() && self.note.is_empty() && t["job"]["state"]!="running"{
                 ui.horizontal_wrapped(|ui|{
+                    if ui.button("Delete").clicked(){
+                        self.move_card(&c, DELETE_CARD);
+                    }
                     if c.lane==4{
                         if ui.button("Reopen").clicked(){self.move_card(&c,0);}
                         if ui.button("Archive").clicked(){self.control("archive_card","",json!({"task_id":c.id()}));}

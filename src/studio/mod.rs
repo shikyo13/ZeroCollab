@@ -869,12 +869,12 @@ impl Studio {
                         self.scroll_to_end = true;
                     }
                     "steer_task" => self.note.clear(),
-                    "move_card" => {
+                    "move_card" | "delete_card" => {
                         if let Some(u) = self.motion.undo.as_mut() {
                             u.confirmed = true;
                         }
                     }
-                    "undo_move" => self.receipt = "Move undone".into(),
+                    "undo_move" => self.receipt = "Undone".into(),
                     "skill" => self.desk.skill_source.clear(),
                     "lead" => self.admin.lead_dirty = false,
                     "project_add" => {

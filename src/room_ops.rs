@@ -238,11 +238,45 @@ fn goal_tree(db: &Connection, c: &V, root: &str, action: &str) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn existing_card(db: &Connection, id: &str) -> Result<()> {
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM deleted_cards WHERE task=?1)", [id], |r| r.get::<_, bool>(0))?, "Card was deleted");
+    Ok(())
+}
+
+// Issued reviews, chat and completed replies are durable history. Remove
+// the live assignment and its links without deleting those records.
+fn delete_card(db: &Connection, c: &mut V, id: &str, mut undo: V) -> Result<()> {
+    let links: String = db.query_row(
+        "SELECT json_group_array(json_array(task,dependency)) FROM edge WHERE task=?1 OR dependency=?1",
+        [id], |r| r.get(0),
+    )?;
+    undo["edges"] = serde_json::from_str(&links)?;
+    undo["owner"] = json!(db.query_row("SELECT owner FROM work WHERE id=?1", [id], |r| r.get::<_, String>(0))?);
+    if c["goal"]["id"] == id {
+        undo["goal"] = c["goal"].take();
+    }
+    db.execute("INSERT INTO deleted_cards(task) VALUES(?1)", [id])?;
+    cancel_pending(db, id)?;
+    db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
+    db.execute("DELETE FROM edge WHERE task=?1 OR dependency=?1", [id])?;
+    db.execute("DELETE FROM archived_cards WHERE task=?1", [id])?;
+    db.execute("UPDATE work SET status='blocked',owner='' WHERE id=?1", [id])?;
+    activity(db, id, "user", "delete_card", "Card deleted")?;
+    undo["changed"] = json!(revision(db)?);
+    undo["moved_to"] = json!("deleted");
+    c["undo_move"] = undo;
+    Ok(())
+}
+
 pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
     files::guard(db, cmd)?;
     let mut op = cmd.clone();
     let a = text(cmd, "action");
     let id = text(cmd, "task_id");
+    existing_card(db, id)?;
+    for dependency in cmd["depends_on"].as_array().into_iter().flatten().filter_map(V::as_str) {
+        existing_card(db, dependency)?;
+    }
     ensure!(a != "accept", "The recipient must accept this delegation");
     if let Some(stamp) = cmd["edited_at"].as_f64() {
         ensure!(
@@ -366,7 +400,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             ensure!(db.execute("UPDATE jobs SET state='interrupted',token='',info=json_set(info,'$.reason','Paused by user','$.manual_pause',1) WHERE task=?1 AND state IN ('running','queued')",[id])?==1,"No active turn");
             db.execute("UPDATE work SET status='blocked' WHERE id=?1", [id])?;
         }
-        "move_card" | "archive_card" | "restore_card" => {
+        "move_card" | "delete_card" | "archive_card" | "restore_card" => {
             let current: String = db
                 .query_row("SELECT status FROM work WHERE id=?1", [id], |r| r.get(0))
                 .optional()?
@@ -385,7 +419,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     // Moving a card never grants file approval or publishes work.
                     let desired = text(b, "status");
                     ensure!(
-                        matches!(desired, "open" | "working" | "blocked" | "review" | "done"),
+                        op == "delete_card" || matches!(desired, "open" | "working" | "blocked" | "review" | "done"),
                         "Unknown column"
                     );
                     ensure!(
@@ -395,7 +429,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     // Everything this move can change on the task, so Undo can
                     // put it back exactly. Goal moves reach the whole goal tree
                     // and are changed back from the goal bar instead.
-                    let undo = if c["goal"]["id"] == id {
+                    let undo = if c["goal"]["id"] == id && op != "delete_card" {
                         V::Null
                     } else {
                         db.query_row(
@@ -409,6 +443,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         )
                         .map(|s| serde_json::from_str::<V>(&s))??
                     };
+                    if op == "delete_card" {
+                        return delete_card(db, c, id, undo);
+                    }
                     if desired == "done"
                         || (c["goal"]["id"] != id && matches!(desired, "blocked" | "review"))
                     {
@@ -503,6 +540,21 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             );
             ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND state='running' UNION ALL SELECT 1 FROM claims WHERE task=?1)",[id],|r|r.get::<_,bool>(0))?,"Pause the running turn first");
             let status = text(&u, "status");
+            if u["moved_to"] == "deleted" {
+                db.execute("DELETE FROM deleted_cards WHERE task=?1", [id])?;
+                db.execute("UPDATE work SET owner=?2 WHERE id=?1", params![id, text(&u, "owner")])?;
+                db.execute("INSERT INTO edge SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1)", [u["edges"].to_string()])?;
+                if u["goal"].is_object() {
+                    ensure!(c["goal"].is_null(), "Another goal has started");
+                    c["goal"] = u["goal"].clone();
+                }
+                for link in u["edges"].as_array().into_iter().flatten() {
+                    if let Some(task) = link[0].as_str().filter(|task| *task != id) {
+                        existing_card(db, task)?;
+                        check_dependencies(db, task)?;
+                    }
+                }
+            }
             db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5 WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str()])?;
             db.execute("DELETE FROM jobs WHERE task=?1 AND state!='running'", [id])?;
             let j = &u["job"];

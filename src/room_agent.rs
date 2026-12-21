@@ -849,7 +849,7 @@ fn attachment_id(source: &str) -> Result<i64> {
 pub fn journal_sql(kind: &str) -> Result<&'static str> {
     Ok(match kind {
         "tasks" => {
-            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch)"
+            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)"
         }
         "history" => {
             "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
@@ -894,7 +894,7 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             }
             "tasks" => view::rows(
                 db,
-                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
+                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)",
             )?,
             "messages" | "posts" => view::rows(
                 db,

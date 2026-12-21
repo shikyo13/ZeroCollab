@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS pending_replies(token TEXT PRIMARY KEY REFERENCES att
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES attempts(token), label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS events_by_turn ON tool_events(token,id);
 CREATE TABLE IF NOT EXISTS archived_cards(task TEXT PRIMARY KEY REFERENCES work(id), archived REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS deleted_cards(task TEXT PRIMARY KEY REFERENCES work(id), deleted REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE TABLE IF NOT EXISTS subtasks(parent TEXT REFERENCES work(id),child TEXT PRIMARY KEY REFERENCES work(id));
 CREATE INDEX IF NOT EXISTS children_by_parent ON subtasks(parent);
 DROP INDEX IF EXISTS active_owner;
@@ -557,6 +558,9 @@ impl Room {
                     )?,
                     "Use Draft task on the message before assigning work"
                 );
+                if op != "undo_move" {
+                    ops::existing_card(&tx, key)?;
+                }
             }
         }
         let mut c = config(&tx)?;

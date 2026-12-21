@@ -2435,6 +2435,28 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
 }
 
 #[test]
+fn deleted_card_leaves_the_queue_and_undo_restores_its_dependencies() -> Result<()> {
+    let (dir, mut room) = home();
+    let first = ready(&mut room, "opus");
+    let second = send(&mut room, json!({"action":"create","title":"Check results","owner":"gemini","depends_on":[first]}))?;
+    control(&mut room, "delete_card", json!({"task_id":first}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let board = room.data.room_snapshot()?;
+    assert_eq!(board["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(board["tasks"][0]["id"], second);
+    assert_eq!(board["tasks"][0]["depends_on"], json!([]));
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM jobs WHERE task=?1", [&first], |r|r.get::<_,i64>(0))?,0);
+    control(&mut room, "undo_move", json!({"task_id":first}))?;
+    let restored = room.data.room_snapshot()?;
+    let tasks = restored["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.iter().find(|t| t["id"]==second).unwrap()["depends_on"], json!([first]));
+    assert_eq!(tasks.iter().find(|t| t["id"]==first).unwrap()["owner"], "opus");
+    Ok(())
+}
+
+#[test]
 fn owner_can_close_archive_and_reopen_without_approving_or_replaying() -> Result<()> {
     let (dir, mut room) = home();
     let id = ready(&mut room, "gemini");
