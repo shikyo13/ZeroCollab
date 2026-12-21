@@ -960,9 +960,12 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             if info["folder"].is_string() {
                 info["unavailable"] = json!([]);
                 info["repair"] = json!(false);
-                info["recovery"] = json!(
-                    "Inspect current files and existing jobs before continuing. Do not repeat completed work."
-                );
+                // Keep an interrupted turn's list of recorded actions.
+                if info["recovery"].is_null() {
+                    info["recovery"] = json!(
+                        "Inspect current files and existing jobs before continuing. Do not repeat completed work."
+                    );
+                }
             }
             if c["goal"]["id"] == id && matches!(text(&c["goal"], "status"), "blocked" | "paused") {
                 c["goal"]["status"] = json!("active");

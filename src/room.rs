@@ -285,6 +285,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
             )?;
         }
     }
+    scheduler::note_unfinished(&tx, "")?;
     let stale = tx.execute(
         "UPDATE jobs SET state='interrupted',token='' WHERE state='running'",
         [],
