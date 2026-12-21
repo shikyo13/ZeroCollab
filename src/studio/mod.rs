@@ -1,6 +1,7 @@
 mod activity;
 mod board_motion;
 mod board_view;
+mod comic;
 mod crew;
 mod dashboard;
 mod design;

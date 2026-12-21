@@ -1,0 +1,503 @@
+//! Comic-book drawing pieces: inked panels, halftone tone, speed lines,
+//! speech balloons, caption boxes, starbursts, sound-effect lettering,
+//! rubber stamps and hard-shadow buttons. Measurements follow the comic
+//! demo the look was chosen from, in points.
+#![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
+use super::{design::rgb, *};
+use egui::{
+    Align2, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, TextureHandle, Ui, emath::Rot2, epaint::TextShape, pos2, text::LayoutJob, vec2,
+};
+use std::f32::consts::TAU;
+
+/// Font family for titles, buttons and sound effects (Bangers).
+const LETTERING: &str = "Lettering";
+/// Font family for balloons and captions (Patrick Hand).
+const HAND: &str = "Hand";
+/// Bundled faces, both under the SIL Open Font License 1.1; the licences sit
+/// beside the font files.
+const FACES: [(&str, &str, &[u8]); 2] = [
+    (
+        "bangers",
+        LETTERING,
+        include_bytes!("fonts/Bangers-Regular.ttf"),
+    ),
+    (
+        "patrick-hand",
+        HAND,
+        include_bytes!("fonts/PatrickHand-Regular.ttf"),
+    ),
+];
+
+/// Border of a comic panel.
+const PANEL_INK: f32 = 3.5;
+/// Border of balloons, captions and buttons.
+const LINE_INK: f32 = 3.;
+/// Thin same-colour edge that anti-aliases filled star shapes.
+const SOFT_EDGE: f32 = 1.;
+/// Shaded rim around a printed page.
+const PAGE_EDGE: f32 = 1.;
+/// Border of a rubber stamp.
+const STAMP_INK: f32 = 2.5;
+/// Distance between halftone dot centres.
+const DOT_PITCH: f32 = 7.;
+/// Solid radius of a halftone dot, and the soft edge outside it.
+const DOT_RADIUS: f32 = 1.15;
+const DOT_EDGE: f32 = 0.45;
+/// Opacity of halftone ink over a panel (16%).
+pub const TONE: u8 = 41;
+/// Speed lines: one ray this wide every `RAY_STEP`, in degrees.
+const RAY_WIDTH: f32 = 4.;
+const RAY_STEP: f32 = 11.;
+/// Corner radius of speech balloons.
+const BALLOON_ROUND: f32 = 26.;
+/// Room between a balloon's border and its words.
+const BALLOON_PAD: Vec2 = vec2(16., 10.);
+/// Room between a caption's border and its words.
+const CAPTION_PAD: Vec2 = vec2(10., 4.);
+/// Offset of the hard drop shadow under buttons and bursts.
+const HARD_SHADOW: f32 = 4.;
+/// Corner radius of buttons.
+const BUTTON_ROUND: f32 = 8.;
+/// Room between a button's border and its lettering.
+const BUTTON_PAD: Vec2 = vec2(18., 10.);
+/// Opacity of a button that cannot be pressed.
+const DISABLED: f32 = 0.45;
+/// Tilt of sound-effect lettering and stamps, radians (-8 and -10 degrees).
+pub const SFX_TILT: f32 = -0.14;
+pub const STAMP_TILT: f32 = -0.175;
+/// Starburst outline as fractions of its box, clockwise from the top point.
+const BURST: [(f32, f32); 22] = [
+    (0.50, 0.00),
+    (0.59, 0.18),
+    (0.79, 0.06),
+    (0.76, 0.28),
+    (0.99, 0.25),
+    (0.84, 0.44),
+    (1.00, 0.58),
+    (0.80, 0.64),
+    (0.90, 0.86),
+    (0.67, 0.78),
+    (0.58, 1.00),
+    (0.47, 0.81),
+    (0.29, 0.96),
+    (0.30, 0.74),
+    (0.06, 0.82),
+    (0.17, 0.62),
+    (0.00, 0.48),
+    (0.19, 0.38),
+    (0.04, 0.17),
+    (0.28, 0.22),
+    (0.32, 0.02),
+    (0.43, 0.19),
+];
+
+/// Registers the comic families after the body faces, so glyphs the comic
+/// faces lack (the minus sign, symbols) fall back to the body font.
+pub fn add_fonts(defs: &mut egui::FontDefinitions) {
+    let fallback = defs.families[&FontFamily::Proportional].clone();
+    for (name, family, data) in FACES {
+        defs.font_data
+            .insert(name.into(), egui::FontData::from_static(data).into());
+        let mut list = vec![name.to_owned()];
+        list.extend(fallback.iter().cloned());
+        defs.families.insert(FontFamily::Name(family.into()), list);
+    }
+}
+pub fn lettering(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(LETTERING.into()))
+}
+pub fn hand(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(HAND.into()))
+}
+/// Lettering with the tracking comic titles use, `spacing` in ems.
+pub fn lettered(text: &str, size: f32, color: C, spacing: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        text,
+        0.,
+        egui::TextFormat {
+            font_id: lettering(size),
+            color,
+            extra_letter_spacing: size * spacing,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// The printed page and the app chrome around it.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    /// Paper the comic is printed on, and its shaded edge and page curl.
+    pub paper: C,
+    pub paper_edge: C,
+    /// Line art and lettering.
+    pub ink: C,
+    /// Inside of speech balloons.
+    pub balloon: C,
+    /// Primary colours of the page: buttons, bursts, stamps.
+    pub yellow: C,
+    pub caption: C,
+    pub red: C,
+    pub blue: C,
+    pub green: C,
+    /// Hard shadows under buttons.
+    pub shadow: C,
+    /// Chrome around the page: ground, sidebar, raised controls, dividing line.
+    pub ground: C,
+    pub side: C,
+    pub raised: C,
+    pub edge: C,
+    /// Text on the chrome.
+    pub chrome_ink: C,
+    pub chrome_quiet: C,
+}
+impl Palette {
+    pub fn new(light: bool) -> Self {
+        let [ground, side, raised, edge, chrome_ink, chrome_quiet] = if light {
+            [0xd8cfba, 0xefe8d6, 0xe2d8c1, 0xbfb398, 0x16130f, 0x5b5344]
+        } else {
+            [0x151a24, 0x1d2431, 0x283143, 0x0c1017, 0xeef1f7, 0x9aa4b8]
+        }
+        .map(rgb);
+        Self {
+            paper: rgb(0xfbf5e6),
+            paper_edge: rgb(0xe6dcc3),
+            ink: rgb(0x16130f),
+            balloon: rgb(0xfffdf7),
+            yellow: rgb(0xffd23f),
+            caption: rgb(0xffe680),
+            red: rgb(0xe8432e),
+            blue: rgb(0x2e7bd6),
+            green: rgb(0x2fae5b),
+            shadow: C::BLACK,
+            ground,
+            side,
+            raised,
+            edge,
+            chrome_ink,
+            chrome_quiet,
+        }
+    }
+}
+
+/// A panel: fill, contents clipped to the frame, then the inked border on top.
+pub fn panel(g: &Painter, r: Rect, fill: C, p: &Palette, inside: impl FnOnce(&Painter)) {
+    g.rect_filled(r, 0., fill);
+    inside(&g.with_clip_rect(r.intersect(g.clip_rect())));
+    g.rect_stroke(r, 0., Stroke::new(PANEL_INK, p.ink), StrokeKind::Inside);
+}
+
+/// One halftone cell drawn at the display's pixel density, cached per density.
+fn dot_tile(ctx: &egui::Context) -> egui::TextureId {
+    let density = ctx.pixels_per_point();
+    let key = egui::Id::new("comic-halftone");
+    if let Some((made_for, tex)) = ctx.data(|d| d.get_temp::<(f32, TextureHandle)>(key))
+        && made_for == density
+    {
+        return tex.id();
+    }
+    let n = (DOT_PITCH * density).round().max(4.) as usize;
+    let per_point = n as f32 / DOT_PITCH;
+    let middle = n as f32 / 2.;
+    let mut cell = egui::ColorImage::filled([n, n], C::TRANSPARENT);
+    for y in 0..n {
+        for x in 0..n {
+            let d = (x as f32 + 0.5 - middle).hypot(y as f32 + 0.5 - middle) / per_point;
+            let cover = ((DOT_RADIUS + DOT_EDGE - d) / DOT_EDGE).clamp(0., 1.);
+            cell.pixels[y * n + x] = C::from_white_alpha((cover * 255.).round() as u8);
+        }
+    }
+    let tex = ctx.load_texture("comic-halftone", cell, egui::TextureOptions::LINEAR_REPEAT);
+    let id = tex.id();
+    ctx.data_mut(|d| d.insert_temp(key, (density, tex)));
+    id
+}
+/// Halftone dots over `r`, aligned to the screen so neighbouring panels match.
+/// `c` carries the opacity, usually `alpha(ink, TONE)`.
+pub fn halftone(g: &Painter, r: Rect, c: C) {
+    let uv = Rect::from_min_max(
+        (r.min.to_vec2() / DOT_PITCH).to_pos2(),
+        (r.max.to_vec2() / DOT_PITCH).to_pos2(),
+    );
+    g.image(dot_tile(g.ctx()), r, uv, c);
+}
+
+/// Rays from the centre of `r`, as behind an action panel.
+pub fn speed_lines(g: &Painter, r: Rect, c: C) {
+    let g = g.with_clip_rect(r.intersect(g.clip_rect()));
+    let at = r.center();
+    let reach = r.size().length();
+    let mut a = 0f32;
+    while a < 360. {
+        let ends = [a, a + RAY_WIDTH].map(|d| at + Vec2::angled(d.to_radians()) * reach);
+        g.add(Shape::convex_polygon(
+            vec![at, ends[0], ends[1]],
+            c,
+            Stroke::NONE,
+        ));
+        a += RAY_STEP;
+    }
+}
+
+/// Which way a balloon's tail points.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tail {
+    None,
+    /// Down, from near the left or right end of the bottom edge.
+    DownLeft,
+    DownRight,
+    /// Sideways, from near the top of the left or right edge.
+    Left,
+    Right,
+}
+/// A speech balloon around `r`, which already includes its padding.
+pub fn balloon_shape(g: &Painter, r: Rect, tail: Tail, p: &Palette) {
+    let round = BALLOON_ROUND.min(r.height() / 2.);
+    g.rect(
+        r,
+        round,
+        p.balloon,
+        Stroke::new(LINE_INK, p.ink),
+        StrokeKind::Inside,
+    );
+    // An ink wedge from inside the border outwards, then a balloon-coloured
+    // wedge over the border so the tail opens into the balloon.
+    let inner = r.shrink(LINE_INK);
+    let wedges: Option<([Pos2; 3], [Pos2; 3])> = match tail {
+        Tail::None => None,
+        Tail::DownLeft | Tail::DownRight => {
+            let flip = if tail == Tail::DownLeft { 1. } else { -1. };
+            let x = if tail == Tail::DownLeft {
+                inner.left() + 26.
+            } else {
+                inner.right() - 26.
+            };
+            let y = inner.bottom();
+            Some((
+                [pos2(x, y), pos2(x + 16. * flip, y), pos2(x, y + 21.)],
+                [
+                    pos2(x + 3.5 * flip, y - 0.5),
+                    pos2(x + 13.5 * flip, y - 0.5),
+                    pos2(x + 3.5 * flip, y + 14.),
+                ],
+            ))
+        }
+        Tail::Left | Tail::Right => {
+            let flip = if tail == Tail::Left { 1. } else { -1. };
+            let x = if tail == Tail::Left {
+                inner.left()
+            } else {
+                inner.right()
+            };
+            let y = inner.top() + 16.;
+            Some((
+                [pos2(x, y), pos2(x, y + 14.), pos2(x - 21. * flip, y)],
+                [
+                    pos2(x + 0.5 * flip, y + 3.5),
+                    pos2(x + 0.5 * flip, y + 12.5),
+                    pos2(x - 14. * flip, y + 3.5),
+                ],
+            ))
+        }
+    };
+    if let Some((ink, paper)) = wedges {
+        g.add(Shape::convex_polygon(ink.to_vec(), p.ink, Stroke::NONE));
+        g.add(Shape::convex_polygon(
+            paper.to_vec(),
+            p.balloon,
+            Stroke::NONE,
+        ));
+    }
+}
+/// A balloon holding `text`, wrapped to `width`, with its top-left at `at`.
+/// Returns the balloon's outline without the tail.
+pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Palette) -> Rect {
+    let pad = BALLOON_PAD + Vec2::splat(LINE_INK);
+    let job = LayoutJob::simple(text.into(), hand(20.), p.ink, (width - pad.x * 2.).max(1.));
+    let words = g.layout_job(job);
+    let r = Rect::from_min_size(at, words.size() + pad * 2.);
+    balloon_shape(g, r, tail, p);
+    g.galley(r.min + pad, words, p.ink);
+    r
+}
+
+/// A narrator's caption box with its top-left at `at`. A tag caption is a
+/// short label in lettering on the brighter yellow.
+pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Palette) -> Rect {
+    let pad = CAPTION_PAD + Vec2::splat(LINE_INK);
+    let (job, fill) = if tag {
+        (lettered(text, 21., p.ink, 0.06), p.yellow)
+    } else {
+        (
+            LayoutJob::simple(text.into(), hand(19.), p.ink, (width - pad.x * 2.).max(1.)),
+            p.caption,
+        )
+    };
+    let words = g.layout_job(job);
+    let r = Rect::from_min_size(at, words.size() + pad * 2.);
+    g.rect(
+        r,
+        0.,
+        fill,
+        Stroke::new(LINE_INK, p.ink),
+        StrokeKind::Inside,
+    );
+    g.galley(r.min + pad, words, p.ink);
+    r
+}
+
+/// A filled star-shaped outline: a fan from its centre, edged with a thin
+/// stroke of the same colour so the outline is anti-aliased like other shapes.
+fn star(g: &Painter, centre: Pos2, outline: Vec<Pos2>, c: C) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(centre, c);
+    for &point in &outline {
+        mesh.colored_vertex(point, c);
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    g.add(mesh);
+    g.add(Shape::closed_line(outline, Stroke::new(SOFT_EDGE, c)));
+}
+/// A starburst filling `r`, with a hard ink shadow.
+pub fn burst(g: &Painter, r: Rect, fill: C, p: &Palette) {
+    for (offset, c) in [(Vec2::splat(HARD_SHADOW), p.ink), (Vec2::ZERO, fill)] {
+        let outline = BURST
+            .iter()
+            .map(|&(x, y)| r.lerp_inside(vec2(x, y)) + offset)
+            .collect();
+        star(g, r.center() + offset, outline, c);
+    }
+}
+
+/// Outlined sound-effect lettering ("MERGED!", "HANDOFF!") centred on `at`,
+/// tilted, with a hard shadow. Returns the upright bounds.
+pub fn sound_effect(g: &Painter, at: Pos2, text: &str, size: f32, fill: C, p: &Palette) -> Rect {
+    let words = g.layout_job(lettered(text, size, fill, 0.03));
+    let origin = at - words.size() / 2.;
+    // Outline and shadow scale with the lettering: 2.5 and 4 points at 64.
+    let outline = size * 2.5 / 64.;
+    let drop = Vec2::splat(size * 4. / 64.);
+    let place = |offset: Vec2, color: Option<C>| {
+        let mut s = TextShape::new(origin + offset, words.clone(), fill)
+            .with_angle_and_anchor(SFX_TILT, Align2::CENTER_CENTER);
+        if let Some(c) = color {
+            s = s.with_override_text_color(c);
+        }
+        g.add(s);
+    };
+    for base in [drop, Vec2::ZERO] {
+        for k in 0..12 {
+            place(
+                base + Vec2::angled(k as f32 * TAU / 12.) * outline,
+                Some(p.ink),
+            );
+        }
+    }
+    place(Vec2::ZERO, None);
+    Rect::from_min_size(origin, words.size())
+}
+
+/// A tilted rubber stamp ("DONE!", "READ ONLY") centred on `at`.
+pub fn stamp(g: &Painter, at: Pos2, text: &str, size: f32, c: C, tilt: f32) -> Rect {
+    let words = g.layout_job(lettered(text, size, c, 0.06));
+    let half = words.size() / 2. + vec2(5., 0.) + Vec2::splat(STAMP_INK);
+    let turn = Rot2::from_angle(tilt);
+    let corners = [
+        vec2(-half.x, -half.y),
+        vec2(half.x, -half.y),
+        vec2(half.x, half.y),
+        vec2(-half.x, half.y),
+    ]
+    .map(|v| at + turn * v)
+    .to_vec();
+    g.add(Shape::closed_line(corners, Stroke::new(STAMP_INK, c)));
+    let origin = at - words.size() / 2.;
+    g.add(TextShape::new(origin, words, c).with_angle_and_anchor(tilt, Align2::CENTER_CENTER));
+    Rect::from_center_size(at, half * 2.)
+}
+
+/// Colour of a hard-shadow button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pow {
+    Yellow,
+    Red,
+    Blue,
+    Plain,
+}
+/// A lettered button that sits on a hard shadow: it lifts on hover and is
+/// pressed down onto the shadow while held.
+pub fn pow(ui: &mut Ui, text: &str, kind: Pow, size: f32, p: &Palette) -> Response {
+    let (fill, ink) = match kind {
+        Pow::Yellow => (p.yellow, p.ink),
+        Pow::Red => (p.red, C::WHITE),
+        Pow::Blue => (p.blue, C::WHITE),
+        Pow::Plain => (p.balloon, p.ink),
+    };
+    let words = ui.painter().layout_job(lettered(text, size, ink, 0.05));
+    let pad = BUTTON_PAD + Vec2::splat(LINE_INK);
+    let face = words.size() + pad * 2.;
+    // One point of room above and left for the hover lift, and the shadow below.
+    let (r, res) = ui.allocate_exact_size(face + Vec2::splat(HARD_SHADOW + 2.), Sense::click());
+    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
+    if ui.is_rect_visible(r) {
+        let enabled = ui.is_enabled();
+        let (lift, drop) = if !enabled {
+            (0., HARD_SHADOW)
+        } else if res.is_pointer_button_down_on() {
+            (3., 1.)
+        } else if res.hovered() {
+            (-1., HARD_SHADOW + 1.)
+        } else {
+            (0., HARD_SHADOW)
+        };
+        let mut g = ui.painter().clone();
+        if !enabled {
+            g.multiply_opacity(DISABLED);
+        }
+        let body = Rect::from_min_size(r.min + Vec2::splat(1. + lift), face);
+        g.rect_filled(body.translate(Vec2::splat(drop)), BUTTON_ROUND, p.shadow);
+        g.rect(
+            body,
+            BUTTON_ROUND,
+            fill,
+            Stroke::new(LINE_INK, p.ink),
+            StrokeKind::Inside,
+        );
+        g.galley(body.center() - words.size() / 2., words, ink);
+    }
+    res
+}
+
+/// A printed page with a curled bottom-right corner showing the ground.
+pub fn page(g: &Painter, r: Rect, p: &Palette) {
+    const CURL: f32 = 58.;
+    g.rect(
+        r,
+        3.,
+        p.paper,
+        Stroke::new(PAGE_EDGE, p.paper_edge),
+        StrokeKind::Outside,
+    );
+    let corner = r.right_bottom();
+    let fold = [
+        corner - vec2(CURL, 0.),
+        corner - vec2(0., CURL),
+        corner - vec2(CURL, CURL) + vec2(6., 6.),
+    ];
+    g.add(Shape::convex_polygon(
+        vec![corner - vec2(CURL, 0.), corner, corner - vec2(0., CURL)],
+        p.ground,
+        Stroke::NONE,
+    ));
+    g.add(Shape::convex_polygon(
+        fold.to_vec(),
+        p.paper_edge,
+        Stroke::NONE,
+    ));
+}

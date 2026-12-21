@@ -313,6 +313,7 @@ pub fn fonts(ctx: &egui::Context) {
             }
         }
     }
+    super::comic::add_fonts(&mut defs);
     ctx.set_fonts(defs);
 }
 pub fn bold(size: f32) -> FontId {
