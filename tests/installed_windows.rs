@@ -125,16 +125,26 @@ impl Desktop {
         Ok(())
     }
     fn mouse_at(&self, el: &IUIAutomationElement) -> Result<()> {
+        let r = unsafe { el.CurrentBoundingRectangle() }.context("Element bounds")?;
+        self.click_point(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })
+    }
+    // Clicks a point given in client-area pixels, for controls without an accessible name.
+    fn click_client(&self, x: i32, y: i32) -> Result<()> {
+        let mut pos = POINT { x, y };
+        unsafe { ClientToScreen(self.hwnd, &mut pos) }
+            .ok()
+            .context("Client to screen")?;
+        self.click_point(pos)
+    }
+    fn click_point(&self, pos: POINT) -> Result<()> {
         self.check()?;
         unsafe {
-            let r = el.CurrentBoundingRectangle().context("Element bounds")?;
-            let pos = POINT {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            };
             ensure!(
                 GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd,
-                "Element at {},{} is not in the foreground app window",
+                "Point {},{} is not in the foreground app window",
                 pos.x,
                 pos.y
             );
@@ -400,15 +410,38 @@ impl Desktop {
         );
         Ok(())
     }
-    // One line per step from ZC_STEPS: click:Name, mouse:Name, toggle:Name,
-    // type:Field=Value, selectall, paste, find:Name, enter, wait:ms, capture:tag or dump.
+    // One line per step from ZC_STEPS: click:Name, clickp:Prefix, mouse:Name, at:x,y, toggle:Name,
+    // clickedit:N, type:Field=Value, selectall, paste, find:Name, enter, wait:ms,
+    // capture:tag or dump.
     fn steps(&self, script: &str) -> Result<()> {
         for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let (op, arg) = line.split_once(':').unwrap_or((line, ""));
             println!("step {op}");
             match op {
                 "click" => self.click(arg)?,
+                // Invokes the first enabled element whose name starts with the text.
+                "clickp" => {
+                    let el = self
+                        .rows()?
+                        .into_iter()
+                        .find(|row| {
+                            row.1.starts_with(arg)
+                                && unsafe { row.2.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())
+                        })
+                        .with_context(|| format!("Nothing starts with {arg:?}"))?
+                        .2;
+                    unsafe {
+                        el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
+                            .Invoke()?;
+                    }
+                    println!("invoked {arg}...");
+                }
                 "mouse" => self.click_with_mouse(arg)?,
+                "at" => {
+                    let (x, y) = arg.split_once(',').context("Use at:x,y")?;
+                    self.click_client(x.trim().parse()?, y.trim().parse()?)?;
+                    println!("clicked at {arg}");
+                }
                 "type" => {
                     let (field, value) = arg.split_once('=').context("Use type:Field=Value")?;
                     self.type_into(field, value)?
@@ -429,6 +462,18 @@ impl Desktop {
                 }
                 "selectall" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16))?,
                 "paste" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'V' as u16))?,
+                // Clicks the Nth text box counted from the top of the tree, for unlabeled fields.
+                "clickedit" => {
+                    let n: usize = arg.parse()?;
+                    let edits: Vec<_> = self
+                        .rows()?
+                        .into_iter()
+                        .filter(|row| row.0 == UIA_EditControlTypeId.0)
+                        .collect();
+                    let el = &edits.get(n).context("No such text box")?.2;
+                    self.mouse_at(el)?;
+                    println!("clicked text box {n}");
+                }
                 "enter" => {
                     self.check()?;
                     let keys = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -442,7 +487,10 @@ impl Desktop {
                         },
                     });
                     unsafe {
-                        ensure!(GetForegroundWindow() == self.hwnd, "Test window not foreground");
+                        ensure!(
+                            GetForegroundWindow() == self.hwnd,
+                            "Test window not foreground"
+                        );
                         ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 2);
                     }
                     println!("pressed enter");
@@ -475,7 +523,10 @@ impl Desktop {
             press(modifier, KEYEVENTF_KEYUP),
         ];
         unsafe {
-            ensure!(GetForegroundWindow() == self.hwnd, "Test window not foreground");
+            ensure!(
+                GetForegroundWindow() == self.hwnd,
+                "Test window not foreground"
+            );
             ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 4);
         }
         Ok(())
