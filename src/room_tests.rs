@@ -4204,6 +4204,39 @@ fn sessionless_project_uses_checkpoints_and_preserves_full_results() -> Result<(
 }
 
 #[test]
+fn moved_project_resumes_on_a_new_volume_only_for_the_selected_source() -> Result<()> {
+    let (dir, mut room) = home();
+    let original = dir.path().join("original");
+    std::fs::create_dir(&original)?;
+    let moved = match std::env::var_os("ZC_RELINK_TEMP") {
+        Some(root) => tempfile::tempdir_in(root)?,
+        None => tempfile::tempdir()?,
+    };
+    let task = start_project(&mut room, original.to_str().unwrap(), "Continue the audit", 0)?;
+    let before = files::checkout_plan(&room.data.db, original.to_str().unwrap(), "codex")?;
+    let team = LocalTeam::connect(&room, &json!({}))?;
+    team.remember(&room)?;
+    let destination = moved.path().to_str().unwrap();
+    // An unrelated link must never pick up the previous folder's work.
+    control(&mut room, "repository", json!({"path":destination}))?;
+    assert!(scheduler::claim_for(&mut room.data.db, 1, Some(destination))?.is_none());
+    assert!(control(&mut room, "repository", json!({"path":destination,"relocate_from":"unrelated"})).is_err());
+    control(&mut room, "repository", json!({"path":destination,"relocate_from":original}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let restored = LocalTeam::reconnect(&room)?.context("Lost the queue")?;
+    assert_eq!(restored.folder.as_deref(), Some(destination));
+    let after = files::checkout_plan(&room.data.db, destination, "codex")?;
+    assert_eq!(before["path"], after["path"]);
+    assert_eq!(before["branch"], after["branch"]);
+    let goal = &config(&room.data.db)?["goal"];
+    assert_eq!(goal["id"], task);
+    assert_eq!(goal["folder"], destination);
+    assert!(scheduler::claim_for(&mut room.data.db, 1, Some(destination))?.is_some());
+    Ok(())
+}
+
+#[test]
 fn relinked_git_root_keeps_the_dirty_agent_checkout() -> Result<()> {
     let (dir, mut room) = home();
     let first = dir.path().join("first");
@@ -4227,6 +4260,39 @@ fn relinked_git_root_keeps_the_dirty_agent_checkout() -> Result<()> {
         std::fs::read_to_string(after.join("only-copy.txt"))?,
         "draft experiment"
     );
+    Ok(())
+}
+
+#[test]
+fn room_reads_during_a_write_keep_the_committed_view_and_one_receipt() -> Result<()> {
+    let (dir, mut room) = home();
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let id = ready(&mut room, "codex");
+    send(&mut room, json!({"action":"resume"}))?;
+    let frame = claim(&mut room.data.db, 0)?.unwrap();
+    let key = text(&frame, "key");
+    let writer = room.data.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    writer.execute("UPDATE work SET title='uncommitted' WHERE id=?1", [&id])?;
+    let view = agent::call(&path, key, "room_read", &json!({"section":"tasks"}))?;
+    assert!(view.to_string().contains("Check a claim"));
+    assert!(!view.to_string().contains("uncommitted"));
+    writer.rollback()?;
+    drop(room);
+
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    // Simulate a crash between inserting the journal row and clearing it.
+    room.catalog.db.execute_batch("CREATE TEMP TRIGGER fail_clear BEFORE DELETE ON pending_reads
+        BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    assert!(agent::flush_reads(&room.catalog.db, &room.id, &mut room.data.db).is_err());
+    room.catalog.db.execute_batch("DROP TRIGGER fail_clear")?;
+    assert_eq!(agent::flush_reads(&room.catalog.db, &room.id, &mut room.data.db)?, 1);
+    assert_eq!(agent::flush_reads(&room.catalog.db, &room.id, &mut room.data.db)?, 0);
+    let events: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM tool_events WHERE token=?1 AND label='room_read'
+         AND json_extract(event,'$.returned_bytes')>0", [key], |r| r.get(0),
+    )?;
+    assert_eq!(events, 1);
+    assert!(agent::call(&path, key, "room_read", &json!({})).is_err());
     Ok(())
 }
 

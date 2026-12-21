@@ -999,27 +999,35 @@ fn folder_id(_: &Path) -> Option<String> {
     None
 }
 
-pub(super) fn link_folder(db: &Connection, folder: &str) -> Result<Option<String>> {
-    let Some(identity) = folder_id(Path::new(folder)) else {
+pub(super) fn link_folder(db: &Connection, folder: &str, from: &str) -> Result<Option<String>> {
+    let identity = folder_id(Path::new(folder));
+    if identity.is_none() && from.is_empty() {
         return Ok(None);
-    };
+    }
+    let key = identity.unwrap_or_else(|| format!("path-{}", providers::digest(folder)));
     let mut c = config(db)?;
-    let old = c["folders_by_id"][&identity]["path"]
-        .as_str()
-        .unwrap_or_default()
+    let entries = &mut c["folders_by_id"];
+    let known = text(&entries[&key], "path");
+    // A copy to a different volume has a new file ID. The owner can
+    // identify the source explicitly without redirecting unrelated links.
+    let old = if from.is_empty() {
+        if known == folder || (!known.is_empty() && !matches!(Path::new(known).try_exists(), Ok(false))) {
+            return Ok(None);
+        }
+        known.to_owned()
+    } else {
+        from.to_owned()
+    };
+    let moved = !old.is_empty() && old != folder;
+    let origin = entries.as_object()
+        .and_then(|map| map.values().find(|v| v["path"] == old))
+        .and_then(|v| v["origin"].as_str())
+        .unwrap_or(if moved { &old } else { folder })
         .to_owned();
-    if old == folder {
-        return Ok(None);
+    if moved && let Some(map) = entries.as_object_mut() {
+        map.retain(|_, v| v["path"] != old && v["path"] != folder);
     }
-    let moved = !old.is_empty() && matches!(Path::new(&old).try_exists(), Ok(false));
-    if !old.is_empty() && !moved {
-        return Ok(None);
-    }
-    let origin = c["folders_by_id"][&identity]["origin"]
-        .as_str()
-        .unwrap_or(folder)
-        .to_owned();
-    c["folders_by_id"][&identity] = json!({"path":folder,"origin":origin});
+    entries[&key] = json!({"path":folder,"origin":origin});
     if moved {
         if c["worktree_root"] == old {
             c["worktree_root"] = json!(folder);

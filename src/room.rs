@@ -331,6 +331,12 @@ impl Room {
         // The original projects.path remains authoritative for all file operations.
         // Other roots are bookmarks only. Old catalogues need no path migration.
         catalog.db.execute_batch("CREATE TABLE IF NOT EXISTS linked_folders(project TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL CHECK(path<>''), PRIMARY KEY(project,path)) WITHOUT ROWID;")?;
+        catalog.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_reads(
+                id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), token TEXT NOT NULL,
+                label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+             CREATE INDEX IF NOT EXISTS pending_by_project ON pending_reads(project);",
+        )?;
         let id: String = catalog.db.query_row(
             "SELECT id FROM projects WHERE active=1 AND archived=0",
             [],
@@ -453,7 +459,19 @@ impl Room {
                             .data
                             .db
                             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        if let Some(old) = files::link_folder(&data, folder)? {
+                        let from = text(b, "relocate_from");
+                        if !from.is_empty() {
+                            ensure!(
+                                tx.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM projects WHERE active=1 AND path=?1
+                                     UNION ALL SELECT 1 FROM linked_folders WHERE project=?2 AND path=?1)",
+                                    params![from, self.id],
+                                    |r| r.get::<_, bool>(0),
+                                )?,
+                                "The folder to reconnect is no longer linked"
+                            );
+                        }
+                        if let Some(old) = files::link_folder(&data, folder, from)? {
                             tx.execute(
                                 "DELETE FROM linked_folders WHERE project=?1 AND path=?2",
                                 params![self.id, old],
@@ -1179,6 +1197,16 @@ pub(crate) fn run(
                     worker = None;
                     publish(json!({"type":"room_error","text":status}))?;
                     refresh = true;
+                }
+            }
+        }
+        match agent::flush_reads(&room.catalog.db, &room.id, &mut room.data.db) {
+            Ok(n) => refresh |= n > 0,
+            Err(e) => {
+                let detail = format!("Read receipts are pending. {e:#}");
+                if status != detail {
+                    status = detail;
+                    publish(json!({"type":"room_error","text":status}))?;
                 }
             }
         }

@@ -329,12 +329,12 @@ impl Studio {
                     ui.colored_label(p.high(), "Current project");
                     ui.label(title(field(&self.settings, "project_name"), 19.));
                 });
-                let path = field(&self.settings, "repository");
+                let path = field(&self.settings, "repository").to_owned();
                 let linked = !path.is_empty();
                 ui.small(if path.is_empty() {
                     "No linked folder"
                 } else {
-                    path
+                    path.as_str()
                 });
                 ui.horizontal_wrapped(|ui| {
                     let cap = ui.label("New name");
@@ -369,6 +369,14 @@ impl Studio {
                             "",
                             json!({"path":self.desk.folder_edit.trim()}),
                         );
+                    }
+                    let destination = self.desk.folder_edit.trim();
+                    if linked && !destination.is_empty() && destination != path && !self.files.dirty()
+                        && ui.button("Reconnect moved folder")
+                            .on_hover_text(format!("Move queued work from {path} to {destination}"))
+                            .clicked()
+                    {
+                        self.control("repository", "", json!({"path":destination,"relocate_from":path}));
                     }
                     if linked
                         && !self.files.dirty()
@@ -410,6 +418,15 @@ impl Studio {
                                 .clicked()
                             {
                                 switch = Some(json!({"path":folder,"forget":true}));
+                            }
+                            let destination = self.desk.folder_edit.trim();
+                            if !destination.is_empty() && destination != folder
+                                && !self.files.dirty() && !self.pending
+                                && ui.button("Reconnect here")
+                                    .on_hover_text(format!("Move queued work from {folder} to {destination}"))
+                                    .clicked()
+                            {
+                                switch = Some(json!({"path":destination,"relocate_from":folder}));
                             }
                             ui.label(folder);
                         });

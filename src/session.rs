@@ -39,23 +39,27 @@ impl Inbox {
     fn publish(&self, v: V, room: bool) -> Result<()> {
         ensure!(Arc::strong_count(&self.0) == 2, "Window closed");
         let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut replaced = None;
-        if room
-            && matches!(
-                v["type"].as_str(),
-                Some(
-                    "project_state"
-                        | "settings"
-                        | "runtime_state"
-                        | "management"
-                        | "scene"
-                        | "history"
-                )
-            )
-            && let Some(i) = q.iter().position(|prior| prior["type"] == v["type"])
-        {
-            replaced = q.remove(i);
-        }
+        let kind = v["type"].as_str();
+        let view = &v["data"];
+        // Hosted history can be a page and deltas require their base. A
+        // complete view only supersedes one from the same project stream.
+        let full = matches!(kind, Some("project_state" | "settings" | "runtime_state"
+            | "management" | "scene" | "speech")) && (room || view.is_object())
+            || (room && kind == Some("history"));
+        let replaced = if full {
+            let index = q.iter().rposition(|prior| {
+                prior["type"] == v["type"]
+                    || (kind == Some("project_state") && prior["type"] == "project_delta")
+            });
+            index.filter(|&i| {
+                let previous = &q[i]["data"];
+                q[i]["type"] == v["type"]
+                    && previous["project_id"] == view["project_id"]
+                    && previous["stream_id"] == view["stream_id"]
+            }).and_then(|i| q.remove(i))
+        } else {
+            None
+        };
         q.push_back(v);
         drop(q);
         drop(replaced);
@@ -109,6 +113,33 @@ fn sleeping_window_keeps_latest_views_and_every_receipt() -> Result<()> {
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     Ok(())
 }
+#[test]
+fn sleeping_local_and_hosted_views_preserve_delta_bases_and_receipts() -> Result<()> {
+    for stream in ["native", "hosted"] {
+        let (tx, rx) = Inbox::pair();
+        let view = |rev: i64| json!({"type":"project_state","data":{"rev":rev,"project_id":"one","stream_id":stream,"tasks":[]}});
+        for rev in 1..=100 {
+            tx.publish(view(rev), false)?;
+            tx.publish(json!({"type":"saved","id":rev}), false)?;
+        }
+        assert_eq!(rx.0.lock().unwrap().len(), 101);
+        tx.publish(json!({"type":"project_delta","data":{"base":100,"rev":101}}), false)?;
+        tx.publish(view(102), false)?;
+        tx.publish(view(103), false)?;
+        tx.publish(json!({"type":"project_state","data":{"project_id":"two","stream_id":stream}}), false)?;
+        for rev in 1..100 {
+            assert_eq!(rx.try_recv()?["id"], rev);
+        }
+        assert_eq!(rx.try_recv()?, view(100));
+        assert_eq!(rx.try_recv()?["id"], 100);
+        assert_eq!(rx.try_recv()?["data"]["base"], 100);
+        assert_eq!(rx.try_recv()?, view(103));
+        assert_eq!(rx.try_recv()?["data"]["project_id"], "two");
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn start(source: Source, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();

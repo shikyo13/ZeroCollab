@@ -5,7 +5,13 @@ use super::*;
 pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let observe = matches!(name, "room_read" | "tools_listed")
+        || (name == "room_task" && args["action"] == "get");
+    let tx = conn.transaction_with_behavior(if observe {
+        TransactionBehavior::Deferred
+    } else {
+        TransactionBehavior::Immediate
+    })?;
     let (task, actor, raw): (String, String, String) = tx
         .query_row(
             "SELECT task,actor,info FROM jobs WHERE token=?1 AND state='running' AND token!=''",
@@ -14,10 +20,87 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         )
         .optional()?
         .context("The room turn is no longer active")?;
+    if observe {
+        let result = match name {
+            "tools_listed" => json!({"active":true}),
+            "room_task" => {
+                let id = args["task_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&task);
+                read(&tx, &config(&tx)?, &actor, &json!({"section":"tasks","task_id":id}))?
+            }
+            _ => read(&tx, &config(&tx)?, &actor, args)?,
+        };
+        tx.commit()?;
+        let mut event = providers::evidence(name, args);
+        if event.is_object() {
+            event["returned_bytes"] = json!(result.to_string().len());
+        }
+        conn.busy_timeout(Duration::ZERO)?;
+        match conn.execute(
+            "INSERT INTO tool_events(token,label,event) VALUES(?1,?2,?3)",
+            params![key, name, event.to_string()],
+        ) {
+            Ok(_) => {}
+            Err(e) if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) => {
+                // The project writer does not own the room catalogue. Save
+                // this receipt there until it can join the turn journal.
+                let room = path.with_file_name("Room.zcwork");
+                let project = path.file_stem().and_then(|p| p.to_str())
+                    .and_then(|p| p.strip_prefix("project-")).context("Missing project ID")?;
+                let catalog = Connection::open_with_flags(room, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                catalog.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
+                let id = nonce()?;
+                if !event.is_object() {
+                    event = json!({"arguments":event});
+                }
+                event["read_id"] = json!(id);
+                catalog.execute(
+                    "INSERT INTO pending_reads(id,project,token,label,event) VALUES(?1,?2,?3,?4,?5)",
+                    params![id, project, key, name, event.to_string()],
+                )?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(result);
+    }
     let info: V = serde_json::from_str(&raw)?;
     let result = invoke(&tx, key, name, args, (&task, &actor, &info))?;
     tx.commit()?;
     Ok(result)
+}
+
+// No write lock spans the two databases. The event includes its unique
+// read ID so a crash after commit but before cleanup cannot duplicate it.
+pub(super) fn flush_reads(catalog: &Connection, project: &str, db: &mut Connection) -> Result<usize> {
+    let pending = catalog.prepare_cached(
+        "SELECT id,token,label,event,created FROM pending_reads WHERE project=?1 ORDER BY rowid",
+    )?.query_map([project], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, f64>(4)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.transaction()?;
+    {
+        let mut save = tx.prepare_cached(
+            "INSERT INTO tool_events(token,label,event,created)
+             SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(
+                SELECT 1 FROM tool_events WHERE token=?1 AND label=?2 AND event=?3)",
+        )?;
+        for (_, key, name, event, created) in &pending {
+            save.execute(params![key, name, event, created])?;
+        }
+    }
+    tx.commit()?;
+    let clear = catalog.unchecked_transaction()?;
+    {
+        let mut remove = clear.prepare_cached("DELETE FROM pending_reads WHERE project=?1 AND id=?2")?;
+        for (id, ..) in &pending {
+            remove.execute(params![project, id])?;
+        }
+    }
+    clear.commit()?;
+    Ok(pending.len())
 }
 
 // A private reviewer can request work without sending their position to
@@ -171,8 +254,6 @@ fn invoke(
             json!({"sealed":true,"pending":tx.last_insert_rowid(),"executed":false,"delivery":"After reveal"})
         }
         "room_turn" => choose_turn(tx, key, args, info)?,
-        "tools_listed" => json!({"active":true}),
-        "room_read" => read(tx, &c, &actor, args)?,
         "room_update" => {
             let kind = text(args, "kind");
             let body = text(args, "text");
@@ -198,9 +279,6 @@ fn invoke(
             }
             activity(tx, &task, &actor, kind, body)?;
             json!({"id":id,"task_id":task,"by":actor,"sealed":sealed})
-        }
-        "room_task" if action == "get" => {
-            read(tx, &c, &actor, &json!({"section":"tasks","task_id":target}))?
         }
         "room_task" => {
             ensure!(
