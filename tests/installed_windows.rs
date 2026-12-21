@@ -120,15 +120,25 @@ impl Desktop {
     // UIA Invoke does not reproduce the editor's pointer-driven focus loss.
     fn click_with_mouse(&self, name: &str) -> Result<()> {
         let el = self.find(name, Some(UIA_ButtonControlTypeId.0))?;
+        self.mouse_at(&el)?;
+        println!("mouse click {name}");
+        Ok(())
+    }
+    fn mouse_at(&self, el: &IUIAutomationElement) -> Result<()> {
         self.check()?;
         unsafe {
-            let r = el.CurrentBoundingRectangle()?;
+            let r = el.CurrentBoundingRectangle().context("Element bounds")?;
             let pos = POINT {
                 x: (r.left + r.right) / 2,
                 y: (r.top + r.bottom) / 2,
             };
-            ensure!(GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd);
-            SetCursorPos(pos.x, pos.y)?;
+            ensure!(
+                GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd,
+                "Element at {},{} is not in the foreground app window",
+                pos.x,
+                pos.y
+            );
+            SetCursorPos(pos.x, pos.y).context("Move pointer")?;
             let clicks = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dwflags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -140,16 +150,16 @@ impl Desktop {
             });
             ensure!(SendInput(&clicks, std::mem::size_of::<INPUT>() as i32) == 2);
         }
-        println!("mouse click {name}");
         Ok(())
     }
     fn type_into(&self, name: &str, value: &str) -> Result<()> {
         let el = self.find(name, Some(UIA_EditControlTypeId.0))?;
-        unsafe {
-            el.SetFocus()?;
+        // Password fields refuse UIA focus; a real click focuses them.
+        if unsafe { el.SetFocus() }.is_err() {
+            self.mouse_at(&el)?;
         }
         let now = Instant::now();
-        while !unsafe { el.CurrentHasKeyboardFocus()? }.as_bool() {
+        while !unsafe { el.CurrentHasKeyboardFocus().context("Read focus")? }.as_bool() {
             ensure!(
                 now.elapsed() < Duration::from_secs(2),
                 "Field did not receive focus"
@@ -390,11 +400,12 @@ impl Desktop {
         );
         Ok(())
     }
-    // One line per step from ZC_STEPS: click:Name, mouse:Name, type:Field=Value,
-    // find:Name, enter, wait:ms, capture:tag or dump.
+    // One line per step from ZC_STEPS: click:Name, mouse:Name, toggle:Name,
+    // type:Field=Value, selectall, paste, find:Name, enter, wait:ms, capture:tag or dump.
     fn steps(&self, script: &str) -> Result<()> {
         for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let (op, arg) = line.split_once(':').unwrap_or((line, ""));
+            println!("step {op}");
             match op {
                 "click" => self.click(arg)?,
                 "mouse" => self.click_with_mouse(arg)?,
@@ -406,6 +417,18 @@ impl Desktop {
                     self.find(arg, None)?;
                     println!("found {arg}");
                 }
+                "toggle" => {
+                    let el = self.find(arg, None)?;
+                    self.check()?;
+                    unsafe {
+                        el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                            .context("Not a toggle")?
+                            .Toggle()?;
+                    }
+                    println!("toggled {arg}");
+                }
+                "selectall" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16))?,
+                "paste" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'V' as u16))?,
                 "enter" => {
                     self.check()?;
                     let keys = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -429,6 +452,31 @@ impl Desktop {
                 "dump" => self.dump(),
                 _ => bail!("Unknown step {op}"),
             }
+        }
+        Ok(())
+    }
+    // Presses modifier+key in the foreground app window.
+    fn chord(&self, modifier: VIRTUAL_KEY, key: VIRTUAL_KEY) -> Result<()> {
+        self.check()?;
+        let press = |vk, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let keys = [
+            press(modifier, KEYBD_EVENT_FLAGS(0)),
+            press(key, KEYBD_EVENT_FLAGS(0)),
+            press(key, KEYEVENTF_KEYUP),
+            press(modifier, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            ensure!(GetForegroundWindow() == self.hwnd, "Test window not foreground");
+            ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 4);
         }
         Ok(())
     }
