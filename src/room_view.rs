@@ -233,17 +233,20 @@ impl Room {
             let engine = text(v, "engine").to_owned();
             let model = providers::profile_model(v)?.to_owned();
             let effort = providers::effort(&engine, &model, text(v, "effort")).to_owned();
-            let previous: Option<(Option<String>, bool)> = db
+            let previous: Option<(Option<String>, bool, Option<String>, Option<String>)> = db
                 .prepare_cached(
-                    "SELECT a.error, EXISTS(SELECT 1 FROM receipts r WHERE r.token=a.token)
-                 FROM attempts a WHERE actor=?1 AND model=?2 AND effort=?3
+                    "SELECT a.error, h.id IS NOT NULL, json_extract(h.preview,'$.reply.reported_model'),
+                         json_extract(h.preview,'$.reply.reported_effort')
+                 FROM attempts a LEFT JOIN receipts r ON r.token=a.token LEFT JOIN turn_headers h ON h.id=r.id
+                 WHERE a.actor=?1 AND a.model=?2 AND a.effort=?3
                  AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=a.task AND t.visible=0)
                  ORDER BY a.rowid DESC LIMIT 1",
                 )?
                 .query_row(params![k, model, effort], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .optional()?;
+            let reported = previous.as_ref().map(|(_, _, model, effort)| json!({"model":model,"effort":effort}));
             let pending = jobs
                 .iter()
                 .find(|j| j["agent"] == *k && j["state"] == "queued")
@@ -270,15 +273,15 @@ impl Room {
                 ("offline", "No worker connected".to_owned())
             } else {
                 match previous {
-                    Some((Some(reason), _)) => ("interrupted", reason),
-                    Some((None, true)) => ("idle", "Last turn completed".to_owned()),
+                    Some((Some(reason), ..)) => ("interrupted", reason),
+                    Some((None, true, ..)) => ("idle", "Last turn completed".to_owned()),
                     _ => ("unverified", "No completed turn on this profile".to_owned()),
                 }
             };
             v["detail"] = json!(detail);
             v["state"] = json!(status);
             v["queued"] = json!(queued);
-            v["controls"] = json!({"selected":{"model":model,"effort":effort}});
+            v["controls"] = json!({"selected":{"model":model,"effort":effort},"reported":reported});
             let mut person =
                 json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":detail});
             if let Some(r) = current {

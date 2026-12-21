@@ -359,20 +359,8 @@ fn executable(who: &str) -> Result<PathBuf> {
         .with_context(|| format!("Install and sign in to {cmd} on the worker computer"))
 }
 
-pub(crate) fn effort<'a>(who: &str, model: &str, requested: &'a str) -> &'a str {
-    if who == "local" {
-        "server"
-    } else if !requested.is_empty() {
-        requested
-    } else if who == "codex" || who == "gemini" && model.ends_with("-xhigh") {
-        "xhigh"
-    } else if who == "gemini" && model.ends_with("-medium") {
-        "medium"
-    } else if who == "gemini" && model.ends_with("-low") {
-        "low"
-    } else {
-        "high"
-    }
+pub(crate) fn effort<'a>(who: &str, _model: &str, requested: &'a str) -> &'a str {
+    if who == "local" { "server" } else { requested.trim() }
 }
 
 pub(crate) fn inherit_tools(cmd: &mut Command) {
@@ -381,7 +369,6 @@ pub(crate) fn inherit_tools(cmd: &mut Command) {
     for name in [
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        "CLAUDE_CODE_EFFORT_LEVEL",
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
         "MAX_THINKING_TOKENS",
@@ -453,6 +440,10 @@ fn command(
 ) -> Result<(Command, Vec<u8>)> {
     let mut cmd = Command::new(exe);
     inherit_tools(&mut cmd);
+    let level = level.trim();
+    if !level.is_empty() {
+        cmd.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+    }
     let mut body = match who {
         "codex" => {
             cmd.arg("exec");
@@ -467,11 +458,12 @@ fn command(
                 "--dangerously-bypass-approvals-and-sandbox",
                 "-c",
                 r#"web_search="live""#,
-                "-c",
-                &format!("model_reasoning_effort={}", json!(level)),
                 "--model",
                 name,
             ]);
+            if !level.is_empty() {
+                cmd.args(["-c", &format!("model_reasoning_effort={}", json!(level))]);
+            }
             if let Some(exe) = room {
                 cmd.args([
                     "-c",
@@ -495,9 +487,10 @@ fn command(
                 "--dangerously-skip-permissions",
                 "--model",
                 name,
-                "--effort",
-                level,
             ]);
+            if !level.is_empty() {
+                cmd.args(["--effort", level]);
+            }
             if let Some(exe) = room {
                 cmd.args([
                     "--mcp-config",
@@ -513,11 +506,12 @@ fn command(
                 "--output-format",
                 "stream-json",
                 "--dangerously-skip-permissions",
-                "--effort",
-                level,
                 "--model",
                 name,
             ]);
+            if !level.is_empty() {
+                cmd.args(["--effort", level]);
+            }
             serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))?
         }
         _ => bail!("Unknown actor"),
@@ -1004,6 +998,28 @@ fn take_team_handoff(path: &std::path::Path, key: &str, reply: &mut V) -> Result
     Ok(())
 }
 
+// Codex exec may omit identity in its JSON stream. The CLI stores the model
+// and effort for that exact thread in its local session index. Never fill in
+// a requested setting as a reported one, or use a stale row on resume.
+fn codex_identity(index: &std::path::Path, since: i64, reply: &mut V) -> Option<()> {
+    let session = reply["session"].as_str().filter(|s| !s.is_empty())?;
+    let db = rusqlite::Connection::open_with_flags(
+        index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).ok()?;
+    let (model, effort): (Option<String>, Option<String>) = db.query_row(
+        "SELECT model,reasoning_effort FROM threads WHERE id=?1 AND updated_at>=?2",
+        rusqlite::params![session, since],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).ok()?;
+    for (field, observed) in [("reported_model", model), ("reported_effort", effort)] {
+        if reply[field].as_str().is_none_or(|s| s.trim().is_empty())
+            && let Some(value) = observed.filter(|s| !s.trim().is_empty()) {
+            reply[field] = json!(value);
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn on_this_pc(
     frame: &V,
     stop: &AtomicBool,
@@ -1073,6 +1089,8 @@ pub(crate) fn on_this_pc(
             .env("ZEROCOLLAB_ROOM_TOOL", &tool)
             .env("ZEROCOLLAB_TURN", key);
     }
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs() as i64;
     let (status, result, errors) = runner::stream_until(
         cmd,
         body,
@@ -1090,6 +1108,12 @@ pub(crate) fn on_this_pc(
         Err(error) => bail!("{who} reply ({exit}): {error:#}. {}", explain(&errors)),
         Ok(_) => bail!("{who} exited {exit}. {}", explain(&errors)),
     };
+    if who == "codex"
+        && let Some(home) = env::var_os("CODEX_SQLITE_HOME").or_else(|| env::var_os("CODEX_HOME"))
+            .map(PathBuf::from).or_else(|| env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+                .map(|dir| PathBuf::from(dir).join(".codex"))) {
+        codex_identity(&home.join("state_5.sqlite"), started, &mut parsed);
+    }
     if let Some(path) = &handoff {
         take_team_handoff(path, key, &mut parsed)?;
     }
@@ -1355,6 +1379,31 @@ mod tests {
     }
 
     #[test]
+    fn cli_effort_inherits_when_blank_and_preserves_explicit_choices() -> Result<()> {
+        for who in NAMES {
+            for resume in [None, Some("session")] {
+                for value in ["", "  ", "high", "xhigh"] {
+                    let model = model(who)?;
+                    let (cmd, _) = command(who.into(), who, model, effort(who, model, value),
+                        "task", resume, None)?;
+                    let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+                    assert!(args.contains(&model));
+                    assert!(args.iter().any(|v| v.starts_with("--dangerously-")));
+                    if value.trim().is_empty() {
+                        assert!(!args.iter().any(|v| v.contains("effort")));
+                        assert!(!cmd.get_envs().any(|(k, _)| k == "CLAUDE_CODE_EFFORT_LEVEL"));
+                    } else if who == "codex" {
+                        assert!(args.contains(&format!("model_reasoning_effort={}",json!(value)).as_str()));
+                    } else {
+                        assert!(args.windows(2).any(|pair| pair == ["--effort", value]));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_clients_inherit_their_tools_and_stream_long_outputs() -> Result<()> {
         for who in NAMES {
             let (continued, _) = command(
@@ -1571,8 +1620,9 @@ mod tests {
         assert_eq!(model("codex")?, "gpt-6.3-astra");
         assert_eq!(model("opus")?, "claude-opus-5-5");
         assert_eq!(model("gemini")?, "gemini-4-neon-xhigh");
-        assert_eq!(effort("gemini", model("gemini")?, ""), "xhigh");
-        assert_eq!(effort("opus", model("opus")?, ""), "high");
+        for who in NAMES {
+            assert_eq!(effort(who, model(who)?, ""), "");
+        }
         let c = json!({"type":"thread.started","thread_id":"A"});
         let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"{}"}});
         let done = json!({"type":"turn.completed","usage":{"input_tokens":1}});

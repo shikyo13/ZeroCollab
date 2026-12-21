@@ -584,8 +584,7 @@ impl Studio {
         ui.add(TextEdit::singleline(&mut self.desk.local_model).hint_text(crate::providers::model(engine).unwrap_or("Model ID")).desired_width(255.)).labelled_by(name.id);
         if engine!="local"{
             let effort=ui.label("Effort");
-            let base=if self.desk.local_model.is_empty(){crate::providers::model(engine).unwrap_or_default()}else{&self.desk.local_model};
-            let hint=crate::providers::effort(engine,base,"");
+            let hint="CLI default";
             ui.add(TextEdit::singleline(&mut self.desk.effort).hint_text(hint).desired_width(92.)).labelled_by(effort.id);
         }
     });
@@ -652,7 +651,7 @@ impl Studio {
                 r[name]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Unreported")
+                    .unwrap_or("Unverified")
             };
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Requested");

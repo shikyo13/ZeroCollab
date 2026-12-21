@@ -3233,6 +3233,7 @@ fn generic_block_resume_repairs_legacy_cursor() -> Result<()> {
 #[test]
 fn independence_follows_the_receipt_when_profiles_change() -> Result<()> {
     let (_dir, mut r) = home();
+    control(&mut r, "edit_member", json!({"name":"gemini","engine":"gemini","effort":"xhigh"}))?;
     let id = ready(&mut r, "codex");
     send(&mut r, json!({"action":"resume"}))?;
     let lead = call(&mut r, 0, "codex");
@@ -3276,6 +3277,7 @@ fn routing_survives_edits_and_retries_without_forwarding_chat() -> Result<()> {
         )
     };
     send(&mut r, json!({"action":"resume"}))?;
+    control(&mut r, "edit_member", json!({"name":"opus","engine":"opus","effort":"high"}))?;
     chat(&mut r, "first-BLUE")?;
     let first = call(&mut r, 0, "opus");
     deliver(&mut r, &first, "answer", "")?;

@@ -942,11 +942,13 @@ impl Studio {
                         v["port"]
                     ));
                 } else {
-                    ui.label(format!(
-                        "{}   {}",
-                        field(selected, "model"),
-                        field(selected, "effort")
-                    ));
+                    let requested = field(selected, "effort");
+                    ui.label(format!("{}   ·   {}", field(selected, "model"),
+                        if requested.is_empty() { "CLI default" } else { requested }));
+                    let seen = &v["controls"]["reported"];
+                    let actual = |key: &str| seen[key].as_str().filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Unverified");
+                    ui.small(format!("Last run   {}   ·   {}", actual("model"), actual("effort")));
                 }
                 ui.push_id(k, |ui| {
                     if self.native {

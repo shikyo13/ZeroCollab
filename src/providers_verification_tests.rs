@@ -408,6 +408,28 @@ fn opus_multi_text_blocks_without_trailing_newline_preserve_clean_result() -> Re
 }
 
 #[test]
+fn codex_session_metadata_is_current_thread_specific_and_never_inferred() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let index = root.path().join("state_5.sqlite");
+    let mut reply = json!({"session":"current","reported_model":"","model":"requested"});
+    assert!(codex_identity(&index, 50, &mut reply).is_none());
+    assert!(!index.exists());
+    let db = rusqlite::Connection::open(&index)?;
+    db.execute_batch("CREATE TABLE threads(id TEXT, model TEXT, reasoning_effort TEXT, updated_at INTEGER);
+        INSERT INTO threads VALUES('different','irrelevant','low',100), ('current','measured','xhigh',60);")?;
+    assert!(codex_identity(&index, 61, &mut reply).is_none());
+    assert_eq!(reply["reported_model"], "");
+    assert!(reply["reported_effort"].is_null());
+    codex_identity(&index, 60, &mut reply).context("session metadata")?;
+    assert_eq!(reply["reported_model"], "measured");
+    assert_eq!(reply["reported_effort"], "xhigh");
+    reply["reported_model"] = json!("stream");
+    codex_identity(&index, 50, &mut reply).context("thread")?;
+    assert_eq!(reply["reported_model"], "stream");
+    Ok(())
+}
+
+#[test]
 fn take_team_handoff_empty_answer_falls_back_to_response() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("handoff.json");
