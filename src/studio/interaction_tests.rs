@@ -131,6 +131,13 @@ fn mouse_click_send_restores_chat_composer_focus() {
         app.message, "Second message",
         "Composer lost focus after physical mouse click on Send"
     );
+    t += 0.02;
+    step(&ctx, &mut app, vec![Event::Text(" 🙂 @ne".into())], t);
+    t += 0.02;
+    let options = step(&ctx, &mut app, vec![], t);
+    let neon = find_bounds_by_label(&options, "@neon").expect("Missing mention completion");
+    click_at(&ctx, &mut app, neon.center(), &mut t);
+    assert_eq!(app.message, "Second message 🙂 @neon ");
 }
 
 #[test]

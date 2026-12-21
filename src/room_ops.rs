@@ -74,40 +74,35 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
         channel == text(c, "channel"),
         "Chat changed. Review your message before sending."
     );
-    // Only a leading user address, or an explicit one-shot composer choice,
-    // routes a message. Posts from the workers never enter this function.
-    let address = msg
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.strip_prefix('@'))
-        .map(|s| s.trim_end_matches([',', ':']))
-        .unwrap_or(text(cmd, "route"));
-    let recipients: Vec<&str> = match address {
-        "" => vec![],
-        "manager" => vec![lead(c)?],
-        "all" => {
-            ensure!(
-                c["agents"].get("all").is_none(),
-                "Rename the existing @all profile before using a team address"
-            );
-            let active: Vec<_> = c["agents"]
-                .as_object()
-                .context("Missing roster")?
-                .keys()
-                .map(String::as_str)
-                .filter(|k| enabled(c, k))
-                .collect();
-            ensure!(
-                !active.is_empty() && cmd["confirmed_team"] == json!(active),
-                "Confirm the current team before asking everyone"
-            );
-            active
+    // Only owner messages enter this route. A single post may wake several
+    // agents, but a repeated name or alias must not start a second turn.
+    let addresses = crate::mentions::addresses(&c["agents"], msg, text(cmd, "route"));
+    let address = addresses.first().copied().unwrap_or_default();
+    let mut recipients = Vec::new();
+    if address == "all" {
+        ensure!(c["agents"].get("all").is_none(), "Rename the existing @all profile before using a team address");
+        recipients = c["agents"].as_object().context("Missing roster")?.keys()
+            .map(String::as_str).filter(|k| enabled(c, k)).collect();
+        // Earlier clients allowed a plain note containing @all. Only their
+        // explicit team sends carried a roster. The composer supplies one
+        // for a team mention at any position.
+        if cmd.get("confirmed_team").is_none() && text(cmd, "route").is_empty()
+            && !msg.starts_with('@') && cmd["run"] != true
+        {
+            recipients.clear();
+        } else {
+            ensure!(!recipients.is_empty() && cmd["confirmed_team"] == json!(recipients),
+                "Confirm the current team before asking everyone");
         }
-        who => {
+    } else {
+        for name in addresses {
+            let who = if name == "manager" { lead(c)? } else { name };
             agents(c, who)?;
-            vec![who]
+            if !recipients.contains(&who) {
+                recipients.push(who);
+            }
         }
-    };
+    }
     let quote = cmd["quote"].as_i64();
     let mut brief = msg.to_owned();
     let mut posted = msg.to_owned();

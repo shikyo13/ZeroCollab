@@ -1285,6 +1285,24 @@ fn closing_a_conversation_keeps_its_own_window_and_protects_inflight_work() {
     assert!(control(&mut room, "archive_chat", json!({"name":"general"})).is_err());
 }
 #[test]
+fn user_mentions_route_once_per_recipient_and_keep_one_post() -> Result<()> {
+    let (_dir, mut room) = home();
+    send(&mut room, json!({"action":"resume"}))?;
+    let db = |room: &Room| -> Result<Vec<V>> {
+        view::rows(&room.data.db, "SELECT json_object('agent',actor,'post',post) FROM chat_turns ORDER BY actor")
+    };
+    send(&mut room, json!({"action":"message","channel":"general",
+        "update":"thanks, @opus and @neon please check"}))?;
+    assert_eq!(db(&room)?, vec![json!({"agent":"gemini","post":1}), json!({"agent":"opus","post":1})]);
+    send(&mut room, json!({"action":"message","channel":"general",
+        "update":"🙂 (@OPUS), @opus. Keep team@codex.com and \\@neon as text."}))?;
+    let turns = db(&room)?;
+    assert_eq!(turns.len(), 3);
+    assert!(turns.contains(&json!({"agent":"opus","post":2})));
+    Ok(())
+}
+
+#[test]
 fn team_requests_require_the_exact_roster_and_explicit_context() {
     let (_dir, mut r) = home();
     send(&mut r, json!({"action":"resume"})).unwrap();
