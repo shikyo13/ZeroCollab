@@ -224,6 +224,43 @@ fn all_28_examples_and_10_handoffs_stay_inert_across_codex_opus_and_gemini() -> 
 }
 
 #[test]
+fn gemini_reply_is_the_message_after_its_last_tool_call() -> Result<()> {
+    // Recorded from agy: a message, a long command, a stale progress message,
+    // a runtime notice, then the answer. The client's response joins all three.
+    let gemini_model = model("gemini")?;
+    let step = |index: u32, kind: &str, delta: Option<&str>| {
+        let mut s =
+            json!({"conversation_id":"gem-c","step_index":index,"state":"DONE","step_type":kind});
+        if let Some(d) = delta {
+            s["text_delta"] = json!(d);
+        }
+        json!({"event":"step_update","step_update":s})
+    };
+    let joined = "Starting the wait now.\nWaiting for the 45-second sleep to complete.\ndone 2026-12-21T17:41:51-06:00\n";
+    let rows = ndjson(&[
+        json!({"event":"init","conversation_id":"gem-c","init":{"model":gemini_model,"tools":[]}}),
+        step(0, "user_input", None),
+        step(1, "agent_response", Some("Starting the wait now.")),
+        step(1, "agent_response", Some("\n")),
+        step(2, "tool", None),
+        step(
+            3,
+            "agent_response",
+            Some("Waiting for the 45-second sleep to complete.\n"),
+        ),
+        step(4, "system_message", None),
+        step(5, "agent_response", Some("done 2026-1")),
+        step(5, "agent_response", Some("2-21T17:41:51-06:00")),
+        step(5, "agent_response", Some("\n")),
+        json!({"event":"result","result":{"status":"SUCCESS","conversation_id":"gem-c","response":joined,"usage":{"total_tokens":20}}}),
+    ]);
+    let parsed = parse_stream("gemini", gemini_model, &rows[..], |_, _| {})?;
+    assert_eq!(parsed["response"], "done 2026-12-21T17:41:51-06:00\n");
+    assert_eq!(parsed["trailer"], joined);
+    Ok(())
+}
+
+#[test]
 fn take_team_handoff_rejects_mismatched_turn_key_and_missing_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("missing-handoff.json");

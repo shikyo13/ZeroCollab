@@ -812,11 +812,15 @@ fn parse_client(
                         tools.insert(name.to_owned());
                         progress(name, step);
                     }
-                    if step["step_type"] == "agent_response"
-                        && let Some(delta) = step["text_delta"].as_str()
-                    {
-                        text.push_str(delta);
-                        progress("Message", &json!({"text":delta}));
+                    if step["step_type"] == "agent_response" {
+                        if let Some(delta) = step["text_delta"].as_str() {
+                            text.push_str(delta);
+                            progress("Message", &json!({"text":delta}));
+                        }
+                    } else {
+                        // Messages before a tool call or a runtime notice are
+                        // progress, not the answer, as with Opus and Codex.
+                        text.clear();
                     }
                 }
                 "result" => {
@@ -826,8 +830,14 @@ fn parse_client(
                         out["conversation_id"].is_null() || out["conversation_id"] == session,
                         "Gemini session changed"
                     );
+                    // The client's response joins every message of the turn.
+                    // Keep the final message; keep the joined text as evidence.
                     if let Some(t) = out["response"].as_str().filter(|s| !s.trim().is_empty()) {
-                        text = t.into();
+                        if text.trim().is_empty() || text.trim() == t.trim() {
+                            text = t.into();
+                        } else {
+                            trailer = json!(t);
+                        }
                     }
                     usage = out["usage"].clone();
                     done = true;
