@@ -6,6 +6,7 @@ use std::time::Instant;
 pub(super) struct Workers {
     pub(super) worker: Option<Link>,
     pub(super) local: Option<LocalTeam>,
+    pub(super) browser: browser::Desk,
     pub(super) checking: Option<checks::Pending>,
     pub(super) lab: Option<super::super::team::Run>,
     pub(super) status: String,
@@ -17,6 +18,7 @@ impl Default for Workers {
         Self {
             worker: None,
             local: None,
+            browser: browser::Desk::default(),
             checking: None,
             lab: None,
             status: "Disconnected".into(),
@@ -29,6 +31,7 @@ impl Workers {
     fn connected(&self) -> bool {
         self.local.is_some()
             || self.worker.is_some()
+            || self.browser.open()
             || self.checking.is_some()
             || self.lab.is_some()
     }
@@ -56,6 +59,9 @@ impl Workers {
     }
 
     fn wait(&self) -> Duration {
+        if self.browser.pending() {
+            return browser::POLL;
+        }
         if self.lab.is_some() || self.checking.is_some() {
             Duration::from_millis(120)
         } else if let Some(team) = &self.local {
@@ -74,6 +80,9 @@ impl Workers {
 
     fn tick(&mut self, room: &mut Room, publish: &impl Fn(V) -> Result<()>) -> Result<bool> {
         let mut refresh = false;
+        if let Err(error) = self.browser.tick(&mut room.data.db, &room.stream, publish) {
+            publish(json!({"type":"room_error","text":format!("{error:#}")}))?;
+        }
         if self.checking.as_ref().is_some_and(checks::Pending::ready)
             && let Some(job) = self.checking.take()
         {

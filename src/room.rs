@@ -16,6 +16,8 @@ use std::{
 pub mod agent;
 #[path = "room_backup.rs"]
 mod backup;
+#[path = "room_browser.rs"]
+mod browser;
 #[path = "room_checks.rs"]
 mod checks;
 #[path = "room_decisions.rs"]
@@ -206,6 +208,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
     tx.execute_batch("CREATE TEMP TABLE turn_headers(id INTEGER PRIMARY KEY,attempt INTEGER,actor TEXT,ms INTEGER,bytes INTEGER,reported INTEGER,preview TEXT)")?;
     tx.execute_batch(files::SCHEMA)?;
     tx.execute_batch(materials::SCHEMA)?;
+    tx.execute_batch(browser::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
     // Chat uses the same durable queue and receipt foreign keys as tasks.
     // Keep its rows for audit and retry, outside the board and approval inbox.
@@ -1173,6 +1176,12 @@ pub(crate) fn run(
         };
         let a = text(&input, "action");
         let op = text(&input, "op");
+        if a == "browser" {
+            if input["stream"] == room.stream && input["room"] == room.id {
+                room.workers.browser.user(input["body"].clone());
+            }
+            continue;
+        }
         if a == "project_check" {
             match checks::Pending::start(&room, &input) {
                 Ok(job) => room.workers.checking = Some(job),
@@ -1370,6 +1379,9 @@ pub(crate) fn run(
             }
             if let Some(link) = room.workers.worker.as_mut() {
                 link.next_poll = std::time::Instant::now();
+            }
+            if a == "pause" && room.workers.browser.open() {
+                room.workers.browser.user(json!({"action":"stop"}));
             }
             if a == "pause"
                 || a == "control"

@@ -1,3 +1,5 @@
+#[path = "browser.rs"]
+mod browser;
 use super::design::title;
 use super::*;
 use anyhow::{Context, Result};
@@ -12,6 +14,7 @@ pub(super) struct Resources {
     pub path: String,
     pub tab: usize,
     pub url: String,
+    browser: browser::Panel,
     pub mini: bool,
     last: Option<(i64, String)>,
     pub saved: V,
@@ -207,6 +210,30 @@ impl Resources {
     }
 }
 impl Studio {
+    pub(super) fn browser_reply(&mut self, mut data: V) {
+        if data["attachment"].is_object() {
+            if self.resources.draft.is_null() {
+                self.resources.draft = data["attachment"].take();
+                self.resources.share = false;
+                self.resources.drawer = false;
+                self.page = Page::Chat;
+            } else {
+                self.error = "The message already has an attachment.".into();
+            }
+        }
+        self.resources.browser.receive(data);
+    }
+
+    fn shared_page(&mut self, body: V) {
+        self.send(json!({"action":"browser","body":body,"room":self.board.project,"stream":self.board.stream}));
+    }
+
+    fn leave_browser(&mut self) {
+        if std::mem::take(&mut self.resources.browser.took_control) {
+            self.shared_page(json!({"action":"release"}));
+        }
+    }
+
     pub(super) fn resource(&mut self, op: &str, b: V) {
         self.change(json!({"action":"resource","op":op,"body":b}));
     }
@@ -260,6 +287,7 @@ impl Studio {
             self.resource("preview", json!({"path":path}));
         }
         if !self.resources.drawer {
+            self.leave_browser();
             return;
         }
         let mut open = true;
@@ -269,12 +297,17 @@ impl Studio {
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut self.resources.tab,0,"Shared files");
                 if !self.resources.viewer.is_null(){ui.selectable_value(&mut self.resources.tab,1,"Annotate");}
-                ui.selectable_value(&mut self.resources.tab,2,"Web research");
+                ui.selectable_value(&mut self.resources.tab,3,"Shared browser");
+                ui.selectable_value(&mut self.resources.tab,2,"Private window");
             });
             ui.separator();
             ScrollArea::vertical().id_salt("resource-sheet").max_height(ctx.content_rect().height()*0.70).show(ui,|ui|{
-                if self.resources.tab==2{
-                    ui.label(title("Private window",20.));
+                if self.resources.tab==3{
+                    let attach=self.resources.draft.is_null() && self.available();
+                    for body in self.resources.browser.show(ui, attach) {
+                        self.shared_page(body);
+                    }
+                }else if self.resources.tab==2{
                     let c=ui.strong("Web address");
                     ui.add(TextEdit::singleline(&mut self.resources.url).hint_text("https://").desired_width(f32::INFINITY)).labelled_by(c.id);
                     ui.horizontal_wrapped(|ui|{
@@ -354,6 +387,9 @@ impl Studio {
             if ui.button("Done").clicked(){close=true;}
         });
         self.resources.drawer = open && !close;
+        if !self.resources.drawer || self.resources.tab != 3 {
+            self.leave_browser();
+        }
     }
     pub(super) fn backup_panel(&mut self, ui: &mut Ui, p: Paint) {
         rooms::card(ui, p, |ui| {

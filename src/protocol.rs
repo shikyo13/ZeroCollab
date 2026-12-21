@@ -89,7 +89,7 @@ pub fn project_tools() -> V {
                 "List or load a project skill by name. Provider skills are also available."
             }
             "room_browser" => {
-                "Record a shared browser request or see outstanding requests. Use your connected browser tools for direct interaction."
+                "Use this project's shared browser. status shows tabs and control. claim takes control, release leaves the pages open for the team. open takes url. inspect returns page text and element refs. click and type take ref or x/y. type inserts text, select uses ref and option text or value in text. key takes key and modifiers (Alt 1, Ctrl 2, Meta 4, Shift 8). scroll uses delta. back, forward, reload and dialog (accept, text) act on the selected page. screenshot returns pixels and an image_url for room_image or room_markup. new_page takes optional url, select_page and close_page take page ID. An optional page targets a specific tab. stop closes the shared browser."
             }
             "room_release" => {
                 "ZeroCollab updates only. Use status (optional id) or intake to read results. Use check with repository, full commit, base and reviews to test your reviewed change. Only the owner-selected release manager can handoff or archive a check_id, set disposition on a handoff_id, list, stage a reviewed commit with repository and reviews, rehearse a release_id and manifest_sha, request its installation with those fields plus expected_manifest_sha and idempotency_key, verify a deployment_id, or rollback with expected_manifest_sha and idempotency_key to the immediately preceding installation. A queued deployment restarts ZeroCollab when turns finish. Stop cancels it."
@@ -103,6 +103,11 @@ pub fn project_tools() -> V {
             _ => continue,
         };
         item["description"] = json!(description);
+        if item["name"] == "room_browser"
+            && let Some(fields) = item["inputSchema"]["properties"].as_object_mut()
+        {
+            fields.retain(|key, _| !matches!(key.as_str(), "fps" | "max_seconds" | "recording_id"));
+        }
         if item["name"] == "room_repository" {
             item["inputSchema"]["required"] = json!([]);
         }
@@ -139,7 +144,11 @@ fn matches_schema(rule: &V, val: &V) -> bool {
 pub fn arguments(name: &str, mut data: V) -> Result<V> {
     let project_turn;
     let spec = if matches!(name, "room_turn" | "room_plugin") {
-        project_turn = if name == "room_turn" { turn_tool() } else { plugin_tool() };
+        project_turn = if name == "room_turn" {
+            turn_tool()
+        } else {
+            plugin_tool()
+        };
         &project_turn["inputSchema"]
     } else {
         &tools()

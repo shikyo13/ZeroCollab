@@ -16,6 +16,10 @@ In **Live**, select an agent or a handoff to open its task. The progress bar cou
 
 In **Chat**, type `@` to choose teammates anywhere in a message. Mention several people to send them the same message. Enter or Ctrl+Enter sends it. Shift+Enter starts a new line.
 
+Choose **Chat → More → Shared browser** to open a page with the team. Select **Take control** to interact, **Release** to hand the page back, **Attach screenshot** to add the current view to your draft or **Stop** to close the project browser. The shared browser uses a temporary Edge, Chrome or Chromium profile. **Web research** opens a separate private window.
+
+Agents can navigate, inspect elements, enter text, operate controls and manage tabs with `room_browser`. Screenshots appear in project chat and include an `image_url` that works with `room_image` and `room_markup`.
+
 Use a team decision in **Chat** for independent positions, critiques, a proposal and votes. A project supervisor can also call a panel for a consequential decision. The room withholds each round's submissions until reveal. This separates ordinary delivery between participants sharing your account and files. Anyone with direct access to the local database can read its contents.
 
 ## Existing projects

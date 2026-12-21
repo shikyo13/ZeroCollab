@@ -5,8 +5,10 @@ use super::*;
 pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
-    let observe = matches!(name, "room_read" | "tools_listed" | "room_plugin" | "room_release")
-        || (name == "room_task" && args["action"] == "get");
+    let observe = matches!(
+        name,
+        "room_read" | "tools_listed" | "room_plugin" | "room_release" | "room_browser"
+    ) || (name == "room_task" && args["action"] == "get");
     let tx = conn.transaction_with_behavior(if observe {
         TransactionBehavior::Deferred
     } else {
@@ -23,10 +25,18 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     if observe {
         let result = match name {
             "tools_listed" => json!({"active":true}),
-            "room_plugin" | "room_release" => V::Null,
+            "room_plugin" | "room_release" | "room_browser" => V::Null,
             "room_task" => {
-                let id = args["task_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&task);
-                read(&tx, &config(&tx)?, &actor, &json!({"section":"tasks","task_id":id}))?
+                let id = args["task_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&task);
+                read(
+                    &tx,
+                    &config(&tx)?,
+                    &actor,
+                    &json!({"section":"tasks","task_id":id}),
+                )?
             }
             _ => read(&tx, &config(&tx)?, &actor, args)?,
         };
@@ -35,9 +45,15 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         // hold a SQLite transaction open across it.
         let result = if name == "room_plugin" {
             let info: V = serde_json::from_str(&raw)?;
-            let folder = info["review_root"].as_str().filter(|p| !p.is_empty())
-                .map(Path::new).or_else(|| path.parent()).context("Missing workspace")?;
+            let folder = info["review_root"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(Path::new)
+                .or_else(|| path.parent())
+                .context("Missing workspace")?;
             crate::studio::saved_plugin(args, folder)?
+        } else if name == "room_browser" {
+            browser::call(&conn, key, args)?
         } else if name == "room_release" {
             #[cfg(windows)]
             {
@@ -48,7 +64,11 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
         } else {
             result
         };
-        let mut event = providers::evidence(name, args);
+        let mut event = if name == "room_browser" {
+            json!({"action":args["action"],"page":result["page"],"image_url":result["image_url"]})
+        } else {
+            providers::evidence(name, args)
+        };
         if event.is_object() {
             event["returned_bytes"] = json!(result.to_string().len());
         }
@@ -751,16 +771,7 @@ fn invoke(
             }
         }
         "room_repository" | "room_team_builder" => requests::tool(tx, &c, task, actor, name, args)?,
-        "room_browser" => {
-            if matches!(action, "list" | "get" | "status") {
-                json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
-            } else {
-                let id = ops::ticket(tx, name, &event.to_string(), &actor, "user", "", &task)?;
-                activity(tx, &task, &actor, name, &format!("Request {id} · {action}"))?;
-                json!({"request":id,"state":"open","executed":false})
-            }
-        }
-        _ => bail!("No connected handler for {name}"),
+                _ => bail!("No connected handler for {name}"),
     };
     // Workspace operations are also used from the owner UI. Preserve the
     // actual agent's attribution in this transaction.

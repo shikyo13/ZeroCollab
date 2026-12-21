@@ -796,6 +796,11 @@ impl Studio {
                 }
                 self.room_sync(data)
             }
+            "browser" => {
+                if v["stream"] == self.board.stream {
+                    self.browser_reply(data);
+                }
+            }
             "resource" => {
                 self.pending = false;
                 if v["stream"] == self.board.stream && v["op"] == "message" {

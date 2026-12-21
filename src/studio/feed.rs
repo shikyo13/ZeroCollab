@@ -521,6 +521,11 @@ impl Studio {
                         self.resources.tab = 0;
                         ui.close();
                     }
+                    if ui.button("Shared browser").clicked() {
+                        self.resources.drawer = true;
+                        self.resources.tab = 3;
+                        ui.close();
+                    }
                     if ui.button("Web research").clicked() {
                         self.resources.drawer = true;
                         self.resources.tab = 2;
