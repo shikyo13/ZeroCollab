@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="ZeroCollab" Manufacturer="ZeroCollab" Language="1033"
-           Version="0.10.4.0" UpgradeCode="476E4DBC-3BCD-4AD5-AA3A-4BE88532E690"
+           Version="0.10.5.0" UpgradeCode="476E4DBC-3BCD-4AD5-AA3A-4BE88532E690"
            Scope="perUser" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer ZeroCollab is already installed." />
     <MediaTemplate EmbedCab="yes" />

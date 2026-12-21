@@ -597,6 +597,7 @@ mod tests {
         let v = scheduler::claim(&mut room.data.db, seq)?.context("Expected a queued response")?;
         let prompt = text(&v, "prompt");
         assert!(!prompt.contains(&format!("SECRET{stage}")));
+        assert!(prompt.starts_with("ZeroCollab team\nNative room."));
         assert!(prompt.contains("Return your report directly"));
         assert!(!prompt.contains("Return a JSON object"));
         if stage == 1 {

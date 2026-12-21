@@ -233,6 +233,46 @@ fn project_history_search_includes_failures_and_old_evidence() -> Result<()> {
 }
 
 #[test]
+fn panel_turn_reaches_paired_and_local_workers() -> Result<()> {
+    let (dir, mut room) = home();
+    start_project(
+        &mut room,
+        dir.path().to_str().unwrap(),
+        "Test the claims",
+        0,
+    )?;
+    let lead = scheduler::claim_paired(&mut room.data.db, 0)?.context("No lead")?;
+    let mut ask = reply(&lead, "panel", "");
+    ask["report"]["text"] = json!("Check the control group");
+    finish(&mut room.data.db, text(&lead, "key"), &ask)?;
+    let mut frame = scheduler::claim_paired(&mut room.data.db, 1)?.context("No panel turn")?;
+    frame["seq"] = json!(0);
+    assert!(text(&frame, "prompt").contains("Return your report directly"));
+    let (tx, rx) = mpsc::channel();
+    let host = thread::spawn(move || {
+        crate::bridge::network::serve(
+            "127.0.0.1:0".parse().unwrap(),
+            |invite| tx.send(invite).unwrap(),
+            |request, _, _| Ok(reply(request, "answer", "")),
+        )
+    });
+    let stop = AtomicBool::new(false);
+    let mut peer = Backend::network(&rx.recv()?, &stop)?;
+    let db = PathBuf::from(room.data.db.path().unwrap());
+    let result = peer.room_turn(frame.clone(), &stop, &db)?;
+    peer.committed();
+    host.join().unwrap()?;
+    assert_eq!(result["report"]["decision"], "answer");
+
+    // Exercise the same request check the local model uses, without
+    // connecting to an installed server.
+    frame["provider"] = json!("local");
+    frame["model"] = json!("local-fixture");
+    assert_eq!(providers::local_prompt(&frame)?, text(&frame, "prompt"));
+    Ok(())
+}
+
+#[test]
 fn paired_worker_investigates_and_posts_through_the_running_project() -> Result<()> {
     use crate::{bridge::network, transport::Run};
     let (dir, mut room) = home();

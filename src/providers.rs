@@ -100,9 +100,7 @@ pub(crate) fn local_turn(
     Ok(v)
 }
 
-// Tool calls execute under the same user and in the selected folder as signed-in clients.
-pub fn local_chat(frame: &V) -> Result<V> {
-    let t = Instant::now();
+pub(crate) fn local_prompt(frame: &V) -> Result<&str> {
     let prompt = field(frame, "prompt")?;
     let key = field(frame, "key")?;
     ensure!(
@@ -113,6 +111,14 @@ pub fn local_chat(frame: &V) -> Result<V> {
             && prompt.starts_with("ZeroCollab team\nNative room."),
         "Invalid local request"
     );
+    Ok(prompt)
+}
+
+// Tool calls execute under the same user and in the selected folder as signed-in clients.
+pub fn local_chat(frame: &V) -> Result<V> {
+    let t = Instant::now();
+    let prompt = local_prompt(frame)?;
+    let key = field(frame, "key")?;
     let id = profile_model(&json!({"engine":"local","model":frame["model"],"port":frame["port"]}))?
         .to_owned();
     let port = frame["port"].as_u64().context("Missing port")?;
@@ -721,7 +727,6 @@ fn parse_client(
                 "turn.completed" => {
                     usage = v["usage"].clone();
                     done = true;
-                    finished.store(true, std::sync::atomic::Ordering::Release);
                     progress("Turn complete", &v);
                 }
                 "turn.failed" => bail!(explain(line)),
@@ -848,6 +853,11 @@ fn parse_client(
                 _ => {}
             },
             _ => bail!("Unknown provider"),
+        }
+        if done {
+            // A completed turn need not wait for client teardown. Keep
+            // draining the pipe so already buffered errors still win.
+            finished.store(true, std::sync::atomic::Ordering::Release);
         }
     }
     ensure!(
@@ -1568,7 +1578,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn codex_completion_survives_a_client_waiting_for_teardown() -> Result<()> {
+    fn provider_completion_survives_a_client_waiting_for_teardown() -> Result<()> {
         use std::{
             io::{Read, Write},
             net::{TcpListener, TcpStream},
@@ -1576,52 +1586,59 @@ mod tests {
         if let Ok(address) = std::env::var("ZC_WAIT_AFTER_COMPLETE") {
             let mut handshake = TcpStream::connect(address)?;
             let mut out = std::io::stdout().lock();
-            writeln!(
-                out,
-                "\n{}",
-                json!({"type":"thread.started","thread_id":"session"})
-            )?;
-            writeln!(
-                out,
-                "{}",
-                json!({"type":"item.completed","item":{"type":"agent_message","text":"complete report"}})
-            )?;
-            writeln!(
-                out,
-                "{}",
-                json!({"type":"turn.completed","usage":{"input_tokens":11}})
-            )?;
+            let who = std::env::var("ZC_TEST_COMPLETION_PROVIDER")?;
+            let usage = json!({"input_tokens":11});
+            let events = match who.as_str() {
+                "codex" => vec![
+                    json!({"type":"thread.started","thread_id":"session"}),
+                    json!({"type":"item.completed","item":{"type":"agent_message","text":"complete report"}}),
+                    json!({"type":"turn.completed","usage":usage}),
+                ],
+                "opus" => vec![
+                    json!({"type":"system","subtype":"init","session_id":"session","model":model("opus")?}),
+                    json!({"type":"result","subtype":"success","session_id":"session","is_error":false,"result":"complete report","usage":usage}),
+                ],
+                "gemini" => vec![
+                    json!({"event":"init","conversation_id":"session","init":{"model":model("gemini")?}}),
+                    json!({"event":"result","result":{"status":"SUCCESS","conversation_id":"session","response":"complete report","usage":usage}}),
+                ],
+                _ => bail!("Unexpected fixture provider"),
+            };
+            writeln!(out, "\n{}", String::from_utf8(stream(&events))?)?;
             out.flush()?;
             handshake.set_read_timeout(Some(Duration::from_secs(15)))?;
             handshake.read_exact(&mut [0u8])?;
             handshake.write_all(b"ok")?;
             std::process::exit(0)
         }
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let test = std::thread::current();
-        let mut command = Command::new(std::env::current_exe()?);
-        command
-            .args(["--exact", test.name().context("test name")?, "--nocapture"])
-            .env("ZC_WAIT_AFTER_COMPLETE", listener.local_addr()?.to_string());
-        let tmp = tempfile::tempdir()?;
-        let (exit, answer, _) = runner::stream_until(
-            command,
-            vec![],
-            &AtomicBool::new(false),
-            Duration::MAX,
-            tmp.path(),
-            |out, signal| consume_reply("codex", model("codex")?, out, signal, |_, _| {}),
-        )?;
-        assert!(exit.is_none());
-        let mut client = listener.accept()?.0;
-        client.set_read_timeout(Some(Duration::from_secs(15)))?;
-        client.write_all(b"!")?;
-        let mut received = [0u8; 2];
-        client.read_exact(&mut received)?;
-        assert_eq!(&received, b"ok");
-        let answer = answer?;
-        assert_eq!(answer["response"], "complete report");
-        assert_eq!(answer["usage"]["input_tokens"], 11);
+        for who in ["codex", "opus", "gemini"] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let test = std::thread::current();
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", test.name().context("test name")?, "--nocapture"])
+                .env("ZC_TEST_COMPLETION_PROVIDER", who)
+                .env("ZC_WAIT_AFTER_COMPLETE", listener.local_addr()?.to_string());
+            let tmp = tempfile::tempdir()?;
+            let (exit, answer, _) = runner::stream_until(
+                command,
+                vec![],
+                &AtomicBool::new(false),
+                Duration::MAX,
+                tmp.path(),
+                |out, signal| consume_reply(who, model(who)?, out, signal, |_, _| {}),
+            )?;
+            assert!(exit.is_none(), "{who} waited for client exit");
+            let mut client = listener.accept()?.0;
+            client.set_read_timeout(Some(Duration::from_secs(15)))?;
+            client.write_all(b"!")?;
+            let mut received = [0u8; 2];
+            client.read_exact(&mut received)?;
+            assert_eq!(&received, b"ok");
+            let answer = answer?;
+            assert_eq!(answer["response"], "complete report");
+            assert_eq!(answer["usage"]["input_tokens"], 11);
+        }
         Ok(())
     }
 
