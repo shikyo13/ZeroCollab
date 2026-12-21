@@ -569,20 +569,39 @@ fn handoff(text: &str) -> V {
             .to_ascii_lowercase();
         // A quoted decision can be the last block in a reply. Keep its
         // introduction even across blank lines and Markdown fences.
-        let intro = lead.trim_end_matches(|c: char| !c.is_alphanumeric());
-        let example = intro.ends_with("for instance")
-            || intro.ends_with("like so")
-            || intro.ends_with("e.g")
-            || intro.ends_with("would look like")
-            || intro.split(|ch: char| !ch.is_alphabetic()).any(|word| {
-                matches!(
-                    word,
-                    "example" | "sample" | "template" | "quoted" | "illustration"
-                )
-            }) && (lead.ends_with(':')
-                || intro.ends_with("would be")
-                || intro.ends_with("example")
-                || intro.ends_with("below"));
+        // Recognize an introduction, not subject words in the results
+        // ("verified the fresh sample" is a real handoff).
+        let intro = lead.trim_matches(|c: char| !c.is_alphanumeric());
+        let caption = ["here is ", "here's ", "this is ", "for "]
+            .into_iter()
+            .find_map(|prefix| intro.strip_prefix(prefix))
+            .unwrap_or(intro);
+        let caption = caption
+            .strip_prefix("an ")
+            .or_else(|| caption.strip_prefix("a "))
+            .unwrap_or(caption);
+        let example = matches!(
+            caption,
+            "example" | "sample" | "template" | "quoted" | "illustration" | "suppose"
+        ) || caption.starts_with("suppose ")
+            || (caption.starts_with("example ") && lead.ends_with(':'))
+            || matches!(
+                caption,
+                "example would be" | "example below" | "example format"
+            )
+            || caption.starts_with("sample response")
+            || caption.starts_with("quoted response")
+            || [
+                "for example",
+                "for instance",
+                "like so",
+                "e.g",
+                "would look like",
+                "such as",
+                "say",
+            ]
+            .iter()
+            .any(|cue| intro == *cue || intro.strip_suffix(*cue).is_some_and(|s| s.ends_with(' ')));
         let separated = !example
             && gap.rsplit_once('\n').map_or(
                 gap.trim().is_empty() || (previous_report && !gap.contains(char::is_alphanumeric)),
@@ -1258,6 +1277,9 @@ mod tests {
             format!("For instance:\n{finish}"),
             format!("e.g.\n\n{finish}"),
             format!("Like so\n{finish}"),
+            format!("Such as:\n{finish}"),
+            format!("Say:\n{finish}"),
+            format!("Suppose the agent sends:\n{finish}"),
             format!("An example would be\n{finish}"),
             format!("For instance:\n```json\n{finish}\n```"),
             format!("Example format:\n```json\n{finish}\n```"),
@@ -1282,6 +1304,20 @@ mod tests {
             format!("{finish}\n{finish}"),
         ] {
             assert_eq!(handoff(&text)["decision"], "finish");
+        }
+        for lead in [
+            "Verified the fresh sample:",
+            "Checked the 683-row sample and recorded results below.",
+            "Fixed the prompt template:",
+            "Audited all quoted materials below:",
+            "Verified all 300 example rows:",
+        ] {
+            let report = r#"{"decision":"handoff","to":"opus","text":"Review"}"#;
+            assert_eq!(handoff(&format!("{lead}\n{report}"))["decision"], "handoff");
+            assert_eq!(
+                handoff(&format!("{lead}\n```json\n{report}\n```"))["decision"],
+                "handoff"
+            );
         }
         let outer =
             format!("{{\"decision\":\"continue\",\"text\":\"Checking\",\"sample\":{finish}}}");

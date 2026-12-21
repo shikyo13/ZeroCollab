@@ -1,4 +1,5 @@
 use super::*;
+use decisions::linework_activity;
 use scheduler::{claim, finish};
 fn temporary_room() -> std::io::Result<tempfile::TempDir> {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
@@ -553,21 +554,6 @@ fn continue_at_a_checkpoint_keeps_the_same_run_and_defers_without_polling_a_mode
         1
     );
     Ok(())
-}
-
-fn linework_activity(db: &Connection, token: &str) -> Result<i64> {
-    // Exclude messages, search results and room writes that merely mention
-    // Linework. The separate source markers test what the agent retrieved.
-    Ok(db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (
-        label GLOB 'mcp__linework__*'
-        OR (label='call_mcp_tool' AND json_extract(event,'$.tool_info.parameters.ServerName')='linework' AND json_extract(event,'$.state')='DONE')
-        OR json_extract(event,'$.server')='linework'
-        OR (label IN ('command_execution','Bash','PowerShell','run_command') AND
-            (lower(coalesce(json_extract(event,'$.command'),json_extract(event,'$.input.command'),json_extract(event,'$.tool_info.parameters.CommandLine'))) LIKE '%lw %'
-             OR lower(event) LIKE '%lw.exe%')
-            AND coalesce(json_extract(event,'$.exit_code'),0)=0
-            AND coalesce(json_extract(event,'$.status'),'completed')!='in_progress')
-    )",[token],|r|r.get(0))?)
 }
 
 #[test]
@@ -1939,6 +1925,7 @@ fn research_review_preserves_the_original_request_dissent_and_discovery() -> Res
     assert!(evidence.contains(" NO") && evidence.contains(" YES"));
     assert!(evidence.contains("only use the summary"));
     assert!(evidence.contains("Source coverage unverified"));
+    assert!(evidence.contains("Linework unverified"), "{evidence}");
     let original: String = room.data.db.query_row(
         "SELECT json_extract(data,'$.reply.report.text') FROM receipts WHERE token=?1",
         [text(&lead, "key")],

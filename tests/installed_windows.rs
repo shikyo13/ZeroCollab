@@ -114,6 +114,32 @@ impl Desktop {
         println!("invoked {name}");
         Ok(())
     }
+    // UIA Invoke does not reproduce the editor's pointer-driven focus loss.
+    fn click_with_mouse(&self, name: &str) -> Result<()> {
+        let el = self.find(name, Some(UIA_ButtonControlTypeId.0))?;
+        self.check()?;
+        unsafe {
+            let r = el.CurrentBoundingRectangle()?;
+            let pos = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            ensure!(GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd);
+            SetCursorPos(pos.x, pos.y)?;
+            let clicks = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dwflags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: dwflags,
+                        ..Default::default()
+                    },
+                },
+            });
+            ensure!(SendInput(&clicks, std::mem::size_of::<INPUT>() as i32) == 2);
+        }
+        println!("mouse click {name}");
+        Ok(())
+    }
     fn type_into(&self, name: &str, value: &str) -> Result<()> {
         let el = self.find(name, Some(UIA_EditControlTypeId.0))?;
         unsafe {
@@ -496,7 +522,7 @@ impl Desktop {
                     self.click("Chat")?;
                     self.click("Just post")?;
                     self.type_into("Message", message)?;
-                    self.click("Send")?;
+                    self.click_with_mouse("Send")?;
                     self.find(message, None)?;
                     let edit = self.find("Message", Some(UIA_EditControlTypeId.0))?;
                     self.type_focused("Message", "check the denominator", edit)?;

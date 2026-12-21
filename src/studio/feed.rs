@@ -649,6 +649,15 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         "Save a local note about this workspace"
                     };
                     let caption = ui.small(if self.hosted { "Message" } else { "Note" });
+                    let editor = ui.make_persistent_id(("message", &self.channel));
+                    let return_focus = editor.with("after-send");
+                    // The pointer release on Send can surrender editor focus later
+                    // in that same pass. Restore it before processing the next input.
+                    if ui.data_mut(|data| data.remove_temp::<bool>(return_focus)) == Some(true)
+                        && !ui.input(|i| i.pointer.any_pressed())
+                    {
+                        ui.memory_mut(|m| m.request_focus(editor));
+                    }
                     let edit = ScrollArea::vertical()
                         .id_salt(("compose", &self.channel))
                         .max_width(width)
@@ -657,7 +666,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                             ui.add_enabled(
                                 !self.locked && (self.native || !self.pending),
                                 TextEdit::multiline(&mut self.message)
-                                    .id_salt(("message", &self.channel))
+                                    .id(editor)
                                     .desired_width(width)
                                     .desired_rows(3)
                                     .hint_text(hint),
@@ -719,6 +728,10 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                             }else{json!({"action":"message","update":self.message})};
                             self.change(packet);
                             edit.request_focus();
+                            if ui.input(|i| i.pointer.any_released()) {
+                                ui.data_mut(|data| data.insert_temp(return_focus, true));
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
                 });

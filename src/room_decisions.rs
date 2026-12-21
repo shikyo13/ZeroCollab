@@ -29,7 +29,7 @@ const NAMES: [&str; 4] = ["Positions", "Critiques", "Proposal", "Votes"];
 pub(super) fn instruction(stage: u64) -> Result<&'static str> {
     Ok(match stage {
         0 => {
-            "Independently solve or assess the question. Show the decisive evidence, assumptions and a falsifier. Keep this position private until submitted. Seek original evidence independently of any supervisor or peer summary."
+            "Independently solve or assess the question. Show the decisive evidence, assumptions and a falsifier. Keep this position private until submitted. Seek original evidence independently of any supervisor or peer summary. When inspecting project files, use the Linework MCP or run lw on the actual sources (for example lw outline or lw lines). A tool listing or path check does not read the source. Report any missing access."
         }
         1 => {
             "Check the revealed positions independently. Identify a specific counterexample, missing check or defensible point. Label open questions and cite original evidence. Avoid forced disagreement."
@@ -286,14 +286,38 @@ fn roll_call(db: &Connection, id: &str) -> Result<String> {
     Ok(lines.join("   ·   "))
 }
 
+pub(super) fn linework_activity(db: &Connection, token: &str) -> Result<i64> {
+    // Exclude messages, search results and room writes that merely mention
+    // Linework. Calls alone do not prove source coverage.
+    Ok(db.query_row("SELECT count(*) FROM tool_events WHERE token=?1 AND (
+        label GLOB 'mcp__linework__*'
+        OR (label='call_mcp_tool' AND json_extract(event,'$.tool_info.parameters.ServerName')='linework' AND json_extract(event,'$.state')='DONE')
+        OR json_extract(event,'$.server')='linework'
+        OR (label IN ('command_execution','Bash','PowerShell','run_command') AND
+            (lower(coalesce(json_extract(event,'$.command'),json_extract(event,'$.input.command'),json_extract(event,'$.tool_info.parameters.CommandLine'))) LIKE '%lw %'
+             OR lower(event) LIKE '%lw.exe%')
+            AND coalesce(json_extract(event,'$.exit_code'),0)=0
+            AND coalesce(json_extract(event,'$.status'),'completed')!='in_progress')
+    )",[token],|r|r.get(0))?)
+}
+
 // Only revealed, accepted turns count. A supervisor's account of the
 // investigation cannot replace its ballots or erase a scope warning.
 pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
-    let Some((question, expected)) = db
+    let Some((question, expected, requested_linework)) = db
         .query_row(
-            "SELECT question,json_array_length(roster) FROM panels WHERE id=?1",
+            "SELECT p.question,json_array_length(p.roster),
+                instr(lower(coalesce(w.details,p.question)),'linework') > 0
+             FROM panels p LEFT JOIN project_panels x ON x.panel=p.id
+             LEFT JOIN work w ON w.id=x.parent WHERE p.id=?1",
             [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -302,12 +326,13 @@ pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
     let mut q = db.prepare_cached("SELECT t.actor,json_extract(r.data,'$.reply.provider'),
         EXISTS(SELECT 1 FROM tool_events e WHERE e.token=r.token AND e.label NOT IN
           ('Workspace','Session','Hook','Message','Result','Tool error','Provider error','Turn complete','tools_listed')
-          AND e.label NOT GLOB 'room_*' AND e.label NOT GLOB 'mcp__zerocollab__*')
+          AND e.label NOT GLOB 'room_*' AND e.label NOT GLOB 'mcp__zerocollab__*'),r.token
         FROM panel_turns t JOIN receipts r ON r.id=(SELECT max(id) FROM receipts WHERE task=t.task)
         WHERE t.panel=?1 AND t.stage=0 AND t.visible=1 AND t.arrived=1 ORDER BY t.actor")?;
     let mut rows = q.query([id])?;
     let mut engines = BTreeSet::new();
     let mut missing = Vec::new();
+    let mut no_linework = Vec::new();
     let mut n = 0;
     while let Some(r) = rows.next()? {
         n += 1;
@@ -316,6 +341,9 @@ pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
         }
         if !r.get::<_, bool>(2)? {
             missing.push(format!("@{}", r.get::<_, String>(0)?));
+        }
+        if requested_linework && linework_activity(db, r.get_ref(3)?.as_str()?)? == 0 {
+            no_linework.push(format!("@{}", r.get::<_, String>(0)?));
         }
     }
     let mut issues = BTreeSet::new();
@@ -356,7 +384,10 @@ pub(super) fn review_record(db: &Connection, id: &str) -> Result<String> {
             missing.join(", ")
         ));
     }
-    if unverified {
+    if !no_linework.is_empty() {
+        lines.push(format!("Linework unverified · {}", no_linework.join(", ")));
+    }
+    if unverified || !no_linework.is_empty() {
         lines.push("Source coverage unverified".to_owned());
     }
     Ok(lines.join("\n"))
