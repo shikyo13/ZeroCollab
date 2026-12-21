@@ -28,6 +28,9 @@ mod legacy;
 pub(crate) mod materials;
 #[path = "room_ops.rs"]
 mod ops;
+#[cfg(windows)]
+#[path = "room_release.rs"]
+pub mod release;
 #[path = "room_requests.rs"]
 mod requests;
 #[path = "room_scheduler.rs"]
@@ -557,6 +560,14 @@ impl Room {
             }
         }
         let mut c = config(&tx)?;
+        #[cfg(windows)]
+        if action == "control" && op == "release_manager" {
+            let agent = text(cmd, "agent");
+            release::assign(&tx, &c, agent)?;
+            activity(&tx, "", "user", op, agent)?;
+            tx.commit()?;
+            return Ok(String::new());
+        }
         let id = match action {
             "control" => {
                 if op != "run" {
@@ -620,6 +631,10 @@ impl Room {
         }
         save(&tx, &c)?;
         tx.commit()?;
+        #[cfg(windows)]
+        if action == "pause" || (action == "control" && op == "stop") {
+            release::stop(&self.data.db, if action == "pause" { "" } else { text(cmd, "agent") })?;
+        }
         Ok(id)
     }
 }
@@ -1221,6 +1236,21 @@ pub(crate) fn run(
         }
         let rev = room.data.revision()?;
         if refresh || rev != seen {
+            #[cfg(windows)]
+            if lab.is_none() && checking.is_none()
+                && local.as_ref().is_none_or(|t| t.active.is_empty())
+                && worker.as_ref().is_none_or(|link| link.key.is_empty())
+                && !paused(&room.data.db)?
+            {
+                match release::deploy::launch(&room.data.db) {
+                    Ok(true) => {
+                        publish(json!({"type":"install_release"}))?;
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(e) => publish(json!({"type":"room_error","text":format!("{e:#}")}))?,
+                }
+            }
             let state = worker
                 .as_ref()
                 .map(Link::receipt)

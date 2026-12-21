@@ -43,7 +43,8 @@ wry = { version = "0.57.3", optional = true, default-features = false, features 
 windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
     "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",
-    "Win32_System_IO", "Win32_System_Pipes", "Win32_System_JobObjects", "Win32_System_Threading"
+    "Win32_System_IO", "Win32_System_Pipes", "Win32_System_JobObjects", "Win32_System_Threading",
+    "Win32_System_ApplicationInstallationAndServicing"
 ] }
 
 [dev-dependencies]

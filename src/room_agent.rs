@@ -5,7 +5,7 @@ use super::*;
 pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
-    let observe = matches!(name, "room_read" | "tools_listed" | "room_plugin")
+    let observe = matches!(name, "room_read" | "tools_listed" | "room_plugin" | "room_release")
         || (name == "room_task" && args["action"] == "get");
     let tx = conn.transaction_with_behavior(if observe {
         TransactionBehavior::Deferred
@@ -23,7 +23,7 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     if observe {
         let result = match name {
             "tools_listed" => json!({"active":true}),
-            "room_plugin" => V::Null,
+            "room_plugin" | "room_release" => V::Null,
             "room_task" => {
                 let id = args["task_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&task);
                 read(&tx, &config(&tx)?, &actor, &json!({"section":"tasks","task_id":id}))?
@@ -38,6 +38,13 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
             let folder = info["review_root"].as_str().filter(|p| !p.is_empty())
                 .map(Path::new).or_else(|| path.parent()).context("Missing workspace")?;
             crate::studio::saved_plugin(args, folder)?
+        } else if name == "room_release" {
+            #[cfg(windows)]
+            {
+                release::tool(&conn, key, &actor, args)?
+            }
+            #[cfg(not(windows))]
+            bail!("ZeroCollab releases require Windows")
         } else {
             result
         };
@@ -744,7 +751,7 @@ fn invoke(
             }
         }
         "room_repository" | "room_team_builder" => requests::tool(tx, &c, task, actor, name, args)?,
-        "room_release" | "room_browser" => {
+        "room_browser" => {
             if matches!(action, "list" | "get" | "status") {
                 json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
             } else {

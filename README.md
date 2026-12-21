@@ -18,6 +18,12 @@ Use a team decision in **Chat** for independent positions, critiques, a proposal
 
 Upgrades retain Rust project data. The default location is `%LOCALAPPDATA%\ZeroCollab`. In **Settings → Projects → Import project or chat**, choose the earlier project folder to include its decision log and archived tasks, or select a database or coordination export. Use an empty, paused project for a project import. You can add a Codex or Claude JSONL conversation separately. Keep the original files. Import copies historical records and leaves old jobs, logins and approval rights inactive.
 
+## ZeroCollab updates
+
+In **Team**, select **Release manager** on one agent to grant permission. Selecting another agent transfers it. Select the current manager again to revoke it. The grant covers ZeroCollab itself. Stop cancels queued updates.
+
+Use `room_review` with the full Git commit as the revision. The author can submit the approved change with `room_release check` and read status. The release manager can build the reviewed commit, rehearse the MSI in a temporary folder, request installation, verify the installed files and roll back to the immediately previous installation. An update restarts ZeroCollab after active turns finish.
+
 ## Build on Windows x64
 
 Use Rust 1.94 or later with the MSVC toolchain, Windows build tools, CMake and WiX. From the repository root, run the following in PowerShell.

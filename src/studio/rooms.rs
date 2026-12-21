@@ -922,6 +922,18 @@ impl Studio {
                         self.admin.lead_dirty = true;
                         self.admin.tab = 0;
                     }
+                    if self.native {
+                        let assigned = self.runtime["release_manager"] == *k;
+                        if ui.selectable_label(assigned, "Release manager")
+                            .on_hover_text(if assigned {
+                                "Revoke permission to update ZeroCollab"
+                            } else {
+                                "Assign ZeroCollab updates and rollback to this agent"
+                            }).clicked()
+                        {
+                            command = Some(("release_manager", if assigned { String::new() } else { k.clone() }, json!({})));
+                        }
+                    }
                     let paused = v["paused"] == true;
                     if ui
                         .button(if paused { "Resume agent" } else { "Stop agent" })

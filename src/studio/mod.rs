@@ -1153,6 +1153,11 @@ impl Studio {
         for i in 0..64 {
             let Some(s) = &self.session else { break };
             match s.incoming.try_recv() {
+                Ok(v) if v["type"] == "install_release" && self.native => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 Ok(v) => self.accept(v),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.session = None;

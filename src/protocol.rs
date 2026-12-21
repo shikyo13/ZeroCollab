@@ -92,7 +92,7 @@ pub fn project_tools() -> V {
                 "Record a shared browser request or see outstanding requests. Use your connected browser tools for direct interaction."
             }
             "room_release" => {
-                "Track a release request, its references and its status. A saved request is not a deployment."
+                "ZeroCollab updates only. Use status (optional id) or intake to read results. Use check with repository, full commit, base and reviews to test your reviewed change. Only the owner-selected release manager can handoff or archive a check_id, set disposition on a handoff_id, list, stage a reviewed commit with repository and reviews, rehearse a release_id and manifest_sha, request its installation with those fields plus expected_manifest_sha and idempotency_key, verify a deployment_id, or rollback with expected_manifest_sha and idempotency_key to the immediately preceding installation. A queued deployment restarts ZeroCollab when turns finish. Stop cancels it."
             }
             "room_repository" => {
                 "List linked repositories and request status with action list. Suggest an absolute path with action add (secondary) or replace (primary), reason and optional create. The owner can apply it from Requests. Check state applied before relying on the change."
@@ -159,6 +159,11 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
             *v = json!(id.to_string());
         }
     };
+    if name == "room_release"
+        && let Some(ids) = args.get_mut("reviews").and_then(V::as_array_mut)
+    {
+        ids.iter_mut().for_each(normalize);
+    }
     if matches!(name, "room_review" | "room_followup") {
         for field in ["review_id", "followup_id"] {
             if let Some(id) = args.get_mut(field) {
