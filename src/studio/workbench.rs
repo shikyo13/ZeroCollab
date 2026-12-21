@@ -335,8 +335,7 @@ impl Studio {
                             json!({"paired":false,"standby":self.desk.standby}),
                         );
                     }
-                    if !project
-                        && cfg!(windows)
+                    if cfg!(windows)
                         && ui
                             .add_enabled(can, Button::new("Pair room"))
                             .on_hover_text(
@@ -351,17 +350,25 @@ impl Studio {
                         );
                     }
                 });
-                if project {
-                    return;
-                }
-                ui.collapsing("Network worker",|ui|{
-                    ui.small("Run zc-provider.exe --serve-room PRIVATE_IP:0 on the signed-in PC. Paste its one-use invitation below within 3 minutes. Only connect to a worker you trust with these tasks and files.");
-                    let label=ui.label("Worker invitation");
-                    ui.horizontal_wrapped(|ui|{
-                        ui.add(TextEdit::singleline(&mut self.desk.network_invite).password(true).desired_width((ui.available_width()-156.).max(140.))).labelled_by(label.id);
-                        if primary(ui,p,"Connect worker",can&&!self.desk.network_invite.trim().is_empty()){
-                            let invitation=std::mem::take(&mut self.desk.network_invite);
-                            self.control("connect","",json!({"invite":invitation.trim(),"standby":self.desk.standby}));
+                ui.collapsing("Network worker", |ui| {
+                    ui.small("On the signed-in PC, run this from the project folder.");
+                    ui.monospace("zc-provider.exe --serve-room PRIVATE_IP:0");
+                    let label = ui.label("One-use invitation from a trusted worker");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.desk.network_invite)
+                                .password(true)
+                                .desired_width((ui.available_width() - 156.).max(140.)),
+                        )
+                        .labelled_by(label.id);
+                        let ready = can && !self.desk.network_invite.trim().is_empty();
+                        if primary(ui, p, "Connect worker", ready) {
+                            let invitation = std::mem::take(&mut self.desk.network_invite);
+                            self.control(
+                                "connect",
+                                "",
+                                json!({"invite":invitation.trim(),"standby":self.desk.standby}),
+                            );
                         }
                     });
                 });

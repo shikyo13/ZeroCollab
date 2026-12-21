@@ -12,6 +12,8 @@ ZeroCollab is a Windows desktop app for running research and development project
 4. Open a card to inspect progress, steer the next turn, pause or retry. Delete removes a card from the queue and board. Use Undo to restore it with its dependencies. Use **History → Records** to search older decisions, notes and results. **History → Attempts** shows the prompts, public answers and tool records the CLI provided. A requested model can differ from what the provider reports. Missing provider metadata stays unverified.
 5. Closing the window during active or scheduled work minimizes ZeroCollab. To stop, use **Pause** or choose **Quit and interrupt work** in the project menu. A previously connected local team resumes its queue on restart. Check interrupted jobs for missing results before retrying.
 
+To run the queue on a second computer, start the installed `zc-provider.exe --serve-room PRIVATE_IP:0` with the worker’s private IP address and the project as its working directory. The worker uses the current folder or `ZEROCOLLAB_WORKSPACE` and its own signed-in clients. In **Settings → Work queue → Network worker** on the project computer, paste the trusted worker’s one-use invitation within three minutes. Select **Stay available for new work** to connect before starting a goal, then **Connect worker**. Project tools reach the original room. Files stay on their respective computers.
+
 In **Live**, select an agent or a handoff to open its task. The progress bar counts completed cards.
 
 In **Chat**, type `@` to choose teammates anywhere in a message. Mention several people to send them the same message. Enter or Ctrl+Enter sends it. Shift+Enter starts a new line.
