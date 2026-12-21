@@ -565,6 +565,8 @@ impl Studio {
         }
         self.board = Board::default();
         self.live = Live::default();
+        self.team = V::Null;
+        self.motion.undo = None;
         self.files = files::Files::default();
         self.resources = Default::default();
         self.tools = Default::default();
@@ -1123,11 +1125,12 @@ impl Studio {
     fn keep_running(&self) -> bool {
         self.native
             && !self.quitting
-            && self.runtime["paused"] != true
-            && items(&self.runtime, "jobs").iter().any(|j| {
-                j["state"] == "running"
-                    || (j["state"] == "queued" && self.runtime["link"]["connected"] == true)
-            })
+            && (self.runtime["link"]["background_work"] == true
+                || self.runtime["paused"] != true
+                    && items(&self.runtime, "jobs").iter().any(|j| {
+                        j["state"] == "running"
+                            || (j["state"] == "queued" && self.runtime["link"]["connected"] == true)
+                    }))
     }
     fn handle_close(&self, ctx: &egui::Context) {
         if self.keep_running() && ctx.input(|i| i.viewport().close_requested()) {
@@ -1429,6 +1432,8 @@ fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
     assert!(studio.keep_running());
     studio.runtime["paused"] = json!(true);
     assert!(!studio.keep_running());
+    studio.runtime["link"]["background_work"] = json!(true);
+    assert!(studio.keep_running());
 }
 
 #[cfg(test)]

@@ -1020,15 +1020,67 @@ fn scheduler_obeys_eligibility_delay_and_limits() {
     assert_eq!(r.data.snapshot().unwrap()["tasks"][0]["status"], "blocked");
 }
 #[test]
+fn switch_while_answering_keeps_the_running_turn_in_its_project() -> Result<()> {
+    let (dir, mut room) = home();
+    control(&mut room, "project_add", json!({"name":"Other"}))?;
+    let other: String = room.catalog.db.query_row(
+        "SELECT id FROM projects WHERE name='Other'", [], |r| r.get(0)
+    )?;
+    send(&mut room, json!({"action":"message","channel":"general","update":"@opus inspect the result"}))?;
+    send(&mut room, json!({"action":"resume"}))?;
+    let mut team = LocalTeam::connect(&room, &json!({"standby":true}))?;
+    team.remember(&room)?;
+    let frame = call(&mut room, 0, "opus");
+    let (answer, rx) = mpsc::channel();
+    let (_events, tools) = mpsc::channel();
+    team.active.push(Flight {
+        key: text(&frame, "key").to_owned(),
+        stop: Arc::new(AtomicBool::new(false)),
+        rx,
+        tools,
+        received: None,
+        pending_events: Default::default(),
+        started: std::time::Instant::now(),
+        timeout: Duration::MAX,
+    });
+    room.workers.local = Some(team);
+    control(&mut room, "project_switch", json!({"id":other}))?;
+    let events = |v: V| {
+        assert!(!v.to_string().contains("inspect the result"));
+        Ok(())
+    };
+    let (_, busy, wait) = room.tick_projects(&events)?;
+    assert!(busy);
+    answer.send(Ok(reply(&frame, "answer", ""))).unwrap();
+    std::thread::sleep(wait);
+    assert!(!room.tick_projects(&events)?.1);
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_,i64>(0))?, 0);
+    control(&mut room, "project_switch", json!({"id":"home"}))?;
+    assert!(!paused(&room.data.db)?);
+    assert_eq!(room.data.db.query_row("SELECT token FROM receipts", [], |r| r.get::<_,String>(0))?, frame["key"]);
+    control(&mut room, "project_switch", json!({"id":other}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    room.resume_projects(&events)?;
+    assert_eq!(room.id, other);
+    control(&mut room, "project_switch", json!({"id":"home"}))?;
+    assert!(room.workers.local.is_some());
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_,i64>(0))?, 1);
+    Ok(())
+}
+
+#[test]
 fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     let (_d, mut r) = home();
     send(&mut r, json!({"action":"resume"})).unwrap();
-    for msg in ["quoted @codex text", "a note\n@opus"] {
+    for (msg, actor) in [("quoted @codex text", "codex"), ("a note\n@opus", "opus")] {
         send(
             &mut r,
             json!({"action":"message","channel":"general","update":msg}),
         )
         .unwrap();
+        let turn = call(&mut r, 0, actor);
+        deliver(&mut r, &turn, "answer", "").unwrap();
     }
     assert!(claim(&mut r.data.db, 0).unwrap().is_none());
     send(
@@ -1058,9 +1110,8 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
             r.get(0)
         })
         .unwrap();
-    assert!(control(&mut r, "project_switch", json!({"id":other})).is_err());
     let old = r.stream.clone();
-    send(&mut r, json!({"action":"pause"})).unwrap();
+    assert!(!paused(&r.data.db).unwrap());
     control(&mut r, "project_switch", json!({"id":other})).unwrap();
     assert_ne!(
         config(&r.data.db).unwrap()["agents"]["codex"]["env_account"],
@@ -2371,6 +2422,14 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
         )?,
         74
     );
+    let old_decision = view::journal(
+        &room.data.db,
+        &json!({"source":"Records","query":"Root cause 0"}),
+    )?;
+    let hits = old_decision["entries"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["kind"], "decision");
+    assert!(text(&hits[0], "body").contains("Root cause 0"));
     assert_eq!(
         room.data
             .db

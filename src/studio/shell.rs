@@ -240,7 +240,7 @@ impl Studio {
                             },
                         );
                         if let Some(id) = switch {
-                            if self.dirty() || !paused {
+                            if self.dirty() {
                                 self.admin.tab = 5;
                                 self.page = Page::Rooms;
                             } else {

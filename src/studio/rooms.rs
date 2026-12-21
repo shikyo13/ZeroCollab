@@ -468,9 +468,6 @@ impl Studio {
             }
         });
         let stopped = self.runtime["paused"] == true;
-        if !stopped {
-            ui.label("Stop the room before switching projects.");
-        }
         if self.native {
             ui.collapsing("Import project or chat", |ui| {
                 let label = ui.strong("Folder or file");
@@ -507,7 +504,7 @@ impl Studio {
         }
         let mut toggle = None;
         let mut target = None;
-        let can = stopped && !self.dirty();
+        let can = (self.native || stopped) && !self.dirty();
         for row in items(&self.admin.value, "projects")
             .iter()
             .filter(|q| self.native || q["archived"] != true)
@@ -526,7 +523,7 @@ impl Studio {
                         }
                     } else if ui
                         .add_enabled(can, Button::new(format!("Open {name}")))
-                        .on_disabled_hover_text("Stop the room and save or clear drafts first.")
+                        .on_disabled_hover_text("Save or clear drafts first.")
                         .clicked()
                     {
                         target = Some(id.to_owned());
