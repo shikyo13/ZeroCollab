@@ -312,14 +312,8 @@ impl Studio {
             }
             if !waiting {
                 ui.checkbox(&mut self.desk.standby, "Stay available for new work");
-                if paused {
-                    ui.horizontal_wrapped(|ui|{
-                        if primary(ui,p,"Resume project",true){self.change(json!({"action":"resume"}));}
-                        ui.label("Then choose where your agents run. Your requests stay queued until you connect.");
-                    });
-                } else if count == 0 {
-                    ui.label("Mark a task ready on the board or address a teammate in chat.");
-                } else {
+                if paused && primary(ui, p, "Resume project", true) {
+                    self.change(json!({"action":"resume"}));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if project {
@@ -380,7 +374,7 @@ impl Studio {
         let mut show = None;
         let jobs = items(&self.runtime, "jobs");
         if jobs.is_empty() {
-            ui.label("The queue is clear. See Activity for completed turns.");
+            ui.label("Queue empty");
         }
         for j in jobs {
             let state = field(j, "state");
@@ -784,7 +778,6 @@ impl Studio {
                     self.board.revision,
                     field(&self.runtime["link"], "status")
                 ));
-                ui.label("This room runs inside ZeroCollab. No web server is exposed.");
                 ui.small(format!(
                     "Repository   {}",
                     field(&self.settings, "repository")
@@ -963,8 +956,6 @@ impl Studio {
                     self.control(kind, "", json!({"text":self.desk.drafts[index].trim()}));
                 }
             });
-        } else {
-            ui.label("Request a review or a follow-up from a task’s routing panel.");
         }
         let mut pin = None;
         let mut resolve = None;
@@ -1024,7 +1015,9 @@ impl Studio {
                     let response = match (k, field(r, "proposal")) {
                         ("room_repository", "add") => Some(("Link folder", "link_repository")),
                         ("room_repository", "replace") => Some(("Make active", "repository")),
-                        ("room_team_builder", "member") => Some(("Add teammate", "add_proposed_member")),
+                        ("room_team_builder", "member") => {
+                            Some(("Add teammate", "add_proposed_member"))
+                        }
                         _ => None,
                     };
                     if let Some((label, op)) = response {

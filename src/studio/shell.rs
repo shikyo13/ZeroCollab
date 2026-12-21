@@ -53,7 +53,10 @@ impl Studio {
                 z(&[(21., 5.), (31., 2.), (9., 27.), (0., 29.)], rgb(0x9475fe));
                 z(&[(7., 22.), (32., 22.), (30., 29.), (0., 29.)], p.focus);
                 let overview = hit(ui, rect(x + 4., top + 4., w - 8., 47.), "Overview", "brand");
-                if overview.on_hover_text("Overview").clicked() {
+                if overview
+                    .on_hover_text(if native { "Home" } else { "Overview" })
+                    .clicked()
+                {
                     self.page = Page::Overview;
                 }
                 let mut entries = vec![
@@ -62,6 +65,7 @@ impl Studio {
                     (Page::Live, "Live"),
                 ];
                 if native {
+                    entries.insert(0, (Page::Overview, "Home"));
                     entries.push((Page::Files, "Files"));
                 }
                 entries.push((Page::Crew, if native { "Team" } else { "Crew" }));

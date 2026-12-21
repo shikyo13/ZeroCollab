@@ -274,8 +274,7 @@ impl Studio {
             ui.separator();
             ScrollArea::vertical().id_salt("resource-sheet").max_height(ctx.content_rect().height()*0.70).show(ui,|ui|{
                 if self.resources.tab==2{
-                    ui.label(title("Read beside your project",20.));
-                    ui.small("Open a private web window. Only the text you put in chat will reach the team.");
+                    ui.label(title("Private window",20.));
                     let c=ui.strong("Web address");
                     ui.add(TextEdit::singleline(&mut self.resources.url).hint_text("https://").desired_width(f32::INFINITY)).labelled_by(c.id);
                     ui.horizontal_wrapped(|ui|{
@@ -292,7 +291,7 @@ impl Studio {
                         }
                     });
                 }else if self.resources.tab==0{
-                    ui.label(title("Add to your next message",19.));
+                    ui.label(title("Attach a file",19.));
 
                     ui.horizontal_wrapped(|ui|{
                         let label=ui.label("File path");
@@ -306,7 +305,7 @@ impl Studio {
                     ui.add_space(14.);
                     let rows=items(&self.settings,"materials");
                     ui.label(title("Project attachments",18.));
-                    if rows.is_empty(){ui.colored_label(p.quiet,"Files posted to project chats will appear here.");}
+                    if rows.is_empty(){ui.colored_label(p.quiet,"No attachments");}
                     let mut show=None;
                     for v in rows{
                         ui.separator();

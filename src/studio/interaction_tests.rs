@@ -105,6 +105,32 @@ fn live_agent_opens_its_task_after_a_handoff() {
 }
 
 #[test]
+fn home_and_project_settings_open_from_the_sidebar() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.connected = true;
+    app.loading = false;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut time = 0.02;
+    step(&ctx, &mut app, vec![], time);
+    time += 0.02;
+    let out = step(&ctx, &mut app, vec![], time);
+    let home = find_bounds_by_label(&out, "Home").unwrap();
+    let board = find_bounds_by_label(&out, "Board").unwrap();
+    let settings = find_bounds_by_label(&out, "Settings").unwrap();
+    assert!(home.bottom() <= board.top() && board.bottom() <= settings.top());
+    click_at(&ctx, &mut app, home.center(), &mut time);
+    assert!(app.page == Page::Overview);
+    click_at(&ctx, &mut app, settings.center(), &mut time);
+    assert!(app.page == Page::Rooms);
+    assert_eq!(app.admin.tab, 0);
+}
+
+#[test]
 fn mouse_click_send_restores_chat_composer_focus() {
     let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),

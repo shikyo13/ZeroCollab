@@ -788,65 +788,51 @@ impl Studio {
             .iter()
             .find_map(V::as_str)
             .map(str::to_owned);
-        let paused = self.runtime["paused"] == true;
-        let connected = self.runtime["link"]["used"].is_number();
-        let key = review.as_deref();
-        let review_task = key.and_then(|id| self.board.all.get(id)).cloned();
-        let next = if let Some(card) = review_task.as_ref() {
+        let review_task = review
+            .as_deref()
+            .and_then(|id| self.board.all.get(id))
+            .cloned();
+        let active = running.map(|j| field(j, "agent")).unwrap_or("").to_owned();
+        let (state, heading, action) = if let Some(card) = review_task.as_ref() {
             (
-                "YOUR REVIEW",
-                field(&card.data, "title"),
-                "Inspect the submission, then approve it or ask the editor for changes.",
+                "Review",
+                field(&card.data, "title").to_owned(),
                 "Review result",
             )
         } else if let Some(job) = blocked {
             (
-                "NEEDS ATTENTION",
-                field(job, "title"),
-                "A turn stopped. See what happened before deciding whether to retry.",
-                "Check the queue",
+                "Needs attention",
+                field(job, "title").to_owned(),
+                "Open queue",
             )
         } else if let Some(job) = running {
             (
-                "IN PROGRESS",
-                field(job, "title"),
-                "Follow the handoffs, see who is working and inspect each result.",
+                "In progress",
+                field(job, "title").to_owned(),
                 "Watch progress",
             )
-        } else if queued != 0 {
+        } else if let Some(job) = jobs.iter().find(|v| v["state"] == "queued") {
+            let status = if self.runtime["paused"] == true {
+                "Paused"
+            } else {
+                "Queued"
+            };
+            (status, field(job, "title").to_owned(), "Open queue")
+        } else if self.board.all.is_empty() {
+            ("Board", "No tasks".to_owned(), "Create a task")
+        } else {
+            let done = self.board.all.values().filter(|t| t.lane == 4).count();
             (
-                "IN THE QUEUE",
-                jobs.iter()
-                    .find(|v| v["state"] == "queued")
-                    .map(|job| field(job, "title"))
-                    .unwrap_or("Pending work"),
-                if paused {
-                    "Resume the project and connect your team to start queued work."
-                } else if connected {
-                    "Check scheduled work, dependencies and the next handoff."
-                } else {
-                    "Connect your team on this computer or pair another computer to start."
-                },
-                "Open work queue",
-            )
-        } else if !self.board.all.is_empty() {
-            (
-                "PROJECT OVERVIEW",
-                "Pick up where you left off",
-                "See what’s finished and what still needs an owner or a decision.",
+                "Board",
+                format!("{done} of {} done", self.board.all.len()),
                 "View tasks",
             )
-        } else {
-            (
-                "TEAM WORKSPACE",
-                "What should we work on?",
-                "Give the team a goal. One agent plans, another does the work and a third checks it.",
-                "Create a task",
-            )
         };
-        let active = running.map(|j| field(j, "agent")).unwrap_or("").to_owned();
-        let heading = next.1.to_owned();
-        let next = (next.0, heading.as_str(), next.2, next.3);
+        let running_count = jobs.iter().filter(|v| v["state"] == "running").count();
+        let activity = format!(
+            "{running_count} running   ·   {queued} queued   ·   {} in review",
+            items(&self.runtime, "approvals").len()
+        );
         let mut do_next = false;
         let mut select = None;
         let mut quick = None;
@@ -873,103 +859,208 @@ impl Studio {
             });
         });
         ui.add_space(10.);
-        egui::ScrollArea::vertical().id_salt("team-home").auto_shrink([false,false]).show(ui,|ui|{
-            let narrow=ui.available_width()<804.;
-            let row=block(ui,if narrow{411.}else{257.});
-            let g=ui.painter().with_clip_rect(row);
-            g.rect_filled(row,18.,rgb(0x1b1831));
-            sky(&g,row.shrink(1.),0.);
-            let art=if narrow{rect(row.left()+8.,row.top()+199.,row.width()-16.,210.)}
-                else{rect(row.center().x-6.,row.top()+5.,row.width()*0.50,row.height()-10.)};
-            let cast=self.runtime["agents"].as_object();
-            if let Some(roster)=cast.filter(|r|r.len()>3){
-                let mut people=roster.iter().collect::<Vec<_>>();
-                people.sort_by_key(|(name,info)|(*name!=&active,info["paused"]==true,*name));
-                let n=people.len().min(6);
-                let cols=n.div_ceil(2);
-                let cell=art.width()/cols as f32;
-                let h=(art.height()-24.)/2.;
-                for (i,(name,info)) in people.iter().take(n).enumerate(){
-                    let tile=rect(art.left()+(i%cols)as f32*cell,art.top()+(i/cols)as f32*h,cell,h);
-                    let response=hit(ui,tile,&format!("Inspect @{name}"),("team-home",i));
-                    if response.clicked(){select=Some(i);}
-                    let look=self.crew.look(name);
-                    let c=look.hue(false);
-                    let point=tile.center()-vec2(0.,11.);
-                    let size=(h-20.).min(cell*0.88);
-                    glow(&g,point,size*0.72,c,if response.hovered(){128}else{72});
-                    look.draw(&g,self.cast.frame(if **name==active{32+(self.clock*24.) as usize%32}else{0}),point,size);
-                    let short=name.chars().take(15).collect::<String>();
-                    center(&g,point.x,tile.bottom()-12.,format!("@{short}"),bold(13.),if info["paused"]==true{p.quiet}else{C::WHITE});
-                }
-                center(&g,art.center().x,art.bottom()-11.,format!("{} teammates   ·   View team",roster.len()),bold(13.),rgb(0xbebbd9));
-            }else{select=self.constellation(ui,art,p,&active,"",true);}
-            let x=row.left()+if narrow{20.}else{29.};
-            let y=row.top()+if narrow{21.}else{32.};
-            let w=if narrow{row.width()-40.}else{art.left()-x-6.};
-            let mint=rgb(0x70efd1);
-            g.circle_filled(pos2(x+4.,y),4.,mint);
-            label(&g,x+17.,y,next.0,bold(12.),mint);
-            let headline=if narrow{24.}else if w<460.{27.}else{31.};
-            text_rect(&g,rect(x,y+11.,w,if narrow{34.}else{75.}),next.1,bold(headline),C::WHITE,if narrow{1}else{2});
-            text_rect(&g,rect(x,y+if narrow{56.}else{89.},w,51.),next.2,FontId::proportional(16.),rgb(0xd9d6ed),2);
-            let cta=rect(x,y+if narrow{119.}else{148.},178.,41.);
-            let response=hit(ui,cta,next.3,"home-next");
-            g.rect_filled(cta,10.,if response.hovered(){rgb(0xaffde8)}else{mint});
-            center(&g,cta.center().x,cta.center().y,next.3,bold(15.),rgb(0x12172b));
-            do_next=response.clicked();
-            ui.add_space(15.);
-            let cards=[
-                ("Chat","Ask the team","Discuss an idea or compare independent answers.",rgb(0x48d4ba)),
-                ("Files","Change code","Choose files, compare tests and review one branch.",rgb(0xb396ff)),
-                ("Work queue","Manage work","Run queued tasks, check limits or retry a turn.",rgb(0xffb969))];
-            let wrap=ui.available_width()<815.;
-            let row=block(ui,if wrap{3.*92.}else{133.});
-            let w=if wrap{row.width()}else{(row.width()-24.)/3.};
-            for(i,(sym,name,body,tint))in cards.into_iter().enumerate(){
-                let b=if wrap{rect(row.left(),row.top()+i as f32*92.,w,82.)}else{rect(row.left()+i as f32*(w+12.),row.top(),w,133.)};
-                let response=hit(ui,b,name,("quick",i));
-                let g=ui.painter();
-                panel(g,b,p);
-                let col=if p.light{p.crew(i)}else{tint};
-                if response.hovered(){g.rect_stroke(b,15.,(1.5,col),StrokeKind::Inside);}
-                let pt=b.min+vec2(35.,if wrap{39.}else{34.});
-                g.rect_filled(Rect::from_center_size(pt,vec2(39.,39.)),11.,alpha(col,24));
-                icon(g,pt,sym,col,21.);
-                label(g,b.left()+66.,b.top()+if wrap{23.}else{34.},name,bold(17.),p.ink);
-                let ax=b.right()-23.;
-                let ay=b.top()+if wrap{22.}else{34.};
-                line(g,pos2(ax-5.,ay-5.),pos2(ax,ay),col,1.6);
-                line(g,pos2(ax,ay),pos2(ax-5.,ay+5.),col,1.6);
-                text_rect(g,rect(b.left()+if wrap{66.}else{18.},b.top()+if wrap{37.}else{66.},w-if wrap{96.}else{35.},53.),body,FontId::proportional(14.5),p.quiet,if wrap{2}else{3});
-                if response.clicked(){quick=Some(i);}
-            }
-            ui.add_space(16.);
-            if self.board.all.is_empty(){
-                super::rooms::card(ui,p,|ui|{
-                    ui.label(title("Before you start",18.));
-                    ui.add_space(3.);
-                    ui.label("Choose a project and describe the result you want. You can plan tasks and prepare drafts while paused.");
-                    ui.label("Use the work queue to connect your signed-in providers. Running agents uses their plan allowances.");
-                    ui.add_space(6.);
-                    ui.horizontal_wrapped(|ui|{
-                        if ui.button("Meet your team").clicked(){select=Some(0);}
-                        if ui.button("Project controls").clicked(){projects=true;}
+        egui::ScrollArea::vertical()
+            .id_salt("team-home")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let narrow = ui.available_width() < 804.;
+                let row = block(ui, if narrow { 411. } else { 257. });
+                let g = ui.painter().with_clip_rect(row);
+                g.rect_filled(row, 18., rgb(0x1b1831));
+                sky(&g, row.shrink(1.), 0.);
+                let art = if narrow {
+                    rect(row.left() + 8., row.top() + 199., row.width() - 16., 210.)
+                } else {
+                    rect(
+                        row.center().x - 6.,
+                        row.top() + 5.,
+                        row.width() * 0.50,
+                        row.height() - 10.,
+                    )
+                };
+                let cast = self.runtime["agents"].as_object();
+                if let Some(roster) = cast.filter(|r| r.len() > 3) {
+                    let mut people = roster.iter().collect::<Vec<_>>();
+                    people.sort_by_key(|(name, info)| {
+                        (*name != &active, info["paused"] == true, *name)
                     });
-                });
-            }else{
-                ui.label(title("Project tasks",18.));
-                for card in self.board.lanes.iter().flatten().take(5){
-                    if super::board_view::task_row(ui,card,false,p,true,&self.crew,None){
-                        plan=Some(card.id().to_owned());
+                    let n = people.len().min(6);
+                    let cols = n.div_ceil(2);
+                    let cell = art.width() / cols as f32;
+                    let h = (art.height() - 24.) / 2.;
+                    for (i, (name, info)) in people.iter().take(n).enumerate() {
+                        let tile = rect(
+                            art.left() + (i % cols) as f32 * cell,
+                            art.top() + (i / cols) as f32 * h,
+                            cell,
+                            h,
+                        );
+                        let response = hit(ui, tile, &format!("Inspect @{name}"), ("team-home", i));
+                        if response.clicked() {
+                            select = Some(i);
+                        }
+                        let look = self.crew.look(name);
+                        let c = look.hue(false);
+                        let point = tile.center() - vec2(0., 11.);
+                        let size = (h - 20.).min(cell * 0.88);
+                        glow(
+                            &g,
+                            point,
+                            size * 0.72,
+                            c,
+                            if response.hovered() { 128 } else { 72 },
+                        );
+                        look.draw(
+                            &g,
+                            self.cast.frame(if **name == active {
+                                32 + (self.clock * 24.) as usize % 32
+                            } else {
+                                0
+                            }),
+                            point,
+                            size,
+                        );
+                        let short = name.chars().take(15).collect::<String>();
+                        center(
+                            &g,
+                            point.x,
+                            tile.bottom() - 12.,
+                            format!("@{short}"),
+                            bold(13.),
+                            if info["paused"] == true {
+                                p.quiet
+                            } else {
+                                C::WHITE
+                            },
+                        );
+                    }
+                    center(
+                        &g,
+                        art.center().x,
+                        art.bottom() - 11.,
+                        format!("{} teammates   ·   View team", roster.len()),
+                        bold(13.),
+                        rgb(0xbebbd9),
+                    );
+                } else {
+                    select = self.constellation(ui, art, p, &active, "", true);
+                }
+                let x = row.left() + if narrow { 20. } else { 29. };
+                let y = row.top() + if narrow { 21. } else { 32. };
+                let w = if narrow {
+                    row.width() - 40.
+                } else {
+                    art.left() - x - 6.
+                };
+                let mint = rgb(0x70efd1);
+                g.circle_filled(pos2(x + 4., y), 4., mint);
+                label(&g, x + 17., y, state, bold(12.), mint);
+                let headline = if narrow {
+                    24.
+                } else if w < 460. {
+                    27.
+                } else {
+                    31.
+                };
+                text_rect(
+                    &g,
+                    rect(x, y + 11., w, if narrow { 34. } else { 75. }),
+                    &heading,
+                    bold(headline),
+                    C::WHITE,
+                    if narrow { 1 } else { 2 },
+                );
+                text_rect(
+                    &g,
+                    rect(x, y + if narrow { 56. } else { 89. }, w, 51.),
+                    &activity,
+                    FontId::proportional(16.),
+                    rgb(0xd9d6ed),
+                    2,
+                );
+                let cta = rect(x, y + if narrow { 119. } else { 148. }, 178., 41.);
+                let response = hit(ui, cta, action, "home-next");
+                g.rect_filled(
+                    cta,
+                    10.,
+                    if response.hovered() {
+                        rgb(0xaffde8)
+                    } else {
+                        mint
+                    },
+                );
+                center(
+                    &g,
+                    cta.center().x,
+                    cta.center().y,
+                    action,
+                    bold(15.),
+                    rgb(0x12172b),
+                );
+                do_next = response.clicked();
+                ui.add_space(15.);
+                let cards = [
+                    ("Chat", rgb(0x48d4ba)),
+                    ("Files", rgb(0xb396ff)),
+                    ("Work queue", rgb(0xffb969)),
+                ];
+                let wrap = ui.available_width() < 570.;
+                let row = block(ui, if wrap { 190. } else { 64. });
+                let w = if wrap {
+                    row.width()
+                } else {
+                    (row.width() - 24.) / 3.
+                };
+                for (i, (name, tint)) in cards.into_iter().enumerate() {
+                    let b = if wrap {
+                        rect(row.left(), row.top() + i as f32 * 66., w, 58.)
+                    } else {
+                        rect(row.left() + i as f32 * (w + 12.), row.top(), w, 64.)
+                    };
+                    let response = hit(ui, b, name, ("quick", i));
+                    let g = ui.painter();
+                    panel(g, b, p);
+                    let col = if p.light { p.crew(i) } else { tint };
+                    if response.hovered() {
+                        g.rect_stroke(b, 15., (1.5, col), StrokeKind::Inside);
+                    }
+                    let pt = pos2(b.left() + 32., b.center().y);
+                    g.rect_filled(
+                        Rect::from_center_size(pt, vec2(36., 36.)),
+                        11.,
+                        alpha(col, 24),
+                    );
+                    icon(g, pt, name, col, 21.);
+                    label(g, b.left() + 61., b.center().y, name, bold(16.), p.ink);
+                    if response.clicked() {
+                        quick = Some(i);
                     }
                 }
-            }
-            ui.add_space(10.);
-            ui.collapsing("Open another team folder",|ui|self.saved_room(ui,p));
-        });
+                ui.add_space(16.);
+                if self.board.all.is_empty() {
+                    super::rooms::card(ui, p, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Team").clicked() {
+                                select = Some(0);
+                            }
+                            if ui.button("Projects").clicked() {
+                                projects = true;
+                            }
+                        });
+                    });
+                } else {
+                    ui.label(title("Project tasks", 18.));
+                    for card in self.board.lanes.iter().flatten().take(5) {
+                        if super::board_view::task_row(ui, card, false, p, true, &self.crew, None) {
+                            plan = Some(card.id().to_owned());
+                        }
+                    }
+                }
+                ui.add_space(10.);
+                ui.collapsing("Open another team folder", |ui| self.saved_room(ui, p));
+            });
         if do_next {
-            match next.3 {
+            match action {
                 "Create a task" => self.new_task(),
                 "Review result" => {
                     if let Some(card) = review_task {
@@ -1202,11 +1293,7 @@ impl Studio {
         }
         ui.add_space(14.);
         if counts.iter().sum::<usize>() == 0 {
-            ui.label(title("Create your first task", 20.));
-            ui.colored_label(
-                p.quiet,
-                "Describe a goal, open the task and invite the team. You review the result.",
-            );
+            ui.label(title("No tasks", 20.));
         } else {
             ui.label(title("Across the board", 18.));
             let mut pick = None;

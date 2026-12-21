@@ -256,10 +256,8 @@ impl Studio {
         });
         if root.is_empty() {
             card(ui, p, |ui| {
-                ui.label(title("Connect your project", 18.));
-                ui.small("Choose the top folder of a trusted Git checkout. Nothing is shared until you send a request.");
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.strong("Local folder");
+                    let label = ui.strong("Git folder");
                     ui.add(
                         TextEdit::singleline(&mut self.desk.folder_edit)
                             .desired_width((ui.available_width() - 170.).clamp(190., 650.)),
@@ -516,7 +514,6 @@ impl Studio {
                     ui.label(T::new(short(tree)).monospace().color(p.focus));
                 });
                 if base.is_empty() {
-                    ui.small("Open the latest commit. Your uncommitted changes stay private.");
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -758,13 +755,8 @@ impl Studio {
                                     self.files.selection.push(f);
                                 }
                             }
-                            if single {
-                                ui.small("Add to work across files, or queue this file directly.");
-                            } else {
-                                ui.colored_label(
-                                    p.stages[2],
-                                    "Preview only. Add this file to include it.",
-                                );
+                            if !single {
+                                ui.colored_label(p.stages[2], "Preview only");
                             }
                         }
                     });
