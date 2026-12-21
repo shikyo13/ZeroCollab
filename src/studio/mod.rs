@@ -1,4 +1,5 @@
 mod activity;
+mod board_motion;
 mod board_view;
 mod crew;
 mod dashboard;
@@ -8,6 +9,8 @@ mod feed;
 mod files;
 mod finder;
 mod handoff;
+#[cfg(test)]
+mod interaction_tests;
 mod resources;
 mod rooms;
 mod shell;
@@ -177,6 +180,7 @@ pub struct Studio {
     native: bool,
     desk: workbench::Desk,
     views: views::Views,
+    motion: board_motion::Motion,
     finder: finder::Finder,
     light: bool,
     configured: Option<bool>,
@@ -268,6 +272,7 @@ impl Studio {
             native,
             desk: workbench::Desk::default(),
             views: views::Views::default(),
+            motion: board_motion::Motion::default(),
             finder: finder::Finder::default(),
             light: false,
             configured: None,

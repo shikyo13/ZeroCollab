@@ -16,6 +16,82 @@ pub(super) struct Views {
     pub count: usize,
 }
 impl Views {
+    // Owner and tag filters apply to the column board and the list alike.
+    pub fn keeps(&self, c: &Card) -> bool {
+        let owner = match self.owner.as_str() {
+            "" => true,
+            "*" => c.owner().is_empty(),
+            s => s == c.owner(),
+        };
+        owner && (self.area.is_empty() || items(&c.data, "labels").iter().any(|v| v == &self.area))
+    }
+    pub fn filtering(&self) -> bool {
+        !self.owner.is_empty() || !self.area.is_empty()
+    }
+    fn collect(&mut self, b: &Board, filter: &str) -> bool {
+        let changed = self.stamp.as_ref().is_none_or(|(stream, rev, q)| {
+            *stream != b.stream || *rev != b.revision || q != filter
+        });
+        if changed {
+            self.stamp = Some((b.stream.clone(), b.revision, filter.into()));
+            self.owners.clear();
+            self.areas.clear();
+            for c in b.all.values() {
+                if !c.owner().is_empty() && !self.owners.contains(c.owner()) {
+                    self.owners.insert(c.owner().into());
+                }
+                for s in items(&c.data, "labels").iter().filter_map(V::as_str) {
+                    if !self.areas.contains(s) {
+                        self.areas.insert(s.into());
+                    }
+                }
+            }
+        }
+        changed
+    }
+    fn pickers(&mut self, ui: &mut Ui) -> bool {
+        let mut repaint = false;
+        egui::ComboBox::from_id_salt("owners")
+            .selected_text(match self.owner.as_str() {
+                "" => "Everyone",
+                "*" => "Unassigned",
+                s => s,
+            })
+            .show_ui(ui, |ui| {
+                repaint |= ui
+                    .selectable_value(&mut self.owner, String::new(), "Everyone")
+                    .changed();
+                repaint |= ui
+                    .selectable_value(&mut self.owner, "*".to_owned(), "Unassigned")
+                    .changed();
+                for k in &self.owners {
+                    repaint |= ui.selectable_value(&mut self.owner, k.clone(), k).changed();
+                }
+            });
+        if !self.areas.is_empty() || !self.area.is_empty() {
+            egui::ComboBox::from_id_salt("areas")
+                .selected_text(if self.area.is_empty() {
+                    "All tags"
+                } else {
+                    &self.area
+                })
+                .show_ui(ui, |ui| {
+                    repaint |= ui
+                        .selectable_value(&mut self.area, String::new(), "All tags")
+                        .changed();
+                    for k in &self.areas {
+                        repaint |= ui.selectable_value(&mut self.area, k.clone(), k).changed();
+                    }
+                });
+        }
+        repaint
+    }
+    // Column board: the same owner and tag pickers, without list grouping.
+    pub fn column_pickers(&mut self, ui: &mut Ui, b: &Board, filter: &str) {
+        if self.collect(b, filter) | self.pickers(ui) {
+            self.rebuild(b);
+        }
+    }
     fn rebuild(&mut self, b: &Board) {
         let mut groups = BTreeMap::new();
         self.count = 0;
@@ -24,19 +100,10 @@ impl Views {
                 continue;
             }
             for c in lane {
-                if !self.owner.is_empty()
-                    && if self.owner == "*" {
-                        !c.owner().is_empty()
-                    } else {
-                        self.owner != c.owner()
-                    }
-                {
+                if !self.keeps(c) {
                     continue;
                 }
                 let labels = items(&c.data, "labels");
-                if !self.area.is_empty() && !labels.iter().any(|v| v == &self.area) {
-                    continue;
-                }
                 let group = match self.group {
                     0 => TITLES[n],
                     1 => match (n, field(&c.data, "execution_state")) {
@@ -57,7 +124,7 @@ impl Views {
                     }
                     _ => {
                         if self.area.is_empty() {
-                            labels.first().and_then(V::as_str).unwrap_or("No area")
+                            labels.first().and_then(V::as_str).unwrap_or("No tag")
                         } else {
                             &self.area
                         }
@@ -91,27 +158,9 @@ impl Views {
         }
     }
     pub fn controls(&mut self, ui: &mut Ui, b: &Board, filter: &str) {
-        let changed = self.stamp.as_ref().is_none_or(|(stream, rev, q)| {
-            *stream != b.stream || *rev != b.revision || q != filter
-        });
-        if changed {
-            self.stamp = Some((b.stream.clone(), b.revision, filter.into()));
-            self.owners.clear();
-            self.areas.clear();
-            for c in b.all.values() {
-                if !c.owner().is_empty() && !self.owners.contains(c.owner()) {
-                    self.owners.insert(c.owner().into());
-                }
-                for s in items(&c.data, "labels").iter().filter_map(V::as_str) {
-                    if !self.areas.contains(s) {
-                        self.areas.insert(s.into());
-                    }
-                }
-            }
-        }
-        let mut repaint = changed;
+        let mut repaint = self.collect(b, filter);
         ui.horizontal_wrapped(|ui| {
-            for (n, k) in ["Status", "Activity", "Owner", "Area"].iter().enumerate() {
+            for (n, k) in ["Status", "Activity", "Owner", "Tag"].iter().enumerate() {
                 repaint |= ui.selectable_value(&mut self.group, n, *k).changed();
             }
             ui.separator();
@@ -123,39 +172,7 @@ impl Views {
                         repaint |= ui.selectable_value(&mut self.sort, n, *k).changed();
                     }
                 });
-            egui::ComboBox::from_id_salt("owners")
-                .selected_text(match self.owner.as_str() {
-                    "" => "Everyone",
-                    "*" => "Unclaimed",
-                    s => s,
-                })
-                .show_ui(ui, |ui| {
-                    repaint |= ui
-                        .selectable_value(&mut self.owner, String::new(), "Everyone")
-                        .changed();
-                    repaint |= ui
-                        .selectable_value(&mut self.owner, "*".to_owned(), "Unclaimed")
-                        .changed();
-                    for k in &self.owners {
-                        repaint |= ui.selectable_value(&mut self.owner, k.clone(), k).changed();
-                    }
-                });
-            if !self.areas.is_empty() || !self.area.is_empty() {
-                egui::ComboBox::from_id_salt("areas")
-                    .selected_text(if self.area.is_empty() {
-                        "All areas"
-                    } else {
-                        &self.area
-                    })
-                    .show_ui(ui, |ui| {
-                        repaint |= ui
-                            .selectable_value(&mut self.area, String::new(), "All areas")
-                            .changed();
-                        for k in &self.areas {
-                            repaint |= ui.selectable_value(&mut self.area, k.clone(), k).changed();
-                        }
-                    });
-            }
+            repaint |= self.pickers(ui);
             repaint |= ui.checkbox(&mut self.show_done, "Include done").changed();
         });
         if repaint {

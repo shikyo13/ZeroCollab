@@ -398,6 +398,35 @@ impl Room {
                     .push(row["label"].clone());
             }
         }
+        // Card signals. Counts only; the inspector reads the rows themselves.
+        for (key, sql) in [
+            (
+                "open_reviews",
+                "SELECT json_object('task',task,'n',count(*)) FROM records WHERE kind='review' AND state='open' AND task!='' GROUP BY task",
+            ),
+            (
+                "open_followups",
+                "SELECT json_object('task',task,'n',count(*)) FROM records WHERE kind='followup' AND state='open' AND task!='' GROUP BY task",
+            ),
+            (
+                "attachments",
+                "SELECT json_object('task',p.task,'n',count(*)) FROM material m JOIN posts p ON p.id=m.post WHERE p.task IS NOT NULL AND p.task!='' GROUP BY p.task",
+            ),
+            (
+                "waiting_on",
+                "SELECT json_object('task',e.task,'n',count(*)) FROM edge e LEFT JOIN work d ON d.id=e.dependency WHERE d.status IS NULL OR d.status!='done' GROUP BY e.task",
+            ),
+            (
+                "changes_requested",
+                "SELECT json_object('task',h.task,'n',1) FROM history h WHERE h.kind='revise' AND h.id=(SELECT max(id) FROM history WHERE task=h.task AND kind IN ('submit','revise','approve'))",
+            ),
+        ] {
+            for row in rows(db, sql)? {
+                if let Some(i) = by_task.get(text(&row, "task")) {
+                    tasks[*i][key] = row["n"].clone();
+                }
+            }
+        }
         for row in rows(
             db,
             "SELECT json_object('task',task,'by',actor,'kind',kind,'text',CASE WHEN length(body)>320 THEN substr(body,1,320)||'…' ELSE body END,'time',created,'id',id) FROM history WHERE task!='' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=history.task AND t.visible=0) ORDER BY id DESC LIMIT 512",

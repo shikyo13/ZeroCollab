@@ -960,7 +960,7 @@ impl Studio {
             }else{
                 ui.label(title("Project tasks",18.));
                 for card in self.board.lanes.iter().flatten().take(5){
-                    if super::board_view::task_row(ui,card,false,p,true,&self.crew){
+                    if super::board_view::task_row(ui,card,false,p,true,&self.crew,None){
                         plan=Some(card.id().to_owned());
                     }
                 }
@@ -1211,7 +1211,7 @@ impl Studio {
             ui.label(title("Across the board", 18.));
             let mut pick = None;
             for card in self.board.lanes.iter().flatten().take(6) {
-                if super::board_view::task_row(ui, card, false, p, true, &self.crew) {
+                if super::board_view::task_row(ui, card, false, p, true, &self.crew, None) {
                     pick = Some(card.id().to_owned());
                 }
             }

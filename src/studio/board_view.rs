@@ -35,59 +35,354 @@ fn line(ui: &mut egui::Ui, name: &str, entry: &mut String, hint: &str) {
     )
     .labelled_by(label.id);
 }
-#[derive(Clone, Copy)]
-struct Placement {
-    lane: usize,
-    last: egui::Pos2,
-    from: egui::Pos2,
-    start: f64,
-}
-
-// Remember only visible cards. Reflow and scrolling within a lane stay immediate.
-fn placement(ui: &egui::Ui, card: &Card, target: egui::Rect, list: bool) -> (egui::Rect, bool) {
-    if list || ui.style().animation_time == 0. {
-        return (target, false);
-    }
-    let now = ui.input(|i| i.time);
-    let key = egui::Id::new(("column-transition", card.id()));
-    let mut point = ui
-        .ctx()
-        .data_mut(|d| d.get_temp::<Placement>(key))
-        .unwrap_or(Placement {
-            lane: card.lane,
-            last: target.min,
-            from: target.min,
-            start: f64::NEG_INFINITY,
-        });
-    if point.lane != card.lane {
-        point.from = point.last;
-        point.lane = card.lane;
-        point.start = now;
-    }
-    let t = ((now - point.start) / 0.26).clamp(0., 1.) as f32;
-    let moving = t < 1.;
-    point.last = if moving {
-        ui.ctx().request_repaint();
-        point.from + (target.min - point.from) * (1. - (1. - t).powi(3))
-    } else {
-        target.min
-    };
-    ui.ctx().data_mut(|d| d.insert_temp(key, point));
-    (egui::Rect::from_min_size(point.last, target.size()), moving)
-}
-
 fn card_height(card: &Card, list: bool) -> f32 {
     if list {
         70.
     } else if card.lane == 4 {
         44.
-    } else if card.data["job"]["state"] == "running"
-        && card.data["job"]["sealed"] != 1
-        && card.data["job"]["sealed"] != true
-    {
-        158.
     } else {
-        108.
+        let live = card.data["job"]["state"] == "running"
+            && card.data["job"]["sealed"] != 1
+            && card.data["job"]["sealed"] != true;
+        let chips = !signals(&card.data).is_empty() || !items(&card.data, "labels").is_empty();
+        let blank = !live && card_hint(card, false).is_empty();
+        (if live { 158. } else { 108. }) + if chips { CHIP_ROW } else { 0. }
+            - if blank { 18. } else { 0. }
+    }
+}
+
+// The one line under the title. Dependencies, reviews and handoffs show as
+// signals on the column board, so the line keeps to state and next action.
+fn card_hint(item: &Card, list: bool) -> &str {
+    let t = &item.data;
+    let job = &t["job"];
+    let active = job["state"] == "running";
+    let sealed = job["sealed"] == 1 || job["sealed"] == true;
+    let reason = field(job, "reason");
+    if sealed {
+        "Sealed review"
+    } else if list && job["scope_warning"].is_string() {
+        "Check delegation"
+    } else if active {
+        let draft = field(job, "draft");
+        if !draft.is_empty() {
+            draft
+        } else if !reason.is_empty() {
+            reason
+        } else {
+            "Working"
+        }
+    } else if matches!(
+        field(job, "state"),
+        "failed" | "blocked" | "interrupted" | "budget"
+    ) {
+        reason
+    } else if item.lane == 3 {
+        if t["approved"].is_string() {
+            "Accepted"
+        } else {
+            "Ready for review"
+        }
+    } else if job["state"] == "queued" {
+        if reason.starts_with("Retry") || reason == "Waiting for assignments" {
+            reason
+        } else {
+            "Queued"
+        }
+    } else if item.lane == 2 && field(t, "next_action").is_empty() {
+        field(t, "details")
+    } else if list && !items(t, "depends_on").is_empty() {
+        "Has prerequisites"
+    } else if !field(t, "next_action").is_empty() {
+        field(t, "next_action")
+    } else {
+        field(t, "details")
+    }
+}
+
+const CHIP_ROW: f32 = 22.;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Glyph {
+    Changes,
+    Waiting,
+    Review,
+    Followup,
+    Transfer,
+    Attachment,
+    Paths,
+    Scope,
+}
+
+// Card signals in order of importance. Each carries its own hover wording.
+fn signals(t: &V) -> Vec<(Glyph, u64, String)> {
+    let n = |key: &str| t[key].as_u64().unwrap_or(0);
+    let plural = |n: u64, one: &str, many: &str| {
+        if n == 1 {
+            one.to_owned()
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut out = Vec::new();
+    if n("changes_requested") > 0 || t["job"]["phase"] == "correct" {
+        out.push((Glyph::Changes, 1, "Changes requested".to_owned()));
+    }
+    let waiting = n("waiting_on");
+    if waiting > 0 {
+        let tip = if waiting == 1 {
+            "Waiting on 1 task".to_owned()
+        } else {
+            format!("Waiting on {waiting} tasks")
+        };
+        out.push((Glyph::Waiting, waiting, tip));
+    }
+    let reviews = n("open_reviews");
+    if reviews > 0 {
+        out.push((
+            Glyph::Review,
+            reviews,
+            plural(reviews, "1 review pending", "reviews pending"),
+        ));
+    }
+    let followups = n("open_followups");
+    if followups > 0 {
+        out.push((
+            Glyph::Followup,
+            followups,
+            plural(followups, "1 follow-up open", "follow-ups open"),
+        ));
+    }
+    if let Some(to) = t["transfer"]["to"].as_str() {
+        out.push((Glyph::Transfer, 1, format!("Handoff to @{to} pending")));
+    }
+    let files = n("attachments");
+    if files > 0 {
+        out.push((
+            Glyph::Attachment,
+            files,
+            plural(files, "1 attachment", "attachments"),
+        ));
+    }
+    let paths = items(t, "paths").len() as u64;
+    if paths > 0 {
+        let list = items(t, "paths")
+            .iter()
+            .filter_map(V::as_str)
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push((Glyph::Paths, paths, list));
+    }
+    if t["job"]["scope_warning"].is_string() {
+        out.push((
+            Glyph::Scope,
+            1,
+            "Delegation brief may narrow the work".to_owned(),
+        ));
+    }
+    out
+}
+
+fn glyph(g: &egui::Painter, kind: Glyph, c: egui::Pos2, color: C) {
+    use egui::{Shape, vec2};
+    let s = egui::Stroke::new(1.3_f32, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    match kind {
+        Glyph::Waiting => {
+            g.circle_stroke(c, 5., s);
+            g.line_segment([c, at(0., -3.3)], s);
+            g.line_segment([c, at(2.4, 0.)], s);
+        }
+        Glyph::Review => {
+            g.circle_stroke(c, 5., s);
+            g.add(Shape::line(
+                vec![at(-2.4, 0.), at(-0.6, 1.9), at(2.6, -2.2)],
+                s,
+            ));
+        }
+        Glyph::Changes => {
+            g.add(Shape::closed_line(
+                vec![at(0., -5.4), at(5.6, 4.6), at(-5.6, 4.6)],
+                s,
+            ));
+            g.line_segment([at(0., -1.9), at(0., 1.2)], s);
+            g.circle_filled(at(0., 3.), 0.8, color);
+        }
+        Glyph::Followup => {
+            g.rect_stroke(
+                egui::Rect::from_min_max(at(-5., -4.5), at(5., 2.6)),
+                2.,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            g.line_segment([at(-2., 2.6), at(-3.6, 5.2)], s);
+        }
+        Glyph::Transfer => {
+            g.line_segment([at(-5., 0.), at(5., 0.)], s);
+            g.add(Shape::line(
+                vec![at(1.8, -3.2), at(5., 0.), at(1.8, 3.2)],
+                s,
+            ));
+        }
+        Glyph::Attachment => {
+            g.rect_stroke(
+                egui::Rect::from_min_max(at(-4., -5.4), at(4., 5.4)),
+                1.,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            g.line_segment([at(-1.8, -1.5), at(1.8, -1.5)], s);
+            g.line_segment([at(-1.8, 1.5), at(1.8, 1.5)], s);
+        }
+        Glyph::Paths => {
+            g.add(Shape::closed_line(
+                vec![
+                    at(-5.6, -3.6),
+                    at(-1.6, -3.6),
+                    at(0., -2.),
+                    at(5.6, -2.),
+                    at(5.6, 4.6),
+                    at(-5.6, 4.6),
+                ],
+                s,
+            ));
+        }
+        Glyph::Scope => {
+            g.line_segment([at(-4., -5.4), at(-4., 5.4)], s);
+            g.add(Shape::convex_polygon(
+                vec![at(-4., -5.4), at(4.2, -3.), at(-4., -0.6)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+}
+
+// Plain words for the running card. Display only: nothing reads this to decide anything.
+fn activity_words(tool: &str, phase: &str) -> &'static str {
+    let t = tool.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| t.contains(k));
+    if t.is_empty() {
+        return match phase {
+            "deliver" => "Preparing the deliverable",
+            "correct" => "Making corrections",
+            "review" => "Reviewing",
+            "delegate" => "Planning the assignment",
+            "answer" => "Answering",
+            _ => "Working",
+        };
+    }
+    if has(&["room_"]) {
+        "Updating the project"
+    } else if has(&["test"]) {
+        "Running tests"
+    } else if has(&["web", "browser", "fetch"]) {
+        "Researching online"
+    } else if has(&[
+        "edit",
+        "write",
+        "patch",
+        "replace",
+        "file_change",
+        "notebook",
+    ]) {
+        "Editing files"
+    } else if has(&["grep", "search", "find", "glob", "count", "defs", "uses"]) {
+        "Searching"
+    } else if has(&["read", "lines", "show", "outline", "view", "look"]) {
+        "Reading files"
+    } else if has(&["bash", "shell", "command", "powershell", "exec"]) {
+        "Running a command"
+    } else if has(&["agent", "task"]) {
+        "Working with a helper"
+    } else {
+        "Using tools"
+    }
+}
+
+// Tags on the left, signals on the right. Returns the y below the row.
+fn chip_row(g: &egui::Painter, t: &V, x: f32, right: f32, top: f32, p: Paint) -> f32 {
+    let marks = signals(t);
+    let tags = items(t, "labels");
+    if marks.is_empty() && tags.is_empty() {
+        return top;
+    }
+    let cy = top + 12.;
+    let small = egui::FontId::proportional(11.5);
+    let mut edge = right;
+    for (kind, n, _) in marks.iter().rev() {
+        let tint = match kind {
+            Glyph::Changes => p.stages[2],
+            Glyph::Review => p.stages[3],
+            _ => p.quiet,
+        };
+        if *n > 1 {
+            let r = g.text(
+                egui::pos2(edge, cy),
+                egui::Align2::RIGHT_CENTER,
+                n.to_string(),
+                small.clone(),
+                tint,
+            );
+            edge = r.left() - 2.;
+        }
+        glyph(g, *kind, egui::pos2(edge - 6., cy), tint);
+        edge -= 20.;
+    }
+    let mut left = x;
+    let mut drawn = 0;
+    for tag in tags.iter().filter_map(V::as_str).take(2) {
+        let text = if tag.chars().count() > 16 {
+            tag.chars().take(15).collect::<String>() + "…"
+        } else {
+            tag.to_owned()
+        };
+        let galley = g.layout_no_wrap(text, small.clone(), p.ink);
+        let w = galley.size().x + 12.;
+        if left + w > edge - 6. {
+            break;
+        }
+        let r = egui::Rect::from_min_size(egui::pos2(left, cy - 8.5), egui::vec2(w, 17.));
+        g.rect_filled(r, 8.5, design::alpha(p.ink, if p.light { 16 } else { 22 }));
+        g.galley(
+            egui::pos2(left + 6., cy - galley.size().y / 2.),
+            galley,
+            p.ink,
+        );
+        left += w + 5.;
+        drawn += 1;
+    }
+    if drawn < tags.len() && left + 24. < edge {
+        g.text(
+            egui::pos2(left, cy),
+            egui::Align2::LEFT_CENTER,
+            format!("+{}", tags.len() - drawn),
+            small,
+            p.quiet,
+        );
+    }
+    top + CHIP_ROW
+}
+
+fn age(updated: f64) -> String {
+    if updated <= 0. {
+        return String::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0., |d| d.as_secs_f64());
+    let s = (now - updated).max(0.);
+    if s < 60. {
+        "now".into()
+    } else if s < 3600. {
+        format!("{}m", (s / 60.) as u64)
+    } else if s < 86400. {
+        format!("{}h", (s / 3600.) as u64)
+    } else if s < 86400. * 60. {
+        format!("{}d", (s / 86400.) as u64)
+    } else {
+        format!("{}mo", (s / (86400. * 30.)) as u64)
     }
 }
 pub(super) fn task_row(
@@ -97,6 +392,7 @@ pub(super) fn task_row(
     p: Paint,
     list: bool,
     crew: &crew::Crew,
+    placed: Option<&super::board_motion::Placed>,
 ) -> bool {
     let b = design::block(ui, card_height(item, list));
     if !ui.is_rect_visible(b) {
@@ -113,14 +409,11 @@ pub(super) fn task_row(
     if res.drag_started() {
         res.dnd_set_drag_payload(item.id().to_owned());
     }
-    let (b, moving) = placement(ui, item, b, list);
-    let g = if moving {
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Middle, res.id))
-            .with_clip_rect(b)
-    } else {
-        ui.painter().with_clip_rect(b.intersect(ui.clip_rect()))
-    };
+    // The hit area stays at the card's real place; only the drawing moves.
+    let (b, alpha, cue, changed) =
+        placed.map_or((b, 1., false, 0.), |m| (m.rect, m.alpha, m.cue, m.changed));
+    let mut g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
+    g.set_opacity(alpha);
     let owner = item.owner();
     let look = crew.look(owner);
     let color = if owner.is_empty() {
@@ -199,9 +492,27 @@ pub(super) fn task_row(
         } else {
             dashboard::sentence(owner)
         };
+        let stamp = if list {
+            String::new()
+        } else {
+            age(t["updated"].as_f64().unwrap_or(0.))
+        };
+        let room = if stamp.is_empty() {
+            0.
+        } else {
+            g.text(
+                egui::pos2(right, ay),
+                egui::Align2::RIGHT_CENTER,
+                &stamp,
+                font(12.),
+                p.quiet,
+            )
+            .width()
+                + 8.
+        };
         design::text_rect(
             &g,
-            design::rect(a + 17., ay - 9., right - a - 15., 20.),
+            design::rect(a + 17., ay - 9., right - a - 15. - room, 20.),
             &label,
             design::bold(13.),
             color,
@@ -229,52 +540,19 @@ pub(super) fn task_row(
         if list || done { 1 } else { 2 },
     );
     if !done && (!list || wide) {
-        let draft = if live { field(job, "draft") } else { "" };
-        let reason = field(job, "reason");
-        let hint = if sealed {
-            "Sealed review"
-        } else if job["scope_warning"].is_string() {
-            "Check delegation"
-        } else if active {
-            if !draft.is_empty() {
-                draft
-            } else if !reason.is_empty() {
-                reason
-            } else {
-                "Working"
-            }
-        } else if matches!(
-            field(job, "state"),
-            "failed" | "blocked" | "interrupted" | "budget"
-        ) {
-            reason
-        } else if item.lane == 3 {
-            if t["approved"].is_string() {
-                "Accepted"
-            } else {
-                "Ready for review"
-            }
-        } else if job["state"] == "queued" {
-            if reason.starts_with("Retry") || reason == "Waiting for assignments" {
-                reason
-            } else {
-                "Queued"
-            }
-        } else if item.lane == 2 && field(t, "next_action").is_empty() {
-            field(t, "details")
-        } else if !items(t, "depends_on").is_empty() {
-            "Has prerequisites"
-        } else if !field(t, "next_action").is_empty() {
-            field(t, "next_action")
-        } else {
-            field(t, "details")
-        };
+        let hint = card_hint(item, list);
         let tint = if job["state"] == "failed" {
             p.stages[2]
         } else {
             p.quiet
         };
-        let rows = if live && !list { 2 } else { 1 };
+        let rows = if hint.is_empty() && !list {
+            0
+        } else if live && !list {
+            2
+        } else {
+            1
+        };
         design::text_rect(
             &g,
             design::rect(
@@ -288,23 +566,37 @@ pub(super) fn task_row(
             tint,
             rows,
         );
+        let mut below = y + if list { 38. } else { 51. } + rows as f32 * 18.;
+        if !list {
+            below = chip_row(&g, t, x, right, below, p);
+        }
         if live && !list {
-            let tool = field(job, "tool");
-            let detail = if tool.is_empty() {
-                field(job, "phase").to_owned()
-            } else {
-                tool.replace('_', " ")
-            };
-            g.hline(x..=right, y + 94., (1., p.line));
+            let detail = activity_words(field(job, "tool"), field(job, "phase"));
+            g.hline(x..=right, below + 7., (1., p.line));
             design::text_rect(
                 &g,
-                design::rect(x, y + 102., width, 19.),
-                &detail,
-                egui::FontId::monospace(12.),
+                design::rect(x, below + 15., width, 19.),
+                detail,
+                font(12.5),
                 color,
                 1,
             );
         }
+    }
+    // Arrival cue (pre-Rust .bd-motion-cue) and the changed ring (.bd-card-changed).
+    if cue {
+        g.rect_stroke(b, 10., (2., p.accent()), egui::StrokeKind::Inside);
+    } else if changed > 0. {
+        let reduced = ui.style().animation_time == 0.;
+        g.rect_stroke(
+            b,
+            10.,
+            (
+                if reduced { 1. } else { 2. },
+                design::alpha(p.accent(), (changed * 255.) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
     }
     if res.dragged()
         && let Some(at) = ui.input(|i| i.pointer.interact_pos())
@@ -325,6 +617,17 @@ pub(super) fn task_row(
     let clicked = res.clicked();
     res.on_hover_ui(|ui| {
         ui.strong(name);
+        for (_, _, tip) in signals(t) {
+            ui.label(tip);
+        }
+        if !items(t, "labels").is_empty() {
+            let tags: Vec<_> = items(t, "labels").iter().filter_map(V::as_str).collect();
+            ui.weak(tags.join(" · "));
+        }
+        ui.weak(format!(
+            "#{}",
+            item.id().chars().take(8).collect::<String>()
+        ));
         if !sealed && let Some(text) = job["draft"].as_str() {
             ui.label(text);
         }
@@ -411,7 +714,8 @@ impl Studio {
         ui.add_space(11.);
     }
     pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        let compact = ui.available_width() < 866.;
+        // Five columns stay down to about 760 px of window; lane tabs only below that.
+        let compact = ui.available_width() < 700.;
         let narrow = ui.available_width() < 535.;
         if self.native {
             egui::TopBottomPanel::bottom("board-goal")
@@ -447,6 +751,9 @@ impl Studio {
             if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
                 self.filter.clear();
                 self.board.set_filter("");
+            }
+            if !self.list {
+                self.views.column_pickers(ui, &self.board, &self.filter);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if text_button(
@@ -487,7 +794,7 @@ impl Studio {
         let mut clicked = None;
         let mut dropped = None;
         let mut restore_card = None;
-        let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str| {
+        let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str, roll: (f32, f32)| {
             use super::design::*;
             let r = block(ui, 37.);
             let g = ui.painter();
@@ -495,7 +802,8 @@ impl Studio {
             let c = p.stages[i];
             g.circle_filled(egui::pos2(r.left() + 10., y), 4., c);
             label(g, r.left() + 23., y, name, bold(15.), p.ink);
-            center(g, r.right() - 17., y, n, bold(13.), p.quiet);
+            let ink = alpha(p.quiet, (roll.1 * 255.) as u8);
+            center(g, r.right() - 17., y + roll.0, n, bold(13.), ink);
         };
         if self.list {
             ScrollArea::vertical().id_salt("task-list").show(ui, |ui| {
@@ -509,7 +817,7 @@ impl Studio {
                     } else {
                         name.as_str()
                     };
-                    heading(ui, i, lane.len(), title);
+                    heading(ui, i, lane.len(), title, (0., 1.));
                     let height = 70. + ui.spacing().item_spacing.y;
                     let (r, _) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), height * lane.len() as f32),
@@ -526,7 +834,15 @@ impl Studio {
                         rect.min.y += first as f32 * height;
                         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                             for c in &lane[first..last] {
-                                if task_row(ui, c, self.selected == c.id(), p, true, &self.crew) {
+                                if task_row(
+                                    ui,
+                                    c,
+                                    self.selected == c.id(),
+                                    p,
+                                    true,
+                                    &self.crew,
+                                    None,
+                                ) {
                                     clicked = Some(c.id().to_owned());
                                 }
                             }
@@ -538,6 +854,7 @@ impl Studio {
                 }
             });
         } else {
+            self.motion.begin(&self.board.stream);
             let follow = if self.following {
                 items(&self.runtime, "runs").first().and_then(|j| {
                     let id = field(j, "task_id");
@@ -561,7 +878,11 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().button_padding.x = 6.;
                     for (i, name) in TITLES.iter().enumerate() {
-                        let s = format!("{name}  {}", self.board.lanes[i].len());
+                        let n = self.board.lanes[i]
+                            .iter()
+                            .filter(|c| self.views.keeps(c))
+                            .count();
+                        let s = format!("{name}  {n}");
                         let tab =
                             ui.selectable_value(&mut self.lane, i, T::new(s).color(p.stages[i]));
                         if let Some(id) = tab.dnd_release_payload::<String>() {
@@ -576,7 +897,17 @@ impl Studio {
             ui.columns(if compact { 1 } else { 5 }, |cols| {
                 for (j, cell) in cols.iter_mut().enumerate() {
                     let i = if compact { self.lane } else { j };
-                    let lane = &self.board.lanes[i];
+                    let kept: Vec<_>;
+                    let lane = if self.views.filtering() {
+                        kept = self.board.lanes[i]
+                            .iter()
+                            .filter(|c| self.views.keeps(c))
+                            .cloned()
+                            .collect();
+                        &kept
+                    } else {
+                        &self.board.lanes[i]
+                    };
                     let zone = egui::Rect::from_min_size(
                         cell.cursor().min,
                         Vec2::new(cell.available_width(), height.max(1.)),
@@ -606,7 +937,8 @@ impl Studio {
                         .show(cell, |ui| {
                             ui.set_width(ui.available_width());
                             if !compact {
-                                heading(ui, i, lane.len(), TITLES[i]);
+                                let roll = self.motion.count(ui, i, lane.len());
+                                heading(ui, i, lane.len(), TITLES[i], roll);
                             }
                             if i == 4 && !items(&self.settings, "archived_tasks").is_empty() {
                                 ui.menu_button("Archived", |ui| {
@@ -642,7 +974,7 @@ impl Studio {
                                 }
                             }
                             if lane.is_empty() {
-                                if i == 0 && self.filter.is_empty() {
+                                if i == 0 && self.filter.is_empty() && !self.views.filtering() {
                                     if ui
                                         .add_enabled(
                                             can_create,
@@ -653,7 +985,7 @@ impl Studio {
                                     {
                                         create = true;
                                     }
-                                } else if !self.filter.is_empty() {
+                                } else if !self.filter.is_empty() || self.views.filtering() {
                                     ui.weak("No matches");
                                 }
                                 return;
@@ -679,6 +1011,12 @@ impl Studio {
                                             if target {
                                                 ui.scroll_to_rect(rect, Some(Align::Center));
                                             }
+                                            let tint = if c.owner().is_empty() {
+                                                p.quiet
+                                            } else {
+                                                self.crew.look(c.owner()).hue(p.light)
+                                            };
+                                            let placed = self.motion.place(ui, c, rect, y, tint);
                                             ui.scope_builder(
                                                 egui::UiBuilder::new().max_rect(rect),
                                                 |ui| {
@@ -689,6 +1027,7 @@ impl Studio {
                                                         p,
                                                         false,
                                                         &self.crew,
+                                                        Some(&placed),
                                                     ) {
                                                         clicked = Some(c.id().to_owned());
                                                     }
@@ -702,6 +1041,22 @@ impl Studio {
                         });
                 }
             });
+            if let Some(text) = self.motion.fly(ui, p) {
+                // Pre-Rust off-screen notice: the moved card landed out of view.
+                let area = ui.max_rect();
+                let g = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("board-notice"),
+                ));
+                let galley = g.layout_no_wrap(text, egui::FontId::proportional(13.), p.ink);
+                let size = galley.size() + egui::vec2(24., 12.);
+                let r = egui::Rect::from_center_size(
+                    egui::pos2(area.center().x, area.bottom() - 10. - size.y / 2.),
+                    size,
+                );
+                g.rect(r, 8., p.layer(), (1., p.line), egui::StrokeKind::Inside);
+                g.galley(r.min + egui::vec2(12., 6.), galley, p.ink);
+            }
             if create {
                 self.new_task();
             }

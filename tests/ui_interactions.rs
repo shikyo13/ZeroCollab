@@ -1,0 +1,124 @@
+#![cfg(feature = "preview")]
+use eframe::egui::{Event, Key, Modifiers, vec2};
+use egui_kittest::{Harness, kittest::Queryable};
+use rusqlite::Connection;
+use std::time::{Duration, Instant};
+use zerocollab::{session::Source, studio::Studio, workspace::room::Room};
+
+fn temp_dir() -> tempfile::TempDir {
+    match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    }
+}
+
+#[test]
+fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height() {
+    let dir = temp_dir();
+    let room_root = dir.path().join("Studio");
+    {
+        let _seeded = Room::open(room_root.clone(), true).unwrap();
+    }
+    {
+        let db = Connection::open(room_root.join("project-home.zcwork")).unwrap();
+        db.execute(
+            "INSERT INTO work(id,title,owner,status,details,next,priority,changed,updated) VALUES('t-kanban','Verify five Kanban columns','codex','open','Check columns','Next',2,1,1.0)",
+            [],
+        )
+        .unwrap();
+    }
+    let app = Studio::new(Source::Room {
+        path: room_root.clone(),
+        create: false,
+    });
+    let mut h = Harness::builder()
+        .with_size(vec2(1280., 800.))
+        .build_state(|ctx, s: &mut Studio| s.draw(ctx), app);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.query_by_label("Chat").is_none()
+        || h.query_all_by_label_contains("Verify five Kanban columns").next().is_none()
+    {
+        assert!(Instant::now() < deadline, "Studio failed to load populated room");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 1. Default populated board tracks all 5 Kanban lanes and renders the task card.
+    assert_eq!(h.state().board.lanes.len(), 5);
+    assert_eq!(h.state().board.lanes[0].len(), 1);
+    // At compact width, all 5 status columns also appear as accessible lane tabs.
+    h.set_size(vec2(640., 540.));
+    h.run_steps(3);
+    for col in ["Open", "Working", "Blocked", "Review", "Done"] {
+        assert!(
+            h.query_all_by_label_contains(col).next().is_some(),
+            "Expected Kanban column {col} tab at compact width"
+        );
+    }
+    h.set_size(vec2(1280., 800.));
+    h.run_steps(3);
+
+    // 2. Navigate to Chat, select "Just post", type first message, click Send with pointer.
+    h.get_by_label("Chat").click();
+    h.run_steps(4);
+    h.get_by_label("Just post").click();
+    h.run_steps(3);
+
+    let editor = h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput);
+    editor.click();
+    h.run_steps(2);
+    h.input_mut().events.push(Event::Text("First harness message".into()));
+    h.run_steps(3);
+
+    h.get_by_label("Send").click();
+    // Wait until the first post lands in SQLite while stepping UI frames cleanly.
+    let db_path = room_root.join("project-home.zcwork");
+    let wait_post = |expected: &str, h: &mut Harness<'_, Studio>| {
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            h.step();
+            if let Ok(db) = Connection::open(&db_path) {
+                let found: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM posts WHERE body=?1",
+                        [expected],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if found >= 1 {
+                    return;
+                }
+            }
+            assert!(Instant::now() < limit, "Timed out waiting for post {expected:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_post("First harness message", &mut h);
+    h.run_steps(3);
+
+    // 3. Without clicking the editor again, type a second message and submit with Ctrl+Enter.
+    h.input_mut().events.push(Event::Text("Second harness message".into()));
+    h.run_steps(2);
+    h.input_mut().events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    h.run_steps(2);
+    wait_post("Second harness message", &mut h);
+
+    // 4. Verify a 40-line draft keeps the composer bounded inside the viewport (<= 25% viewport height).
+    let tall = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+    h.input_mut().events.push(Event::Text(tall));
+    h.run_steps(3);
+    let send_bounds = h
+        .get_by_label("Send")
+        .rect();
+    assert!(
+        send_bounds.max.y <= 800.0 && send_bounds.min.y >= 550.0,
+        "40-line draft overflowed or broke composer vertical bounds: send_bounds={send_bounds:?}"
+    );
+}

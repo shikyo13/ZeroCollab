@@ -1,0 +1,221 @@
+use super::*;
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
+use std::time::{Duration, Instant};
+
+fn step(ctx: &egui::Context, app: &mut Studio, events: Vec<Event>, time: f64) -> egui::FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), Vec2::new(1280., 800.))),
+        time: Some(time),
+        predicted_dt: 1.0 / 60.0,
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    ctx.run(input, |ctx| app.draw(ctx))
+}
+
+fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+    let update = out.platform_output.accesskit_update.as_ref()?;
+    for (_, node) in &update.nodes {
+        if node.label() == Some(label)
+            && let Some(b) = node.bounds()
+        {
+            return Some(Rect::from_min_max(
+                pos2(b.x0 as f32, b.y0 as f32),
+                pos2(b.x1 as f32, b.y1 as f32),
+            ));
+        }
+    }
+    None
+}
+
+fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) -> egui::FullOutput {
+    *time += 0.02;
+    step(
+        ctx,
+        app,
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        *time,
+    );
+    *time += 0.02;
+    step(
+        ctx,
+        app,
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        *time,
+    )
+}
+
+#[test]
+fn mouse_click_send_restores_chat_composer_focus() {
+    let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let mut app = Studio::new(Source::Room {
+        path: dir.path().join("Studio"),
+        create: true,
+    });
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.0;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.connected
+        || app.channel.is_empty()
+        || app.settings["project_id"] != app.board.project
+        || app.board.project.is_empty()
+    {
+        assert!(Instant::now() < deadline, "Room session failed to finish initial sync");
+        t += 0.02;
+        step(&ctx, &mut app, vec![], t);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    app.page = Page::Chat;
+    app.desk.route = 0; // Just post: sends directly without waking external providers.
+    app.message = "First message".into();
+
+    // Let egui TopBottomPanel and ScrollArea layout stabilize before reading button bounds.
+    let mut out = step(&ctx, &mut app, vec![], t + 0.02);
+    t += 0.02;
+    for _ in 0..3 {
+        t += 0.02;
+        out = step(&ctx, &mut app, vec![], t);
+    }
+    let send_rect = find_bounds_by_label(&out, "Send").expect("Send button missing in Chat view");
+    let send_center = send_rect.center();
+
+    // Perform a physical pointer press + release on Send.
+    // On release, pointer click triggers Send and requests deferred focus restoration.
+    click_at(&ctx, &mut app, send_center, &mut t);
+
+    // Confirm Send was actually submitted (either pending or already acknowledged).
+    let ack_deadline = Instant::now() + Duration::from_secs(10);
+    while app.pending || app.message == "First message" {
+        assert!(
+            Instant::now() < ack_deadline,
+            "Send was not submitted or acknowledgment timed out (pending={}, message={:?}, error={:?})",
+            app.pending,
+            app.message,
+            app.error
+        );
+        t += 0.02;
+        step(&ctx, &mut app, vec![], t);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Step one more clean frame so deferred return_focus has applied.
+    t += 0.02;
+    step(&ctx, &mut app, vec![], t);
+
+    // Verify the composer actually holds focus and receives typed text WITHOUT re-clicking it.
+    t += 0.02;
+    step(&ctx, &mut app, vec![Event::Text("Second message".into())], t);
+    assert_eq!(
+        app.message, "Second message",
+        "Composer lost focus after physical mouse click on Send"
+    );
+}
+
+#[test]
+fn native_chat_composer_stays_enabled_during_pending_send_and_preserves_next_draft() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.connected = true;
+    app.loading = false;
+    app.page = Page::Chat;
+    app.channel = "general".into();
+    app.board.project = "home".into();
+    app.settings = json!({"project_id":"home","sessions":[{"id":"general","title":"General"}]});
+    app.desk.route = 0;
+    app.message = "First".into();
+    app.outgoing = Some((
+        "req-1".into(),
+        json!({"channel":"general","action":"message","update":"First","quote":null}),
+    ));
+    app.pending = true;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.0;
+
+    let mut out = step(&ctx, &mut app, vec![], t + 0.02);
+    t += 0.02;
+    for _ in 0..3 {
+        t += 0.02;
+        out = step(&ctx, &mut app, vec![], t);
+    }
+    // Locate the multiline composer TextEdit node (labelled by "Message" caption).
+    let editor_rect = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|u| {
+            u.nodes.iter().find_map(|(_, n)| {
+                matches!(
+                    n.role(),
+                    egui::accesskit::Role::MultilineTextInput | egui::accesskit::Role::TextInput
+                )
+                .then(|| n.bounds())
+                .flatten()
+                .map(|b| {
+                    Rect::from_min_max(
+                        pos2(b.x0 as f32, b.y0 as f32),
+                        pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+            })
+        })
+        .expect("Chat composer TextInput missing");
+
+    click_at(&ctx, &mut app, editor_rect.center(), &mut t);
+    t += 0.02;
+    step(
+        &ctx,
+        &mut app,
+        vec![
+            Event::Key {
+                key: Key::End,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text(" + next draft".into()),
+        ],
+        t,
+    );
+
+    assert!(app.pending, "Request should still be in-flight");
+    assert_eq!(
+        app.message, "First + next draft",
+        "Native chat composer was disabled while Send was pending"
+    );
+
+    // Deliver the saved acknowledgment and verify only the sent prefix is removed.
+    app.accept(json!({"type":"saved","action":"message","request_id":"req-1"}));
+    assert!(!app.pending);
+    assert_eq!(
+        app.message, " + next draft",
+        "Saved ack wiped text typed while Send was in-flight"
+    );
+}
