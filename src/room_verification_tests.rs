@@ -50,6 +50,443 @@ fn raw_reply(frame: &V, response: &str) -> V {
     })
 }
 
+fn build_legacy_fixture(
+    data_root: &Path,
+    slug: &str,
+    session_id: &str,
+    decision_count: usize,
+    expected_archived_scalar: i64,
+    archived_rows: usize,
+) -> Result<PathBuf> {
+    let projects_dir = data_root.join("projects");
+    let proj_dir = projects_dir.join(slug);
+    std::fs::create_dir_all(&proj_dir)?;
+
+    // 1. Legacy room.db with section, rec, meta tables.
+    let db = Connection::open(proj_dir.join("room.db"))?;
+    db.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE section(name TEXT PRIMARY KEY);
+         CREATE TABLE rec(ord INTEGER, section TEXT, doc TEXT);",
+    )?;
+    db.execute("INSERT INTO meta VALUES('version','pre-rust-0.9')", [])?;
+
+    let active_tasks = [
+        json!({
+            "id": format!("{slug}-t1"),
+            "title": format!("{slug} working task"),
+            "owner": "@codex",
+            "status": "working",
+            "details": "Active pre-Rust task must not auto-start jobs",
+            "next_action": "Continue verification",
+            "priority": 1,
+            "updated": 1700001000.0,
+            "labels": ["backend", "audit"],
+            "paths": ["src/room.rs", "named-reservation:gpu-lock"],
+            "updates": [{"by": "codex", "text": "Initial benchmark logged", "time": 1700000900.0}]
+        }),
+        json!({
+            "id": format!("{slug}-t2"),
+            "title": format!("{slug} review task"),
+            "owner": "opus",
+            "status": "review",
+            "details": "Awaiting review without auto-approval",
+            "priority": 2,
+            "updated": 1700001100.0,
+            "depends_on": [format!("{slug}-t1")]
+        }),
+    ];
+    let mut ord = 1i64;
+    for t in &active_tasks {
+        db.execute(
+            "INSERT INTO rec(ord,section,doc) VALUES(?1,'tasks',?2)",
+            params![ord, t.to_string()],
+        )?;
+        ord += 1;
+    }
+    db.execute(
+        "INSERT INTO rec(ord,section,doc) VALUES(?1,'spec',?2)",
+        params![
+            ord,
+            json!({"text": format!("{slug} architecture spec"), "by": "user", "time": 1700000100.0})
+                .to_string()
+        ],
+    )?;
+    ord += 1;
+    db.execute(
+        "INSERT INTO rec(ord,section,doc) VALUES(?1,'notes',?2)",
+        params![
+            ord,
+            json!({"text": format!("{slug} historical lab note"), "by": "gemini", "time": 1700000200.0})
+                .to_string()
+        ],
+    )?;
+    ord += 1;
+    db.execute(
+        "INSERT INTO rec(ord,section,doc) VALUES(?1,'reviews',?2)",
+        params![
+            ord,
+            json!({"task_id": format!("{slug}-t2"), "requested_by": "opus", "reviewer": "gemini", "request": "Check parser", "status": "pending", "time": 1700001200.0})
+                .to_string()
+        ],
+    )?;
+    ord += 1;
+    db.execute(
+        "INSERT INTO rec(ord,section,doc) VALUES(?1,'archived_tasks',?2)",
+        params![ord, expected_archived_scalar.to_string()],
+    )?;
+    drop(db);
+
+    // 2. decisions.json with >40 closed decisions in chronological order.
+    let decisions: Vec<V> = (1..=decision_count)
+        .map(|i| {
+            json!({
+                "id": format!("{slug}-dec-{i:03}"),
+                "status": "closed",
+                "by": if i % 2 == 0 { "opus" } else { "codex" },
+                "text": format!("Decision #{i:03} for {slug}"),
+                "result": format!("Outcome #{i:03}"),
+                "time": 1700002000.0 + (i as f64)
+            })
+        })
+        .collect();
+    std::fs::write(
+        proj_dir.join("decisions.json"),
+        serde_json::to_vec(&decisions)?,
+    )?;
+
+    // 3. tasks-archive.jsonl with archived done tasks.
+    let mut archive_buf = String::new();
+    for i in 1..=archived_rows {
+        let row = json!({
+            "id": format!("{slug}-arch-{i}"),
+            "title": format!("{slug} archived task {i}"),
+            "owner": "gemini",
+            "status": "completed",
+            "details": format!("Archived detail {i}"),
+            "updated": 1700000000.0 + (i as f64)
+        });
+        archive_buf.push_str(&row.to_string());
+        archive_buf.push('\n');
+    }
+    std::fs::write(proj_dir.join("tasks-archive.jsonl"), archive_buf)?;
+
+    // 4. agents.json with credentials/secrets that must NOT leak into options.
+    let agents = json!({
+        "codex": {
+            "template": "codex",
+            "name": "Codex Lead",
+            "core": "Lead engineer",
+            "model": "gpt-6.3-astra",
+            "effort": "xhigh",
+            "api_key": "sk-FAKE-DO-NOT-IMPORT-CODEX",
+            "auth_token": "tok-FAKE-CODEX",
+            "env_account": true
+        },
+        "opus": {
+            "template": "claude",
+            "name": "Opus Reviewer",
+            "core": "Independent reviewer",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "api_key": "sk-ant-FAKE-DO-NOT-IMPORT-OPUS"
+        },
+        "mystery": {
+            "template": "unsupported-engine",
+            "name": "Legacy Bot",
+            "api_key": "sk-FAKE-MYSTERY"
+        }
+    });
+    std::fs::write(proj_dir.join("agents.json"), serde_json::to_vec(&agents)?)?;
+
+    // 5. project.json tying this project to its session ID in the shared log.
+    std::fs::write(
+        proj_dir.join("project.json"),
+        serde_json::to_vec(&json!({"name": slug, "sessions": [session_id]}))?,
+    )?;
+
+    Ok(proj_dir)
+}
+
+#[test]
+fn legacy_import_preserves_55_closed_decisions_pagination_safety_and_multi_project_isolation()
+-> Result<()> {
+    let dir = temp_room_dir()?;
+    let legacy_data = dir.path().join("legacy_data");
+    std::fs::create_dir_all(&legacy_data)?;
+
+    // Shared legacy message store containing messages for BOTH alpha and beta.
+    let shared_log = [
+        json!({"sender": "user", "channel": "sess-alpha", "text": "Alpha kickoff message"}),
+        json!({"sender": "codex", "channel": "sess-alpha", "text": "Alpha response message"}),
+        json!({"sender": "user", "channel": "sess-beta", "text": "Beta secret message"}),
+    ];
+    let mut log_str = String::new();
+    for entry in &shared_log {
+        log_str.push_str(&entry.to_string());
+        log_str.push('\n');
+    }
+    std::fs::write(legacy_data.join("zerocollab_log.jsonl"), log_str)?;
+
+    let alpha_dir = build_legacy_fixture(&legacy_data, "alpha", "sess-alpha", 55, 3, 3)?;
+    let beta_dir = build_legacy_fixture(&legacy_data, "beta", "sess-beta", 12, 5, 2)?;
+
+    let mut room = Room::open(dir.path().join("Studio"), true)?;
+    // Room starts paused and empty -> import Alpha into Project A ("home").
+    send_ctrl(
+        &mut room,
+        "import_legacy",
+        json!({"path": alpha_dir.to_str().unwrap()}),
+    )?;
+
+    // 1. Verify NO auto-created jobs, NO auto-approvals, NO leaked credentials in options.
+    let job_count: i64 = room
+        .data
+        .db
+        .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))?;
+    assert_eq!(job_count, 0, "legacy import must never auto-create runnable jobs");
+
+    let approved_count: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM work WHERE approved IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(approved_count, 0, "legacy import must never auto-approve tasks");
+
+    let options_raw: String = room
+        .data
+        .db
+        .query_row("SELECT value FROM options WHERE id=1", [], |r| r.get(0))?;
+    for secret in [
+        "sk-FAKE-DO-NOT-IMPORT-CODEX",
+        "tok-FAKE-CODEX",
+        "sk-ant-FAKE-DO-NOT-IMPORT-OPUS",
+        "sk-FAKE-MYSTERY",
+    ] {
+        assert!(
+            !options_raw.contains(secret),
+            "legacy import leaked credential {secret} into options"
+        );
+    }
+
+    // 2. Verify archived tasks matched expected scalar 3 with zero mismatch notice.
+    let archived_count: i64 = room
+        .data
+        .db
+        .query_row("SELECT count(*) FROM archived_cards", [], |r| r.get(0))?;
+    assert_eq!(archived_count, 3);
+    let archive_mismatch: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM history WHERE kind='import_notice' AND body LIKE 'Restored % archived tasks%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(archive_mismatch, 0);
+
+    // 3. Verify named reservation preserved as historical evidence without becoming a file path.
+    let scope_evidence: String = room.data.db.query_row(
+        "SELECT body FROM history WHERE task='alpha-t1' AND kind='imported_scope'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(scope_evidence.contains("named-reservation:gpu-lock"));
+
+    // 4. Verify shared message log filtered strictly to Alpha's session (zero Beta leak).
+    let alpha_posts: Vec<String> = room
+        .data
+        .db
+        .prepare("SELECT body FROM posts ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(alpha_posts.len(), 2);
+    assert!(alpha_posts.iter().any(|p| p.contains("Alpha kickoff")));
+    assert!(
+        !alpha_posts.iter().any(|p| p.contains("Beta secret")),
+        "shared message log must not leak Beta messages into Alpha"
+    );
+
+    // 5. Verify ALL 55 closed decisions (>40!) are retrievable oldest-to-newest via room_read pagination.
+    let workdir = dir.path().join("alpha_work");
+    std::fs::create_dir_all(&workdir)?;
+    send_ctrl(
+        &mut room,
+        "repository",
+        json!({"path": workdir.to_str().unwrap()}),
+    )?;
+    send_ctrl(
+        &mut room,
+        "goal",
+        json!({"action":"start","folder":workdir.to_str().unwrap(),"owner":"codex","text":"Audit imported decisions","max_rounds":3}),
+    )?;
+    send_cmd(&mut room, json!({"action":"resume"}))?;
+    let frame = scheduler::claim_for(&mut room.data.db, 0, Some(workdir.to_str().unwrap()))?
+        .context("claim turn to read imported decisions")?;
+    let db_path = room.data.db.path().unwrap().to_owned();
+    let key = text(&frame, "key").to_owned();
+
+    let mut collected = Vec::new();
+    for (offset, expected_len) in [(0u64, 20usize), (20, 20), (40, 15)] {
+        let page = agent::call(
+            Path::new(&db_path),
+            &key,
+            "room_read",
+            &json!({"section": "decision", "offset": offset, "limit": 20}),
+        )?;
+        assert_eq!(page["total"], 55, "all 55 closed decisions must be preserved");
+        assert_eq!(page["offset"], offset);
+        let items = page["items"].as_array().context("items array")?;
+        assert_eq!(items.len(), expected_len);
+        for item in items {
+            collected.push(text(item, "text").to_owned());
+        }
+    }
+    assert_eq!(collected.len(), 55);
+    for (idx, body) in collected.iter().enumerate() {
+        let needle = format!("Decision #{:03} for alpha", idx + 1);
+        assert!(
+            body.contains(&needle),
+            "decision index {idx} expected chronological '{needle}', got: {body}"
+        );
+    }
+
+    // Verify imported legacy notes are readable via room_read section="memory".
+    let mem = agent::call(
+        Path::new(&db_path),
+        &key,
+        "room_read",
+        &json!({"section": "memory"}),
+    )?;
+    assert_eq!(mem["total"], 1);
+    assert!(
+        text(&mem["items"][0], "text").contains("alpha historical lab note"),
+        "legacy notes must remain readable via room_read memory section"
+    );
+
+    // Pause before switching projects.
+    send_cmd(&mut room, json!({"action":"pause"}))?;
+
+    // 6. Multi-project isolation: create Project B ("Beta"), switch to it, import Beta
+    // (which has archived count mismatch 2 of 5), verify Beta notice + zero leak back into Alpha.
+    send_ctrl(&mut room, "project_add", json!({"name": "Beta"}))?;
+    let beta_id: String = room.catalog.db.query_row(
+        "SELECT id FROM projects WHERE name='Beta'",
+        [],
+        |r| r.get(0),
+    )?;
+    send_ctrl(&mut room, "project_switch", json!({"id": beta_id}))?;
+    send_ctrl(
+        &mut room,
+        "import_legacy",
+        json!({"path": beta_dir.to_str().unwrap()}),
+    )?;
+
+    let beta_decisions: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM records WHERE kind='decision'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(beta_decisions, 12);
+
+    let beta_posts: Vec<String> = room
+        .data
+        .db
+        .prepare("SELECT body FROM posts ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(beta_posts, vec!["Beta secret message".to_owned()]);
+
+    let mismatch_notice: String = room.data.db.query_row(
+        "SELECT body FROM history WHERE kind='import_notice' AND body LIKE 'Restored % archived tasks%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        mismatch_notice.contains("Restored 2 of 5 archived tasks"),
+        "expected archived-count mismatch notice, got: {mismatch_notice}"
+    );
+
+    // Switch back to Project A ("home") and confirm Alpha data is completely untouched.
+    send_ctrl(&mut room, "project_switch", json!({"id": "home"}))?;
+    let alpha_decisions_after: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM records WHERE kind='decision'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(alpha_decisions_after, 55);
+    let alpha_has_beta: bool = room.data.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work WHERE id LIKE 'beta-%')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(!alpha_has_beta, "Beta import must never leak into Project A");
+    Ok(())
+}
+
+#[test]
+fn legacy_import_preserves_typed_notes_in_records_and_management_view() -> Result<()> {
+    let dir = temp_room_dir()?;
+    let proj_dir = dir.path().join("typed_notes_legacy");
+    std::fs::create_dir_all(&proj_dir)?;
+    let db = Connection::open(proj_dir.join("room.db"))?;
+    db.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE section(name TEXT PRIMARY KEY);
+         CREATE TABLE rec(ord INTEGER, section TEXT, doc TEXT);",
+    )?;
+    for (ord, (kind, text)) in [
+        ("progress", "Phase 1 benchmark complete"),
+        ("handoff", "Handed off parser audit to Opus"),
+        ("blocker", "Waiting on GPU driver"),
+        ("reference", "See paper section 4.2"),
+        ("", "Unclassified durable note"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let doc = if kind.is_empty() {
+            json!({"text": text, "by": "codex", "time": 1700003000.0 + ord as f64})
+        } else {
+            json!({"kind": kind, "text": text, "by": "codex", "time": 1700003000.0 + ord as f64})
+        };
+        db.execute(
+            "INSERT INTO rec(ord,section,doc) VALUES(?1,'notes',?2)",
+            params![(ord + 1) as i64, doc.to_string()],
+        )?;
+    }
+    drop(db);
+
+    let mut room = Room::open(dir.path().join("StudioNotes"), true)?;
+    send_ctrl(
+        &mut room,
+        "import_legacy",
+        json!({"path": proj_dir.to_str().unwrap()}),
+    )?;
+
+    let mgmt = std::cell::RefCell::new(None);
+    room.present(
+        &|msg| {
+            if msg["type"] == "management" {
+                *mgmt.borrow_mut() = Some(msg["data"].clone());
+            }
+            Ok(())
+        },
+        json!({"connected": false}),
+    )?;
+    let records = mgmt
+        .into_inner()
+        .context("management message")?["records"]
+        .as_array()
+        .context("records array")?
+        .clone();
+    assert_eq!(records.len(), 5, "all 5 pre-Rust typed notes must be visible in management records");
+    for expected in ["progress", "handoff", "blocker", "reference", "memory"] {
+        assert!(
+            records.iter().any(|r| r["kind"] == expected),
+            "expected imported note kind '{expected}' in management records"
+        );
+    }
+    Ok(())
+}
+
 const EXAMPLE_0106: &[&str] = &[
     "For instance:",
     "e.g.",
@@ -823,5 +1260,572 @@ fn recovery_crash_before_and_after_room_turn_steering_and_stale_tokens() -> Resu
     assert!(rec.contains(" NO"), "Explicit NO vote missing: {rec}");
     assert!(rec.contains(" ABSTAIN"), "Explicit ABSTAIN vote missing: {rec}");
     assert!(!rec.contains(" YES"), "Stale pre-steer YES leaked into final roll call: {rec}");
+    Ok(())
+}
+
+fn snapshot_state(room: &mut Room) -> Result<V> {
+    let captured = std::cell::RefCell::new(None);
+    room.present(
+        &|msg| {
+            if msg["type"] == "project_state" {
+                *captured.borrow_mut() = Some(msg["data"].clone());
+            }
+            Ok(())
+        },
+        json!({"connected": false}),
+    )?;
+    captured.into_inner().context("missing project_state")
+}
+
+#[test]
+fn base3_single_flight_failure_preserves_concurrent_sibling_flight() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let workdir = dir.path().join("project_a");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let goal = start_goal(&mut room, &folder, "Parallel fault isolation check", 6)?;
+
+    // Claim turn 1 (codex) and delegate 2 parallel subtasks to gemini and opus.
+    let f0 = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
+        .context("claim goal turn")?;
+    let db_path = room.data.db.path().unwrap().to_owned();
+    agent::call(
+        Path::new(&db_path),
+        text(&f0, "key"),
+        "room_turn",
+        &json!({
+            "action": "delegate",
+            "tasks": [
+                {"to": "gemini", "title": "Subtask A", "details": "Check part A"},
+                {"to": "opus", "title": "Subtask B", "details": "Check part B"}
+            ]
+        }),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f0, "key"), &raw_reply(&f0, "Delegated A and B"))?;
+
+    // Claim both parallel child turns.
+    let fa = scheduler::claim_for(&mut room.data.db, 1, Some(&folder))?
+        .context("claim subtask A")?;
+    let fb = scheduler::claim_for(&mut room.data.db, 2, Some(&folder))?
+        .context("claim subtask B")?;
+    let key_a = text(&fa, "key").to_owned();
+    let key_b = text(&fb, "key").to_owned();
+    let task_a: String = room
+        .data
+        .db
+        .query_row("SELECT task FROM jobs WHERE token=?1", [&key_a], |r| r.get(0))?;
+    let task_b: String = room
+        .data
+        .db
+        .query_row("SELECT task FROM jobs WHERE token=?1", [&key_b], |r| r.get(0))?;
+    assert_ne!(task_a, task_b);
+    assert_ne!(task_a, goal);
+
+    // Stage valid finish on sibling B.
+    agent::call(
+        Path::new(&db_path),
+        &key_b,
+        "room_turn",
+        &json!({"action": "finish"}),
+    )?;
+
+    // Build two in-flight entries in LocalTeam: Flight A fails immediately,
+    // Flight B is still running during tick 1, then succeeds on tick 2.
+    let (tx_a, rx_a) = mpsc::sync_channel(1);
+    let (_utx_a, tools_a) = mpsc::channel();
+    let (tx_b, rx_b) = mpsc::sync_channel(1);
+    let (_utx_b, tools_b) = mpsc::channel();
+
+    tx_a.send(Err(anyhow::anyhow!("Simulated crash in flight A")))?;
+
+    let mut team = LocalTeam {
+        folder: Some(folder.clone()),
+        active: vec![
+            Flight {
+                key: key_a.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                rx: rx_a,
+                tools: tools_a,
+                pending_events: std::cell::RefCell::new(Vec::new()),
+                received: None,
+                started: std::time::Instant::now(),
+                timeout: Duration::from_secs(60),
+            },
+            Flight {
+                key: key_b.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                rx: rx_b,
+                tools: tools_b,
+                pending_events: std::cell::RefCell::new(Vec::new()),
+                received: None,
+                started: std::time::Instant::now(),
+                timeout: Duration::from_secs(60),
+            },
+        ],
+        used: 3,
+        standby: true,
+        next_poll: std::time::Instant::now(),
+    };
+
+    // Tick 1: Flight A fails and transitions to queued retry; Flight B stays active & running!
+    let done1 = team.tick(&mut room)?;
+    assert!(!done1);
+    assert_eq!(team.active.len(), 1, "sibling Flight B must remain active");
+    assert_eq!(team.active[0].key, key_b);
+    assert!(
+        !team.active[0].stop.load(Ordering::Acquire),
+        "sibling Flight B cancellation flag must stay false"
+    );
+    let state_a: String = room
+        .data
+        .db
+        .query_row("SELECT state FROM jobs WHERE task=?1", [&task_a], |r| r.get(0))?;
+    let state_b: String = room
+        .data
+        .db
+        .query_row("SELECT state FROM jobs WHERE task=?1", [&task_b], |r| r.get(0))?;
+    assert_eq!(state_a, "queued", "failed Flight A should queue for retry");
+    assert_eq!(state_b, "running", "sibling Flight B must stay running");
+
+    // Tick 2: Deliver Flight B's valid reply; it commits cleanly to receipts.
+    tx_b.send(Ok(raw_reply(&fb, "Completed subtask B cleanly")))?;
+    team.next_poll = std::time::Instant::now();
+    let _ = team.tick(&mut room)?;
+    let receipt_count_b: i64 = room.data.db.query_row(
+        "SELECT count(*) FROM receipts WHERE task=?1",
+        [&task_b],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        receipt_count_b, 1,
+        "sibling Flight B must commit its receipt despite Flight A failure"
+    );
+    Ok(())
+}
+
+#[test]
+fn arbitrary_non_keyword_failure_retries_with_bounded_exponential_backoff() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let workdir = dir.path().join("project_backoff");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let goal = start_goal(&mut room, &folder, "Backoff check", 5)?;
+
+    let messages = [
+        "Unhandled provider exit 42: unexpected EOF",
+        "HTTP 401 unauthorized key rejected",
+        "Rate limit 429 from upstream gateway",
+        "Unknown error string without any keyword",
+        "Transport pipe broken mid-stream",
+        "Socket reset by peer",
+        "Transient timeout in child",
+        "Provider process killed by signal 9",
+        "Ninth failure caps backoff at 1280s",
+        "Tenth failure remains capped at 1280s",
+    ];
+    let expected_delays = [10, 20, 40, 80, 160, 320, 640, 1280, 1280, 1280];
+
+    for (idx, (msg, expected)) in messages.iter().zip(expected_delays.iter()).enumerate() {
+        // Force due=0 so claim_for claims immediately without sleeping.
+        room.data
+            .db
+            .execute("UPDATE jobs SET due=0 WHERE task=?1", [&goal])?;
+        let frame = scheduler::claim_for(&mut room.data.db, idx as u64, Some(&folder))?
+            .with_context(|| format!("claim attempt {}", idx + 1))?;
+        scheduler::failure(&mut room.data.db, text(&frame, "key"), msg)?;
+
+        let (state, info_raw, hist_body): (String, String, String) = room.data.db.query_row(
+            "SELECT j.state, j.info, (SELECT body FROM history WHERE task=j.task AND kind='retry' ORDER BY id DESC LIMIT 1)
+             FROM jobs j WHERE j.task=?1",
+            [&goal],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let info: V = serde_json::from_str(&info_raw)?;
+        assert_eq!(state, "queued", "attempt {} must retry, never hard-fail", idx + 1);
+        assert_eq!(info["failures"], (idx + 1) as u64);
+        assert!(
+            hist_body.contains(&format!("retry in {expected}s")),
+            "attempt {} expected backoff {expected}s, got: {hist_body}",
+            idx + 1
+        );
+        assert!(
+            text(&info, "recovery").contains(msg),
+            "recovery note must carry diagnostic evidence"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stashed_reply_recovers_once_on_restart_and_invalid_stash_retries() -> Result<()> {
+    // Part A: valid stashed reply commits exactly once on Room::open.
+    let dir = temp_room_dir()?;
+    let root = dir.path().join("StudioA");
+    let workdir = dir.path().join("work_a");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let goal;
+    {
+        let mut room = Room::open(root.clone(), true)?;
+        goal = start_goal(&mut room, &folder, "Crash recovery test A", 5)?;
+        let frame = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
+            .context("claim turn")?;
+        let db_path = room.data.db.path().unwrap().to_owned();
+        agent::call(
+            Path::new(&db_path),
+            text(&frame, "key"),
+            "room_turn",
+            &json!({"action": "finish"}),
+        )?;
+        scheduler::stash_reply(
+            &room.data.db,
+            text(&frame, "key"),
+            &raw_reply(&frame, "Finished right before crash"),
+        )?;
+        // Drop room WITHOUT calling scheduler::finish!
+    }
+
+    // Reopen twice: receipt must commit once and remain idempotent.
+    for reopen in 1..=2 {
+        let room = Room::open(root.clone(), false)?;
+        let receipts: i64 = room.data.db.query_row(
+            "SELECT count(*) FROM receipts WHERE task=?1",
+            [&goal],
+            |r| r.get(0),
+        )?;
+        assert_eq!(receipts, 1, "reopen {reopen}: stashed reply must commit once");
+        let status: String = room
+            .data
+            .db
+            .query_row("SELECT status FROM work WHERE id=?1", [&goal], |r| r.get(0))?;
+        assert_eq!(status, "review");
+    }
+
+    // Part B: invalid stashed reply (fails finish receipt check -> recover_received calls failure)
+    // must NOT crash Room::open; it must convert the job to queued retry with saved_reply.
+    let root_b = dir.path().join("StudioB");
+    let workdir_b = dir.path().join("work_b");
+    std::fs::create_dir_all(&workdir_b)?;
+    let folder_b = workdir_b.to_str().unwrap().to_owned();
+    let goal_b;
+    {
+        let mut room = Room::open(root_b.clone(), true)?;
+        goal_b = start_goal(&mut room, &folder_b, "Crash recovery invalid stash", 5)?;
+        let frame = scheduler::claim_for(&mut room.data.db, 0, Some(&folder_b))?
+            .context("claim turn B")?;
+        let mut bad_reply = raw_reply(&frame, "Corrupt stream hash reply");
+        bad_reply["stream_hash"] = json!("not-64-hex");
+        scheduler::stash_reply(&room.data.db, text(&frame, "key"), &bad_reply)?;
+    }
+
+    let reopened = Room::open(root_b, false)?;
+    let (state, info_raw): (String, String) = reopened.data.db.query_row(
+        "SELECT state, info FROM jobs WHERE task=?1",
+        [&goal_b],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let info: V = serde_json::from_str(&info_raw)?;
+    assert_eq!(state, "queued", "invalid stashed reply must convert to retry");
+    assert_eq!(
+        info["saved_reply"]["text"],
+        "Corrupt stream hash reply",
+        "saved_reply must be preserved for recovery"
+    );
+    Ok(())
+}
+
+#[test]
+fn choose_turn_immediate_validation_rejects_malformed_and_preserves_prior_choice() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let workdir = dir.path().join("work_validate");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let _goal = start_goal(&mut room, &folder, "Validate room_turn immediately", 6)?;
+
+    // 1. Project phase validations.
+    let f = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
+        .context("claim project turn")?;
+    let db_path = room.data.db.path().unwrap().to_owned();
+    let key = text(&f, "key").to_owned();
+
+    // Stage a valid choice first.
+    agent::call(
+        Path::new(&db_path),
+        &key,
+        "room_turn",
+        &json!({"action": "continue"}),
+    )?;
+
+    // Every malformed call must fail immediately and preserve the prior valid choice.
+    for bad in [
+        json!({"action": "delegate"}),
+        json!({"action": "delegate", "tasks": []}),
+        json!({"action": "delegate", "tasks": [{"to": "", "title": "T"}]}),
+        json!({"action": "delegate", "tasks": [{"to": "gemini", "title": "", "details": "   "}]}),
+        json!({"action": "handoff"}),
+        json!({"action": "handoff", "to": "   "}),
+        json!({"action": "handoff", "to": "@"}),
+        json!({"action": "approve"}),
+        json!({"action": "deliver", "accept": true, "to": "opus"}),
+    ] {
+        assert!(
+            agent::call(Path::new(&db_path), &key, "room_turn", &bad).is_err(),
+            "project phase should reject malformed room_turn: {bad}"
+        );
+    }
+
+    let staged_raw: String = room
+        .data
+        .db
+        .query_row("SELECT json_extract(info, '$.turn_action') FROM jobs WHERE token=?1", [&key], |r| r.get(0))?;
+    let staged: V = serde_json::from_str(&staged_raw)?;
+    assert_eq!(
+        staged["report"]["decision"], "continue",
+        "rejected calls must not clobber earlier valid staged choice"
+    );
+
+    // 2. Delegate -> Deliver phase validations on a non-project task.
+    let task_id = send_cmd(
+        &mut room,
+        json!({"action": "create", "title": "Scoped build", "owner": "codex", "details": "Run build", "start": true}),
+    )?;
+    // Finish the project turn so the delegate task can be claimed cleanly.
+    scheduler::finish(&mut room.data.db, &key, &raw_reply(&f, "Continuing"))?;
+    let del_frame = loop {
+        let cand = scheduler::claim(&mut room.data.db, 10)?.context("claim delegate")?;
+        let ck = text(&cand, "key").to_owned();
+        let cand_task: String = room
+            .data
+            .db
+            .query_row("SELECT task FROM jobs WHERE token=?1", [&ck], |r| r.get(0))?;
+        if cand_task == task_id {
+            break cand;
+        }
+        agent::call(Path::new(&db_path), &ck, "room_turn", &json!({"action": "finish"}))?;
+        scheduler::finish(&mut room.data.db, &ck, &raw_reply(&cand, "Done goal"))?;
+    };
+    let dk = text(&del_frame, "key").to_owned();
+    assert!(agent::call(Path::new(&db_path), &dk, "room_turn", &json!({"action": "delegate"})).is_err());
+    assert!(agent::call(Path::new(&db_path), &dk, "room_turn", &json!({"action": "delegate", "to": ""})).is_err());
+    agent::call(
+        Path::new(&db_path),
+        &dk,
+        "room_turn",
+        &json!({"action": "delegate", "to": "gemini"}),
+    )?;
+    scheduler::finish(&mut room.data.db, &dk, &raw_reply(&del_frame, "Assign to gemini"))?;
+
+    let work_frame = scheduler::claim(&mut room.data.db, 11)?.context("claim deliver")?;
+    let wk = text(&work_frame, "key").to_owned();
+    assert!(
+        agent::call(
+            Path::new(&db_path),
+            &wk,
+            "room_turn",
+            &json!({"action": "deliver", "to": "opus"})
+        )
+        .is_err(),
+        "deliver without accept=true must fail immediately"
+    );
+    assert!(
+        agent::call(
+            Path::new(&db_path),
+            &wk,
+            "room_turn",
+            &json!({"action": "deliver", "accept": true, "to": ""})
+        )
+        .is_err(),
+        "deliver without reviewer must fail immediately"
+    );
+    agent::call(
+        Path::new(&db_path),
+        &wk,
+        "room_turn",
+        &json!({"action": "deliver", "accept": true, "to": "opus"}),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn same_volume_folder_rename_updates_goal_jobs_and_worktree_origin() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let dir_a = dir.path().join("repo_before");
+    let dir_b = dir.path().join("repo_after");
+    std::fs::create_dir_all(&dir_a)?;
+    let path_a = dir_a.to_str().unwrap().to_owned();
+    let path_b = dir_b.to_str().unwrap().to_owned();
+
+    let _goal = start_goal(&mut room, &path_a, "Same-volume rename test", 5)?;
+    let plan_before = files::checkout_plan(&room.data.db, &path_a, "codex")?;
+
+    std::fs::rename(&dir_a, &dir_b)?;
+    send_ctrl(&mut room, "repository", json!({"path": path_b}))?;
+
+    let c = config(&room.data.db)?;
+    assert_eq!(c["goal"]["folder"], path_b, "same-volume rename updates goal.folder");
+    let claimed = scheduler::claim_for(&mut room.data.db, 0, Some(&path_b))?;
+    assert!(claimed.is_some(), "same-volume rename keeps goal claimable");
+    let plan_after = files::checkout_plan(&room.data.db, &path_b, "codex")?;
+    assert_eq!(plan_after["path"], plan_before["path"]);
+    assert_eq!(plan_after["branch"], plan_before["branch"]);
+    assert_eq!(plan_after["moved"], true);
+    Ok(())
+}
+
+#[test]
+fn base4_room_read_succeeds_concurrently_during_active_immediate_write_tx() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let workdir = dir.path().join("work_base4");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let _goal = start_goal(&mut room, &folder, "WAL concurrency check", 5)?;
+    let frame = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
+        .context("claim turn")?;
+    let key = text(&frame, "key").to_owned();
+    let db_path = room.data.db.path().unwrap().to_owned();
+
+    // Hold an active BEGIN IMMEDIATE write lock on a separate connection.
+    let mut writer = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    writer.busy_timeout(Duration::from_millis(50))?;
+    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let read_result = agent::call(
+        Path::new(&db_path),
+        &key,
+        "room_read",
+        &json!({"section": "overview"}),
+    );
+    drop(tx);
+    assert!(
+        read_result.is_ok(),
+        "read-only room_read should succeed concurrently under WAL while a write tx is active, got: {:?}",
+        read_result.err()
+    );
+    Ok(())
+}
+
+#[test]
+fn u1_changes_requested_clears_after_worker_delivers_correction() -> Result<()> {
+    let (_dir, mut room) = open_room();
+    let task_id = send_cmd(
+        &mut room,
+        json!({"action": "create", "title": "Fix parser", "owner": "codex", "details": "Fix edge case", "start": true}),
+    )?;
+    send_cmd(&mut room, json!({"action": "resume"}))?;
+    let db_path = room.data.db.path().unwrap().to_owned();
+
+    // 1. Delegate codex -> gemini.
+    let f1 = scheduler::claim(&mut room.data.db, 0)?.context("claim delegate")?;
+    agent::call(
+        Path::new(&db_path),
+        text(&f1, "key"),
+        "room_turn",
+        &json!({"action": "delegate", "to": "gemini"}),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f1, "key"), &raw_reply(&f1, "Delegated"))?;
+
+    // 2. Deliver gemini -> opus.
+    let f2 = scheduler::claim(&mut room.data.db, 1)?.context("claim deliver")?;
+    agent::call(
+        Path::new(&db_path),
+        text(&f2, "key"),
+        "room_turn",
+        &json!({"action": "deliver", "accept": true, "to": "opus"}),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f2, "key"), &raw_reply(&f2, "Candidate 1"))?;
+
+    // 3. Review opus -> revise (changes requested).
+    let f3 = scheduler::claim(&mut room.data.db, 2)?.context("claim review 1")?;
+    agent::call(
+        Path::new(&db_path),
+        text(&f3, "key"),
+        "room_turn",
+        &json!({"action": "revise"}),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f3, "key"), &raw_reply(&f3, "Please fix edge case"))?;
+
+    let state_after_revise = snapshot_state(&mut room)?;
+    let card_after_revise = state_after_revise["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == task_id)
+        .context("task in snapshot after revise")?;
+    assert_eq!(card_after_revise["changes_requested"], 1);
+
+    // 4. Correct gemini -> deliver back to opus.
+    let f4 = scheduler::claim(&mut room.data.db, 3)?.context("claim correct")?;
+    let phase4: String = room.data.db.query_row(
+        "SELECT phase FROM jobs WHERE token=?1",
+        [text(&f4, "key")],
+        |r| r.get(0),
+    )?;
+    assert_eq!(phase4, "correct");
+    agent::call(
+        Path::new(&db_path),
+        text(&f4, "key"),
+        "room_turn",
+        &json!({"action": "deliver", "accept": true, "to": "opus"}),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f4, "key"), &raw_reply(&f4, "Candidate 2 fixed"))?;
+
+    // Snapshot should now clear changes_requested since the correction was delivered!
+    let state_after_correct = snapshot_state(&mut room)?;
+    let card_after_correct = state_after_correct["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == task_id)
+        .context("task in snapshot after correct")?;
+    assert!(
+        card_after_correct["changes_requested"].is_null()
+            || card_after_correct["changes_requested"] == 0,
+        "changes_requested stayed stuck after worker delivered correction: {:?}",
+        card_after_correct["changes_requested"]
+    );
+    Ok(())
+}
+
+#[test]
+fn u1_sealed_panel_turns_stay_hidden_from_board_snapshot_until_reveal() -> Result<()> {
+    let (dir, mut room) = open_room();
+    let workdir = dir.path().join("work_panel_seal");
+    std::fs::create_dir_all(&workdir)?;
+    let folder = workdir.to_str().unwrap().to_owned();
+    let goal = start_goal(&mut room, &folder, "Panel seal snapshot check", 5)?;
+
+    let f0 = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
+        .context("claim goal turn")?;
+    let db_path = room.data.db.path().unwrap().to_owned();
+    agent::call(
+        Path::new(&db_path),
+        text(&f0, "key"),
+        "room_decision",
+        &json!({"action": "open", "question": "Check L-317 independently"}),
+    )?;
+    scheduler::finish(&mut room.data.db, text(&f0, "key"), &raw_reply(&f0, "Opened panel"))?;
+
+    let sealed_task: String = room.data.db.query_row(
+        "SELECT task FROM panel_turns WHERE visible=0 ORDER BY actor LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let state = snapshot_state(&mut room)?;
+    let tasks = state["tasks"].as_array().unwrap();
+    assert!(
+        !tasks.iter().any(|t| t["id"] == sealed_task),
+        "sealed panel turn must not appear in board snapshot"
+    );
+    let goal_card = tasks
+        .iter()
+        .find(|t| t["id"] == goal)
+        .context("goal card in snapshot")?;
+    assert!(
+        goal_card["open_reviews"].is_null() || goal_card["open_reviews"] == 0,
+        "sealed panel must not leak open_reviews onto parent goal card"
+    );
     Ok(())
 }

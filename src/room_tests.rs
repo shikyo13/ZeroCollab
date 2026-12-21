@@ -4384,6 +4384,69 @@ fn card_moves_record_approval_and_working_never_pauses_the_goal() -> Result<()> 
 }
 
 #[test]
+fn card_move_undo_restores_the_task_exactly() -> Result<()> {
+    let (_dir, mut room) = home();
+    // status, submitted, reviewer, approved
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let row = |room: &Room, id: &str| -> Result<Row> {
+        Ok(room.data.db.query_row(
+            "SELECT status,submitted,reviewer,approved FROM work WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    };
+    let id = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Measure the control"}),
+    )?;
+    control(&mut room, "move_card", json!({"task_id":id,"status":"working"}))?;
+    send(
+        &mut room,
+        json!({"action":"submit","task_id":id,"reviewer":"user","update":"Raw table attached"}),
+    )?;
+    let before = row(&room, &id)?;
+    assert_eq!(before.0, "review");
+    control(&mut room, "move_card", json!({"task_id":id,"status":"done"}))?;
+    assert_eq!(row(&room, &id)?.3, before.1, "the move records approval");
+    control(&mut room, "undo_move", json!({"task_id":id}))?;
+    assert_eq!(row(&room, &id)?, before, "undo withdraws the approval");
+    let again = control(&mut room, "undo_move", json!({"task_id":id}));
+    assert!(again.unwrap_err().to_string().contains("Nothing to undo"));
+
+    // A queued turn removed by a move to Blocked comes back with Undo.
+    let queued = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Draft the table"}),
+    )?;
+    send(&mut room, json!({"action":"update","task_id":queued,"start":true}))?;
+    let job = |room: &Room| -> Result<Option<(String, String)>> {
+        Ok(room
+            .data
+            .db
+            .query_row("SELECT id,state FROM jobs WHERE task=?1", [&queued], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    };
+    let waiting = job(&room)?;
+    assert!(waiting.is_some());
+    control(&mut room, "move_card", json!({"task_id":queued,"status":"blocked"}))?;
+    assert_eq!(job(&room)?, None);
+    control(&mut room, "undo_move", json!({"task_id":queued}))?;
+    assert_eq!(job(&room)?, waiting);
+
+    // Undo refuses once anything else has changed the card.
+    control(&mut room, "move_card", json!({"task_id":queued,"status":"open"}))?;
+    send(
+        &mut room,
+        json!({"action":"update","task_id":queued,"update":"Use the second dataset"}),
+    )?;
+    let stale = control(&mut room, "undo_move", json!({"task_id":queued}));
+    assert!(stale.unwrap_err().to_string().contains("changed after the move"));
+    Ok(())
+}
+
+#[test]
 fn board_approval_rechecks_evidence_and_never_signs_for_a_peer() -> Result<()> {
     for reviewer in ["user", "gemini"] {
         let (_dir, mut room) = home();

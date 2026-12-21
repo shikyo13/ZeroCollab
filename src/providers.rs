@@ -619,7 +619,7 @@ fn parse_client(
     let mut usage = V::Null;
     let mut done = false;
     let mut code_messages = 0;
-    let mut opus_message = String::new();
+    let mut opus_blocks = Vec::<String>::new();
     let mut trailer = V::Null;
     let mut hash = Sha256::new();
     let mut buf = Vec::new();
@@ -740,13 +740,15 @@ fn parse_client(
                         if item["type"] == "text" && item["text"].is_string() {
                             let message = item["text"].as_str().unwrap_or_default();
                             if v["parent_tool_use_id"].is_null() {
-                                opus_message.push_str(message);
+                                if !message.is_empty() {
+                                    opus_blocks.push(message.to_owned());
+                                }
                             }
                             progress("Message", &json!({"text":item["text"]}));
                         }
                         if matches!(item["type"].as_str(), Some("tool_use" | "server_tool_use")) {
                             if v["parent_tool_use_id"].is_null() {
-                                opus_message.clear();
+                                opus_blocks.clear();
                             }
                             let name = item["name"].as_str().unwrap_or("tool");
                             tools.insert(name.to_owned());
@@ -777,9 +779,25 @@ fn parse_client(
                     text = field(&v, "result")?.into();
                     // Keep the actual final assistant message and a separate
                     // client trailer without interpreting the content of either.
-                    if !opus_message.is_empty() && opus_message != text {
-                        trailer = json!(text);
-                        text = std::mem::take(&mut opus_message);
+                    if !opus_blocks.is_empty() {
+                        // The client may add paragraph breaks between blocks.
+                        // Preserve its exact rendering when all blocks match.
+                        let remainder = opus_blocks.iter().try_fold(text.as_str(), |rest, block| {
+                            rest.strip_prefix(block.as_str()).or_else(|| {
+                                rest.trim_start_matches(['\r', '\n']).strip_prefix(block.as_str())
+                            })
+                        });
+                        if remainder != Some("") {
+                            trailer = json!(std::mem::take(&mut text));
+                            for block in opus_blocks.drain(..) {
+                                if !text.is_empty() && !text.ends_with(char::is_whitespace)
+                                    && !block.starts_with(char::is_whitespace)
+                                {
+                                    text.push_str("\n\n");
+                                }
+                                text.push_str(&block);
+                            }
+                        }
                     }
                     usage = v["usage"].clone();
                     done = true;
@@ -979,7 +997,7 @@ fn take_team_handoff(path: &std::path::Path, key: &str, reply: &mut V) -> Result
     let mut handoff: V = serde_json::from_slice(&data)?;
     ensure!(handoff["key"] == key && handoff["report"].is_object(), "Mismatched team handoff");
     let mut report = handoff["report"].take();
-    if report.get("answer").is_none() {
+    if report["answer"].is_null() || report["answer"].as_str().is_some_and(|s| s.trim().is_empty()) {
         report["answer"] = reply["response"].clone();
     }
     reply["report"] = report;

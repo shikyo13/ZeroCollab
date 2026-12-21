@@ -10,11 +10,9 @@ impl Studio {
         }
     }
     pub(super) fn new_task(&mut self) {
-        if self.available() && self.note.is_empty() {
+        if self.available() {
             self.modal_project = self.board.project.clone();
             self.creating = true;
-        } else if !self.note.is_empty() {
-            self.error = "Save or discard the open task note first.".into()
         }
     }
     pub(super) fn navigation(&mut self, ctx: &egui::Context, p: Paint, status: &str, paused: bool) {

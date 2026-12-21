@@ -214,10 +214,14 @@ pub struct Studio {
     list: bool,
     show_done: bool,
     following: bool,
+    fit_lanes: bool,
     followed: String,
     creating: bool,
     trail: Vec<V>,
     note: String,
+    /// Unsent inspector notes kept per task, with the review digest each
+    /// was written against, so changing tasks never discards one.
+    notes: std::collections::HashMap<String, (String, String)>,
     new_owner: String,
     review_digest: String,
     lab_project: Option<String>,
@@ -306,10 +310,12 @@ impl Studio {
             list: false,
             show_done: true,
             following: false,
+            fit_lanes: false,
             followed: String::new(),
             creating: false,
             trail: Vec::new(),
             note: String::new(),
+            notes: Default::default(),
             new_owner: String::new(),
             review_digest: String::new(),
             lab_project: None,
@@ -399,6 +405,7 @@ impl Studio {
             || self.tools.busy()
             || self.dictating()
             || !self.note.is_empty()
+            || !self.notes.is_empty()
             || !self.message.is_empty()
             || self.hosted
                 && (self.admin.lead_dirty
@@ -500,16 +507,26 @@ impl Studio {
             self.send(json!({"action":"trail","task_id":self.selected}));
         }
     }
-    fn select(&mut self, id: &str) {
-        if id != self.selected && !self.note.trim().is_empty() {
-            self.error = "Finish or discard the open note before changing tasks.".into();
-            return;
+    /// Keeps the open inspector note as a draft on the task it was written for.
+    fn keep_note(&mut self) {
+        let note = std::mem::take(&mut self.note);
+        let digest = std::mem::take(&mut self.review_digest);
+        if note.trim().is_empty() || self.selected.is_empty() {
+            self.notes.remove(&self.selected);
+        } else {
+            self.notes.insert(self.selected.clone(), (note, digest));
         }
+    }
+    fn select(&mut self, id: &str) {
         self.new_owner.clear();
         self.admin.review.clear();
-        self.review_digest.clear();
         self.lab_project = None;
         if self.selected != id {
+            self.keep_note();
+            if let Some((note, digest)) = self.notes.remove(id) {
+                self.note = note;
+                self.review_digest = digest;
+            }
             self.attached = None;
             self.picked_note = None;
             self.inspected = if self.latest["id"] == id {
@@ -564,6 +581,7 @@ impl Studio {
         self.selected.clear();
         self.channel.clear();
         self.conversations.clear();
+        self.notes.clear();
         self.expanded_posts.clear();
         self.history_page = V::Null;
         self.clipboard_post = None;
@@ -616,6 +634,19 @@ impl Studio {
                             } else {
                                 self.error =
                                     "Task no longer available. Copy the pending note.".into();
+                            }
+                        }
+                        let gone: Vec<String> = self
+                            .notes
+                            .keys()
+                            .filter(|id| !self.board.all.contains_key(*id))
+                            .cloned()
+                            .collect();
+                        for id in gone {
+                            if let Some((note, _)) = self.notes.remove(&id) {
+                                self.error = format!(
+                                    "A task you had a draft note on is no longer available. The note was: {note}"
+                                );
                             }
                         }
                         self.trail();
@@ -837,6 +868,12 @@ impl Studio {
                         self.scroll_to_end = true;
                     }
                     "steer_task" => self.note.clear(),
+                    "move_card" => {
+                        if let Some(u) = self.motion.undo.as_mut() {
+                            u.confirmed = true;
+                        }
+                    }
+                    "undo_move" => self.receipt = "Move undone".into(),
                     "skill" => self.desk.skill_source.clear(),
                     "lead" => self.admin.lead_dirty = false,
                     "project_add" => {
@@ -866,6 +903,9 @@ impl Studio {
             }
             "room_error" => {
                 self.pending = false;
+                if self.motion.undo.as_ref().is_some_and(|u| !u.confirmed) {
+                    self.motion.undo = None;
+                }
                 self.error = field(&v, "text").into();
             }
             "saved" => {
@@ -933,7 +973,7 @@ impl Studio {
                         self.filter.clear();
                         self.board.set_filter("");
                         self.new_owner.clear();
-                        self.review_digest.clear();
+                        self.keep_note();
                         self.trail.clear();
                         self.inspected = Arc::new(V::Null);
                         self.tab = if self.native { 4 } else { 0 };

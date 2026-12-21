@@ -219,3 +219,218 @@ fn all_28_examples_and_10_handoffs_stay_inert_across_codex_opus_and_gemini() -> 
     }
     Ok(())
 }
+
+#[test]
+fn take_team_handoff_rejects_mismatched_turn_key_and_missing_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing-handoff.json");
+    let mut reply = json!({"response": "Primary analysis."});
+    let err = take_team_handoff(&missing, "a".repeat(32).as_str(), &mut reply).unwrap_err();
+    assert!(
+        err.to_string().contains("No team_handoff tool call"),
+        "expected missing-file diagnostic, got: {err:#}"
+    );
+
+    let path = dir.path().join("handoff.json");
+    let expected_key = "a".repeat(32);
+    let wrong_key = "b".repeat(32);
+    std::fs::write(
+        &path,
+        json!({
+            "key": wrong_key,
+            "report": {
+                "next": "review",
+                "reply_to": "start",
+                "ask": ""
+            }
+        })
+        .to_string(),
+    )?;
+    let err = take_team_handoff(&path, &expected_key, &mut reply).unwrap_err();
+    assert!(
+        err.to_string().contains("Mismatched team handoff"),
+        "expected key-mismatch rejection (PF-17), got: {err:#}"
+    );
+    assert!(
+        reply.get("report").is_none(),
+        "rejected handoff must not mutate reply['report']"
+    );
+    Ok(())
+}
+
+#[test]
+fn take_team_handoff_rejects_non_object_report_and_preserves_explicit_answer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handoff.json");
+    let key = "c".repeat(32);
+
+    std::fs::write(&path, json!({"key": key, "report": "not-an-object"}).to_string())?;
+    let mut bad = json!({"response": "Body"});
+    assert!(take_team_handoff(&path, &key, &mut bad).is_err());
+
+    std::fs::write(
+        &path,
+        json!({
+            "key": key,
+            "report": {
+                "next": "gemini",
+                "reply_to": "start",
+                "ask": "Check assumption 1",
+                "answer": "Explicit tool answer."
+            }
+        })
+        .to_string(),
+    )?;
+    let mut reply = json!({"response": "Fallback text."});
+    take_team_handoff(&path, &key, &mut reply)?;
+    assert_eq!(reply["report"]["next"], "gemini");
+    assert_eq!(reply["report"]["ask"], "Check assumption 1");
+    assert_eq!(reply["report"]["answer"], "Explicit tool answer.");
+    Ok(())
+}
+
+#[test]
+fn take_team_handoff_uses_response_when_answer_field_omitted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handoff.json");
+    let key = "d".repeat(32);
+    std::fs::write(
+        &path,
+        json!({
+            "key": key,
+            "report": {
+                "next": "review",
+                "reply_to": "turn-1",
+                "ask": ""
+            }
+        })
+        .to_string(),
+    )?;
+    let mut reply = json!({"response": "Complete final synthesis from assistant message."});
+    take_team_handoff(&path, &key, &mut reply)?;
+    assert_eq!(
+        reply["report"]["answer"],
+        "Complete final synthesis from assistant message."
+    );
+    Ok(())
+}
+
+#[test]
+fn opus_multi_text_blocks_with_timing_hook_preserve_all_blocks_and_separate_trailer() -> Result<()> {
+    let rows = ndjson(&[
+        json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "opus-s1",
+            "model": "claude-opus-5-5",
+            "tools": ["Bash"],
+            "mcp_servers": []
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "model": "claude-opus-5-5",
+                "content": [
+                    {"type": "text", "text": "Part 1 finding.\n"},
+                    {"type": "text", "text": "Part 2 evidence."}
+                ]
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "hook_started",
+            "hook_event": "Stop",
+            "hook_name": "timing"
+        }),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "opus-s1",
+            "result": "Part 1 finding.\nPart 2 evidence.\n\n[Hook timing: 1.2s]",
+            "usage": {"input_tokens": 10, "output_tokens": 20}
+        }),
+    ]);
+    let parsed = parse_stream("opus", "claude-opus-5-5", &rows[..], |_, _| {})?;
+    assert_eq!(parsed["response"], "Part 1 finding.\nPart 2 evidence.");
+    assert_eq!(
+        parsed["trailer"],
+        "Part 1 finding.\nPart 2 evidence.\n\n[Hook timing: 1.2s]"
+    );
+    assert_eq!(parsed["hooks"], 1);
+    Ok(())
+}
+
+#[test]
+fn opus_multi_text_blocks_without_trailing_newline_preserve_clean_result() -> Result<()> {
+    let rows = ndjson(&[
+        json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "opus-s2",
+            "model": "claude-opus-5-5",
+            "tools": ["Bash"],
+            "mcp_servers": []
+        }),
+        json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "model": "claude-opus-5-5",
+                "content": [
+                    {"type": "text", "text": "First paragraph."},
+                    {"type": "text", "text": "Second paragraph."}
+                ]
+            }
+        }),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "opus-s2",
+            "result": "First paragraph.\n\nSecond paragraph.",
+            "usage": {"input_tokens": 10, "output_tokens": 20}
+        }),
+    ]);
+    let parsed = parse_stream("opus", "claude-opus-5-5", &rows[..], |_, _| {})?;
+    assert_eq!(
+        parsed["response"],
+        "First paragraph.\n\nSecond paragraph.",
+        "multi-block assistant output without hooks must not smash blocks together"
+    );
+    assert!(
+        parsed["trailer"].is_null(),
+        "clean result without hooks must not be demoted to trailer: got {:?}",
+        parsed["trailer"]
+    );
+    Ok(())
+}
+
+#[test]
+fn take_team_handoff_empty_answer_falls_back_to_response() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handoff.json");
+    let key = "e".repeat(32);
+    std::fs::write(
+        &path,
+        json!({
+            "key": key,
+            "report": {
+                "next": "review",
+                "reply_to": "start",
+                "ask": "",
+                "answer": ""
+            }
+        })
+        .to_string(),
+    )?;
+    let mut reply = json!({"response": "Detailed final report in assistant reply."});
+    take_team_handoff(&path, &key, &mut reply)?;
+    assert_eq!(
+        reply["report"]["answer"],
+        "Detailed final report in assistant reply.",
+        "empty string answer in team_handoff must fall back to reply['response']"
+    );
+    Ok(())
+}

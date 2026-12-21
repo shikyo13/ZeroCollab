@@ -1,5 +1,10 @@
 use super::*;
 use crate::board::{Card, LANES, TITLES};
+
+fn approves_on_move(c: &Card, lane: usize) -> bool {
+    lane == 4 && c.lane == 3 && c.data["reviewer"] == "user"
+        && c.data["submitted"].is_string() && c.data["approved"] != c.data["submitted"]
+}
 use egui::{Label, ScrollArea, Sense, TextEdit};
 
 fn split(line: &str) -> Vec<&str> {
@@ -8,6 +13,79 @@ fn split(line: &str) -> Vec<&str> {
         .filter(|s| !s.is_empty())
         .collect()
 }
+/// Picks prerequisite tasks by title from a searchable checklist and keeps
+/// the draft's comma-separated id list in step with the ticks.
+fn prerequisites(
+    ui: &mut egui::Ui,
+    depends: &mut String,
+    all: &std::collections::HashMap<String, std::sync::Arc<Card>>,
+    own: Option<&str>,
+) {
+    let chosen: Vec<String> = split(depends).into_iter().map(str::to_owned).collect();
+    let key = ui.make_persistent_id("prerequisite_filter");
+    let mut query = ui.data_mut(|d| d.get_temp::<String>(key).unwrap_or_default());
+    let caption = ui.label("Prerequisites");
+    ui.add(
+        TextEdit::singleline(&mut query)
+            .hint_text("Search tasks by title or id")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(caption.id);
+    let q = query.trim().to_lowercase();
+    ui.data_mut(|d| d.insert_temp(key, query));
+    let mut rows: Vec<(String, String, usize)> = all
+        .values()
+        .filter(|c| Some(c.id()) != own)
+        .filter(|c| {
+            chosen.iter().any(|id| id == c.id())
+                || q.is_empty()
+                || c.id().to_lowercase().starts_with(&q)
+                || field(&c.data, "title").to_lowercase().contains(&q)
+        })
+        .map(|c| (c.id().to_owned(), field(&c.data, "title").to_owned(), c.lane))
+        .collect();
+    // Tasks the draft names that are not on this board stay listed so they
+    // can be removed rather than silently kept.
+    for id in &chosen {
+        if !all.contains_key(id) {
+            rows.push((id.clone(), String::new(), usize::MAX));
+        }
+    }
+    rows.sort_by(|a, b| {
+        let ticked = |r: &(String, String, usize)| !chosen.contains(&r.0);
+        (ticked(a), a.2 == 4, a.1.to_lowercase()).cmp(&(ticked(b), b.2 == 4, b.1.to_lowercase()))
+    });
+    let mut next = chosen.clone();
+    ScrollArea::vertical()
+        .id_salt("prerequisite_list")
+        .max_height(168.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if rows.is_empty() {
+                ui.weak(if q.is_empty() { "No other tasks yet" } else { "No matching tasks" });
+            }
+            for (id, title, lane) in &rows {
+                let mut on = chosen.contains(id);
+                let state = TITLES.get(*lane).copied().unwrap_or("Not on this board");
+                let name = if title.is_empty() { id.as_str() } else { title.as_str() };
+                if ui
+                    .checkbox(&mut on, format!("{name}  ·  {state}"))
+                    .on_hover_text(id.as_str())
+                    .changed()
+                {
+                    if on {
+                        next.push(id.clone());
+                    } else {
+                        next.retain(|x| x != id);
+                    }
+                }
+            }
+        });
+    if next != chosen {
+        *depends = next.join(", ");
+    }
+}
+
 pub(super) fn secondary(ui: &mut egui::Ui, label: &str, ink: C) {
     ui.add(Label::new(T::new(label).color(ink)).truncate())
         .on_hover_text(label);
@@ -89,6 +167,10 @@ fn card_hint(item: &Card, list: bool) -> &str {
         } else {
             "Queued"
         }
+    } else if item.lane == 1 && job["state"].is_null() {
+        // A card can sit in Working with nothing running (moved there by
+        // hand, or its turn ended); say so instead of implying progress.
+        "No turn running"
     } else if item.lane == 2 && field(t, "next_action").is_empty() {
         field(t, "details")
     } else if list && !items(t, "depends_on").is_empty() {
@@ -761,7 +843,7 @@ impl Studio {
                     "+  New task",
                     true,
                     p,
-                    self.available() && self.note.is_empty(),
+                    self.available(),
                 ) {
                     self.new_task();
                 }
@@ -770,6 +852,15 @@ impl Studio {
                     .clicked()
                 {
                     self.list = !self.list;
+                }
+                if !compact
+                    && !self.list
+                    && ui
+                        .selectable_label(self.fit_lanes, "Fit lanes")
+                        .on_hover_text("Show only lanes that have cards. Every lane returns while you drag.")
+                        .clicked()
+                {
+                    self.fit_lanes = !self.fit_lanes;
                 }
                 if !narrow
                     && !self.list
@@ -796,7 +887,10 @@ impl Studio {
         let mut restore_card = None;
         let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str, roll: (f32, f32)| {
             use super::design::*;
-            let r = block(ui, 37.);
+            let (r, res) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 37.), Sense::hover());
+            let words = format!("{name}, {n} {}", if n == 1 { "card" } else { "cards" });
+            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &words));
             let g = ui.painter();
             let y = r.center().y;
             let c = p.stages[i];
@@ -874,6 +968,9 @@ impl Studio {
                 self.lane = c.lane;
                 self.followed = stamp.clone();
             }
+            let approval = self.native && egui::DragAndDrop::payload::<String>(ui.ctx())
+                .and_then(|id| self.board.all.get(id.as_str()))
+                .is_some_and(|c| approves_on_move(c, 4));
             if compact {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().button_padding.x = 6.;
@@ -882,6 +979,7 @@ impl Studio {
                             .iter()
                             .filter(|c| self.views.keeps(c))
                             .count();
+                        let name = if i == 4 && approval { "Approve" } else { *name };
                         let s = format!("{name}  {n}");
                         let tab =
                             ui.selectable_value(&mut self.lane, i, T::new(s).color(p.stages[i]));
@@ -894,9 +992,22 @@ impl Studio {
             let height = ui.available_height();
             let mut create = false;
             let can_create = self.available();
-            ui.columns(if compact { 1 } else { 5 }, |cols| {
+            let dragging = egui::DragAndDrop::has_payload_of_type::<String>(ui.ctx());
+            let mut shown: Vec<usize> = if compact {
+                vec![self.lane]
+            } else if self.fit_lanes && !dragging {
+                (0..LANES.len())
+                    .filter(|&i| self.board.lanes[i].iter().any(|c| self.views.keeps(c)))
+                    .collect()
+            } else {
+                (0..LANES.len()).collect()
+            };
+            if shown.is_empty() {
+                shown.push(0);
+            }
+            ui.columns(shown.len(), |cols| {
                 for (j, cell) in cols.iter_mut().enumerate() {
-                    let i = if compact { self.lane } else { j };
+                    let i = shown[j];
                     let kept: Vec<_>;
                     let lane = if self.views.filtering() {
                         kept = self.board.lanes[i]
@@ -938,7 +1049,8 @@ impl Studio {
                             ui.set_width(ui.available_width());
                             if !compact {
                                 let roll = self.motion.count(ui, i, lane.len());
-                                heading(ui, i, lane.len(), TITLES[i], roll);
+                                let name = if i == 4 && approval { "Approve" } else { TITLES[i] };
+                                heading(ui, i, lane.len(), name, roll);
                             }
                             if i == 4 && !items(&self.settings, "archived_tasks").is_empty() {
                                 ui.menu_button("Archived", |ui| {
@@ -1057,6 +1169,7 @@ impl Studio {
                 g.rect(r, 8., p.layer(), (1., p.line), egui::StrokeKind::Inside);
                 g.galley(r.min + egui::vec2(12., 6.), galley, p.ink);
             }
+            self.undo_notice(ui, p);
             if create {
                 self.new_task();
             }
@@ -1094,21 +1207,84 @@ impl Studio {
             self.lane = i;
             if self.native
                 && c.data["edit"].is_null()
-                && self.note.is_empty()
+                && (self.note.is_empty() || id != self.selected)
                 && c.data["job"]["state"] != "running"
             {
-                self.control("move_card", "", json!({"task_id":id,"status":LANES[i]}));
+                self.move_card(&c, i);
             } else if c.lane == 4
                 || c.lane == 3 && !(i == 4 && c.data["approved"].is_string())
                 || i == 3
                 || i == 4 && !c.data["approved"].is_string()
                 || i == 1 && c.owner().is_empty()
-                || !self.note.is_empty()
+                || !self.note.is_empty() && id == self.selected
             {
                 self.open_task(&id, 4);
             } else {
                 self.change(json!({"action":"update","task_id":id,"status":LANES[i],"update":format!("Moved to {}",TITLES[i])}));
             }
+        }
+    }
+
+    /// Moves a card through the room's one move operation and offers Undo
+    /// once the room confirms it. Goal moves reach the whole goal tree, so
+    /// they are changed back from the goal bar instead.
+    fn move_card(&mut self, c: &Card, lane: usize) {
+        self.control("move_card", "", json!({"task_id":c.id(),"status":LANES[lane]}));
+        self.motion.undo = (self.runtime["goal"]["id"] != c.id()).then(|| {
+            super::board_motion::MoveUndo {
+                task: c.id().to_owned(),
+                title: field(&c.data, "title").to_owned(),
+                to: lane,
+                confirmed: false,
+                shown: None,
+            }
+        });
+    }
+
+    fn undo_notice(&mut self, ui: &mut egui::Ui, p: Paint) {
+        const SHOWN: f64 = 6.;
+        let now = ui.input(|i| i.time);
+        let Some(u) = self.motion.undo.as_mut().filter(|u| u.confirmed) else {
+            return;
+        };
+        let since = *u.shown.get_or_insert(now);
+        if now - since > SHOWN {
+            self.motion.undo = None;
+            return;
+        }
+        let area = ui.max_rect();
+        let text = format!("Moved “{}” to {}", u.title, TITLES[u.to]);
+        let task = u.task.clone();
+        let mut undo = false;
+        let shown = egui::Area::new(egui::Id::new("board-undo"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(area.center().x, area.bottom() - 46.))
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(p.layer())
+                    .stroke((1., p.line))
+                    .corner_radius(8.)
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(Label::new(T::new(text).color(p.ink)).truncate());
+                            undo = ui.button("Undo").clicked();
+                        });
+                    });
+            });
+        if shown.response.contains_pointer() {
+            // Keep it while the pointer is on it.
+            if let Some(u) = self.motion.undo.as_mut() {
+                u.shown = Some(now);
+            }
+        }
+        if undo {
+            self.motion.undo = None;
+            self.control("undo_move", "", json!({"task_id":task}));
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64((SHOWN - (now - since)).max(0.05)));
         }
     }
 
@@ -1202,11 +1378,15 @@ egui::CollapsingHeader::new(if active_team{"Team run"}else{"Team options"}).defa
                         if self.team["id"]==c.id(){
                             ui.label(field(&self.team,"phase"));
                             if let Some(key)=self.team["pair"].as_str(){
-                                ui.label("Enter this code on the signed-in Hyper-V host within 5 minutes.");
-                                ui.small("In the host’s ZeroCollab installation folder, run the pairing script with a PowerShell Direct session to this VM.");
-                                ui.monospace(".\\Connect-ZeroCollabTeam.ps1 -Session $guest");
-                                ui.monospace(key);
-                                if ui.small_button("Copy code").clicked(){ui.ctx().copy_text(key.into());}
+                                ui.label("Pairing code, valid for 5 minutes");
+                                ui.horizontal(|ui|{
+                                    ui.monospace(key);
+                                    if ui.small_button("Copy code").clicked(){ui.ctx().copy_text(key.into());}
+                                });
+                                ui.collapsing("How to pair",|ui|{
+                                    ui.small("On the signed-in Hyper-V host, open the ZeroCollab installation folder and run the pairing script with a PowerShell Direct session to this VM, then enter the code.");
+                                    ui.monospace(".\\Connect-ZeroCollabTeam.ps1 -Session $guest");
+                                });
                             }else if self.team["paired"]==true {ui.small("Paired worker");}
                         }else{ui.label("Claimed in another window or interrupted. Stop to release.");}
                         if text_button(ui,"Stop team",false,p,self.available()){
@@ -1260,13 +1440,14 @@ ui.label("Paired Rust lab");
             if self.native && !active_team && t["edit"].is_null() && self.note.is_empty() && t["job"]["state"]!="running"{
                 ui.horizontal_wrapped(|ui|{
                     if c.lane==4{
-                        if ui.button("Reopen").clicked(){self.control("move_card","",json!({"task_id":c.id(),"status":"open"}));}
+                        if ui.button("Reopen").clicked(){self.move_card(&c,0);}
                         if ui.button("Archive").clicked(){self.control("archive_card","",json!({"task_id":c.id()}));}
                     }else{
                         ui.menu_button("Move to",|ui|{
                             for (i,stage) in TITLES.iter().enumerate(){
-                                if i!=c.lane && ui.button(*stage).clicked(){
-                                    self.control("move_card","",json!({"task_id":c.id(),"status":LANES[i]}));
+                                let label = if approves_on_move(&c, i) { "Approve and close" } else { *stage };
+                                if i!=c.lane && ui.button(label).clicked(){
+                                    self.move_card(&c,i);
                                     ui.close();
                                 }
                             }
@@ -1346,6 +1527,9 @@ ui.label("Paired Rust lab");
                     }
                 });
                 if self.hosted && !reviewing && c.owner()!="team" {
+                    if self.native && c.lane==1 && t["job"].is_null() {
+                        ui.label(if c.owner().is_empty(){"No turn is running. Assign an owner to start one."}else{"No turn is running for this task."});
+                    }
                     if self.native && c.lane != 2 && !c.owner().is_empty() && t["job"].is_null() {
                         ui.horizontal_wrapped(|ui|{
                             if let Some(path)=self.settings["repository"].as_str().filter(|s|!s.is_empty()) && text_button(ui,"Run in project",true,p,active&&!note){
@@ -1421,7 +1605,8 @@ ui.horizontal_wrapped(|ui|{
                 ui.collapsing("Files and prerequisites",|ui|{
                     if self.native{line(ui,"Areas",&mut self.draft.area,"Research, UX, Runtime");}
                     line(ui,"Reserved paths",&mut self.draft.paths,"Comma-separated, relative to the project");
-                    line(ui,"Prerequisites",&mut self.draft.depends,"Comma-separated task IDs");
+                    let own=self.draft.editing.as_ref().map(|t|field(t,"id").to_owned());
+                    prerequisites(ui,&mut self.draft.depends,&self.board.all,own.as_deref());
                 });
             });
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}

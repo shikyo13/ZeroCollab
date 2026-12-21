@@ -70,6 +70,16 @@ pub struct Placed {
     pub alpha: f32,
 }
 
+/// A card move the owner can take back for a few seconds once the room has
+/// confirmed it.
+pub struct MoveUndo {
+    pub task: String,
+    pub title: String,
+    pub to: usize,
+    pub confirmed: bool,
+    pub shown: Option<f64>,
+}
+
 #[derive(Default)]
 pub struct Motion {
     seen: HashMap<String, Seen>,
@@ -80,6 +90,7 @@ pub struct Motion {
     counts: [Option<(usize, f64)>; 5],
     frame: u64,
     stream: String,
+    pub undo: Option<MoveUndo>,
 }
 
 impl Motion {

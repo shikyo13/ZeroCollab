@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::board::Card;
-use egui::{FontId, ScrollArea, StrokeKind, Ui, vec2};
+use egui::{ScrollArea, StrokeKind, Ui, vec2};
 pub fn emblem(ui: &mut Ui, p: Paint, crew: &crew::Crew, who: &str, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let g = ui.painter();
@@ -172,14 +172,9 @@ impl Studio {
                         ui.set_width(ui.available_width());
                         ui.label(title("Brief", 18.));
                         let details = field(&c.data, "details");
-                        ui.label(
-                            T::new(if details.is_empty() {
-                                "No additional instructions."
-                            } else {
-                                details
-                            })
-                            .size(16.),
-                        );
+                        if !details.is_empty() {
+                            ui.label(T::new(details).size(16.));
+                        }
                         let next = field(&c.data, "next_action");
                         if !next.is_empty() {
                             ui.separator();
@@ -187,40 +182,6 @@ impl Studio {
                             ui.label(next);
                         }
                     });
-                if !self.hosted && matches!(c.owner(), "team" | "") {
-                    ui.add_space(10.);
-                    ui.label(title("How the team works", 18.));
-                    let row = block(ui, 97.);
-                    let width = (row.width() + 10.) / 3.;
-                    for (i, (k, name, sub)) in [
-                        (0, "Build", "Propose a solution"),
-                        (2, "Challenge", "Find a counterexample"),
-                        (1, "Verify", "Check the evidence"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let b = rect(
-                            row.left() + width * i as f32,
-                            row.top(),
-                            width - 10.,
-                            row.height(),
-                        );
-                        let g = ui.painter();
-                        panel(g, b, p);
-                        portrait(g, p.face, b.left_center() + vec2(31., -15.), 39., k);
-                        label(g, b.left() + 57., b.top() + 31., name, bold(15.), p.crew(k));
-                        text_rect(
-                            g,
-                            rect(b.left() + 14., b.top() + 56., b.width() - 24., 39.),
-                            sub,
-                            FontId::proportional(13.),
-                            p.quiet,
-                            2,
-                        );
-                    }
-                    ui.small("Roles rotate. Your review closes the task.");
-                }
                 ui.add_space(12.);
                 self.activity_cards(ui, p, &c);
             });

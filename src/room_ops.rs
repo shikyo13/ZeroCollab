@@ -397,6 +397,23 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         files::load(db, id)?.is_none(),
                         "Use the file review to manage this change"
                     );
+                    // Everything this move can change on the task, so Undo can
+                    // put it back exactly. Goal moves reach the whole goal tree
+                    // and are changed back from the goal bar instead.
+                    let undo = if c["goal"]["id"] == id {
+                        V::Null
+                    } else {
+                        db.query_row(
+                            "SELECT json_object('task',w.id,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
+                             'archived',EXISTS(SELECT 1 FROM archived_cards a WHERE a.task=w.id),\
+                             'handoff',(SELECT recipient FROM handoff h WHERE h.task=w.id),\
+                             'job',(SELECT json_object('id',j.id,'phase',j.phase,'actor',j.actor,'state',j.state,'token',j.token,'due',j.due,'info',j.info) FROM jobs j WHERE j.task=w.id)) \
+                             FROM work w WHERE w.id=?1",
+                            [id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .map(|s| serde_json::from_str::<V>(&s))??
+                    };
                     if desired == "done"
                         || (c["goal"]["id"] != id && matches!(desired, "blocked" | "review"))
                     {
@@ -461,9 +478,58 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     check_dependencies(db, id)?;
                     check_scopes(db, id)?;
                     activity(db, id, "user", op, &format!("{current} → {desired}"))?;
+                    if undo.is_object() {
+                        let mut undo = undo;
+                        undo["changed"] = json!(revision(db)?);
+                        undo["moved_to"] = json!(desired);
+                        c["undo_move"] = undo;
+                    } else {
+                        c["undo_move"] = V::Null;
+                    }
                     return Ok(());
                 }
             }
+        }
+        "undo_move" => {
+            // Puts back exactly what the last card move changed, as long as
+            // nothing has touched the task since.
+            let u = c["undo_move"].take();
+            ensure!(
+                !id.is_empty() && text(&u, "task") == id,
+                "Nothing to undo for this card"
+            );
+            let changed: Option<i64> = db
+                .query_row("SELECT changed FROM work WHERE id=?1", [id], |r| r.get(0))
+                .optional()?;
+            ensure!(changed.is_some(), "Task no longer exists");
+            ensure!(
+                changed == u["changed"].as_i64(),
+                "The card changed after the move, so it can't be undone"
+            );
+            ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1 AND state='running' UNION ALL SELECT 1 FROM claims WHERE task=?1)",[id],|r|r.get::<_,bool>(0))?,"Pause the running turn first");
+            let status = text(&u, "status");
+            db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5 WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str()])?;
+            db.execute("DELETE FROM jobs WHERE task=?1 AND state!='running'", [id])?;
+            let j = &u["job"];
+            if j.is_object() {
+                db.execute("INSERT INTO jobs(id,task,phase,actor,state,token,due,info) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![text(j,"id"),id,text(j,"phase"),text(j,"actor"),text(j,"state"),text(j,"token"),j["due"].as_i64().unwrap_or(0),text(j,"info")])?;
+            }
+            db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
+            if let Some(recipient) = u["handoff"].as_str() {
+                db.execute("INSERT INTO handoff(task,recipient) VALUES(?1,?2)", params![id, recipient])?;
+            }
+            if u["archived"] == 1 || u["archived"] == true {
+                db.execute("INSERT OR IGNORE INTO archived_cards(task) VALUES(?1)", [id])?;
+            }
+            check_dependencies(db, id)?;
+            check_scopes(db, id)?;
+            let undone = if u["reviewer"] == "user" && u["approved"].is_null() && u["submitted"].is_string() && text(&u, "moved_to") == "done" && status == "review" {
+                format!("Undo: done → {status}, approval withdrawn")
+            } else {
+                format!("Undo: {} → {status}", text(&u, "moved_to"))
+            };
+            activity(db, id, "user", "move_card", &undone)?;
+            return Ok(());
         }
         "exception" => {
             let scope_key = exception_key(id);

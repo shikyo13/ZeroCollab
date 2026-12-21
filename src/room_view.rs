@@ -418,7 +418,7 @@ impl Room {
             ),
             (
                 "changes_requested",
-                "SELECT json_object('task',h.task,'n',1) FROM history h WHERE h.kind='revise' AND h.id=(SELECT max(id) FROM history WHERE task=h.task AND kind IN ('submit','revise','approve'))",
+                "SELECT json_object('task',h.task,'n',1) FROM history h WHERE h.kind='revise' AND h.id=(SELECT max(id) FROM history WHERE task=h.task AND kind IN ('submit','deliver','revise','approve'))",
             ),
         ] {
             for row in rows(db, sql)? {
