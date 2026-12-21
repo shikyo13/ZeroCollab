@@ -133,11 +133,58 @@ impl Desktop {
     }
     // Clicks a point given in client-area pixels, for controls without an accessible name.
     fn click_client(&self, x: i32, y: i32) -> Result<()> {
+        self.click_point(self.screen(x, y)?)
+    }
+    fn screen(&self, x: i32, y: i32) -> Result<POINT> {
         let mut pos = POINT { x, y };
         unsafe { ClientToScreen(self.hwnd, &mut pos) }
             .ok()
             .context("Client to screen")?;
-        self.click_point(pos)
+        Ok(pos)
+    }
+    // Presses at one client point, moves in small steps so the app sees a
+    // drag across several frames, and releases at the other.
+    fn drag_client(&self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        const STEPS: i32 = 12;
+        const STEP_PAUSE: Duration = Duration::from_millis(30);
+        let (start, end) = (self.screen(from.0, from.1)?, self.screen(to.0, to.1)?);
+        self.check()?;
+        let button = |dwflags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: dwflags,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == self.hwnd && WindowFromPoint(start) == self.hwnd,
+                "Drag start is not in the foreground app window"
+            );
+            SetCursorPos(start.x, start.y).context("Move pointer")?;
+            ensure!(
+                SendInput(
+                    &[button(MOUSEEVENTF_LEFTDOWN)],
+                    std::mem::size_of::<INPUT>() as i32
+                ) == 1
+            );
+            for i in 1..=STEPS {
+                std::thread::sleep(STEP_PAUSE);
+                let x = start.x + (end.x - start.x) * i / STEPS;
+                let y = start.y + (end.y - start.y) * i / STEPS;
+                SetCursorPos(x, y).context("Move pointer")?;
+            }
+            std::thread::sleep(STEP_PAUSE);
+            ensure!(
+                SendInput(
+                    &[button(MOUSEEVENTF_LEFTUP)],
+                    std::mem::size_of::<INPUT>() as i32
+                ) == 1
+            );
+        }
+        Ok(())
     }
     fn click_point(&self, pos: POINT) -> Result<()> {
         self.check()?;
@@ -461,6 +508,26 @@ impl Desktop {
                     println!("toggled {arg}");
                 }
                 "selectall" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16))?,
+                "alt" => {
+                    let key = match arg {
+                        "left" => VK_LEFT,
+                        "right" => VK_RIGHT,
+                        _ => bail!("Use alt:left or alt:right"),
+                    };
+                    self.chord(VK_MENU, key)?;
+                    println!("pressed alt+{arg}");
+                }
+                "drag" => {
+                    let n: Vec<i32> = arg
+                        .split(',')
+                        .map(|v| v.trim().parse())
+                        .collect::<Result<_, _>>()?;
+                    let [x1, y1, x2, y2] = n[..] else {
+                        bail!("Use drag:x1,y1,x2,y2")
+                    };
+                    self.drag_client((x1, y1), (x2, y2))?;
+                    println!("dragged {arg}");
+                }
                 "paste" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'V' as u16))?,
                 // Clicks the Nth text box counted from the top of the tree, for unlabeled fields.
                 "clickedit" => {
