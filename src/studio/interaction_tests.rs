@@ -63,6 +63,48 @@ fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) ->
 }
 
 #[test]
+fn live_agent_opens_its_task_after_a_handoff() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.connected = true;
+    app.loading = false;
+    app.page = Page::Live;
+    app.board
+        .reset(json!({
+            "project_id":"home","stream_id":"main","rev":1,
+            "tasks":[{"id":"t","title":"Replicate the result","status":"working","owner":"opus"}]
+        }))
+        .unwrap();
+    for (order, name) in ["codex", "gemini", "opus", "auditor"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut person = json!({"id":name,"name":name,"order":order,"state":"idle"});
+        if name == "opus" {
+            person["state"] = json!("working");
+            person["task_id"] = json!("t");
+            person["task_title"] = json!("Replicate the result");
+        }
+        app.live.person(person);
+    }
+    app.live
+        .link(json!({"id":"h","kind":"handoff","from":"codex","to":"opus","task_id":"t"}));
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut time = 0.02;
+    step(&ctx, &mut app, vec![], time);
+    time += 0.02;
+    let out = step(&ctx, &mut app, vec![], time);
+    let target = find_bounds_by_label(&out, "Open task for @opus: Replicate the result").unwrap();
+    click_at(&ctx, &mut app, target.center(), &mut time);
+    assert!(app.page == Page::Board);
+    assert_eq!(app.selected, "t");
+}
+
+#[test]
 fn mouse_click_send_restores_chat_composer_focus() {
     let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),

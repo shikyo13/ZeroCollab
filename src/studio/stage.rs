@@ -159,7 +159,7 @@ impl Studio {
         let mut people: Vec<_> = scene.people.values().collect();
         people.sort_by_key(|v| v["order"].as_u64().unwrap_or(u64::MAX));
         if people.is_empty() {
-            ui.label("Open a team in this room to see its activity.");
+            ui.weak("No active team");
             return;
         }
         let now = ui.input(|i| i.time);
@@ -180,13 +180,49 @@ impl Studio {
         let cols = people.len().div_ceil(people.len().div_ceil(max_cols));
         let mut picked = None;
         let mut open_task = None;
+        if self.native {
+            ui.horizontal_wrapped(|ui| {
+                if self.still.is_none() && !self.board.all.is_empty() {
+                    let total = self.board.all.len();
+                    let done = self.board.all.values().filter(|t| t.lane == 4).count();
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total as f32)
+                            .desired_width(142.)
+                            .text(format!("{done} of {total} done"))
+                            .fill(p.stages[4]),
+                    );
+                }
+                if let Some(link) = scene.links.front() {
+                    ui.weak("Last handoff");
+                    let from = field(link, "from");
+                    let to = field(link, "to");
+                    ui.colored_label(color(from, p, &self.crew), format!("@{from}"));
+                    let (track, _) = ui.allocate_exact_size(vec2(56., 17.), Sense::hover());
+                    arc(
+                        ui.painter(),
+                        track.left_center(),
+                        track.right_center(),
+                        0.,
+                        p.focus,
+                        moving,
+                    );
+                    ui.colored_label(color(to, p, &self.crew), format!("@{to}"));
+                    if let Some(task) = self.board.all.get(field(link, "task_id"))
+                        && ui.link(field(&task.data, "title")).clicked()
+                    {
+                        open_task = Some(task.id().to_owned());
+                    }
+                }
+            });
+            ui.add_space(6.);
+        }
         let mut transcript = false;
         let mut media = self.media.take();
         let mut enlarged = None;
         let nrows = people.len().div_ceil(cols);
         let available = ui.available_height();
         let rhythm = if low || self.preview { 0. } else { now as f32 };
-        let mut animate = false;
+        let mut animate = self.native && !scene.links.is_empty() && moving < 1.;
         egui::ScrollArea::vertical()
             .id_salt("stage")
             .show(ui, |ui| {
@@ -226,7 +262,6 @@ impl Studio {
                     }
                     let position = |k: usize| frame.min + vec2((k as f32 + 0.5) * span, 197.);
                     let index = |name: &str| group.iter().position(|a| field(a, "id") == name);
-                    let mut lines = 0;
                     let mut arcs = 0_u64;
                     for (seq, link) in scene.links.iter().enumerate() {
                         let (Some(from), Some(to)) =
@@ -265,10 +300,6 @@ impl Studio {
                             g.galley(r.min + vec2(6., 3.), galley, hue);
                             animate |= z < 1.;
                         }
-                        lines += 1;
-                        if lines >= 3 {
-                            break;
-                        }
                     }
                     for (i, who) in group.iter().enumerate() {
                         let id = field(who, "id");
@@ -285,13 +316,25 @@ impl Studio {
                         };
                         pos.y += bob * 1.6;
                         animate |= active;
-                        let response = ui.interact(
+                        let task = self.board.all.get(field(who, "task_id"));
+                        let target = if let Some(card) = task {
+                            format!("Open task for @{id}: {}", field(&card.data, "title"))
+                        } else {
+                            format!("Focus @{id}")
+                        };
+                        let response = design::hit(
+                            ui,
                             Rect::from_center_size(pos, vec2(82., 82.)),
-                            ui.id().with(("seat", line, id)),
-                            Sense::click(),
-                        );
+                            &target,
+                            ("seat", line, id),
+                        )
+                        .on_hover_text(&target);
                         if response.clicked() {
-                            picked = Some(id.to_owned());
+                            if let Some(card) = task {
+                                open_task = Some(card.id().to_owned());
+                            } else {
+                                picked = Some(id.to_owned());
+                            }
                         }
                         let focused = response.hovered() || self.focus == id;
                         let voice = scene.speech.iter().find(|s| s.agent == id);
@@ -426,6 +469,18 @@ impl Studio {
                             excerpt,
                             p.ink,
                         );
+                        if let Some(card) = task
+                            && design::hit(
+                                ui,
+                                Rect::from_min_size(slot, vec2(span - 24., 50.)),
+                                title,
+                                ("assignment", id),
+                            )
+                            .on_hover_text(&target)
+                            .clicked()
+                        {
+                            open_task = Some(card.id().to_owned());
+                        }
                         let artifact = &who["artifact"];
                         if !sealed
                             && !artifact.is_null()
@@ -481,8 +536,10 @@ impl Studio {
                     }
                 }
                 if self.native {
-                    if self.still.is_none() {
-                        open_task = self.routing_map(ui, p);
+                    if self.still.is_none()
+                        && let Some(task) = self.routing_map(ui, p)
+                    {
+                        open_task = Some(task);
                     }
                     return;
                 }

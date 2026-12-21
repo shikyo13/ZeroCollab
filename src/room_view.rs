@@ -246,7 +246,9 @@ impl Room {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .optional()?;
-            let reported = previous.as_ref().map(|(_, _, model, effort)| json!({"model":model,"effort":effort}));
+            let reported = previous
+                .as_ref()
+                .map(|(_, _, model, effort)| json!({"model":model,"effort":effort}));
             let pending = jobs
                 .iter()
                 .find(|j| j["agent"] == *k && j["state"] == "queued")
@@ -310,6 +312,7 @@ impl Room {
                     .as_array()
                     .and_then(|tasks| tasks.iter().find(|t| t["id"] == last["task"]))
                 {
+                    person["task_id"] = t["id"].clone();
                     person["task_title"] = t["title"].clone();
                 } else if last["question"].is_string() {
                     person["task_title"] = last["question"].clone();
