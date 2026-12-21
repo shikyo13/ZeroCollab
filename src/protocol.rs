@@ -42,6 +42,19 @@ fn turn_tool() -> V {
     })
 }
 
+fn plugin_tool() -> V {
+    json!({
+        "name":"room_plugin",
+        "description":"Use saved MCP plugins. List returns available servers without starting them. Use tools with a server id for its schemas. Use call with the server id, tool name and arguments object.",
+        "inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":["list","tools","call"],"default":"list"},
+            "server":{"type":"string","default":""},
+            "tool":{"type":"string","default":""},
+            "arguments":{"type":"object","default":{}}
+        }}
+    })
+}
+
 pub fn project_tools() -> V {
     let mut list = tools().to_vec();
     for item in &mut list {
@@ -98,6 +111,7 @@ pub fn project_tools() -> V {
         }
     }
     list.push(turn_tool());
+    list.push(plugin_tool());
     V::Array(list)
 }
 
@@ -124,8 +138,8 @@ fn matches_schema(rule: &V, val: &V) -> bool {
 }
 pub fn arguments(name: &str, mut data: V) -> Result<V> {
     let project_turn;
-    let spec = if name == "room_turn" {
-        project_turn = turn_tool();
+    let spec = if matches!(name, "room_turn" | "room_plugin") {
+        project_turn = if name == "room_turn" { turn_tool() } else { plugin_tool() };
         &project_turn["inputSchema"]
     } else {
         &tools()
@@ -327,6 +341,9 @@ fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
     }
     let timeout = 0;
     let mut answer = run.send(name, &args, timeout)?;
+    if name == "room_plugin" && args["action"] == "call" && answer["content"].is_array() {
+        return Ok(answer);
+    }
     let pixels = if name == "room_browser" {
         answer.as_object_mut().and_then(|o| o.remove("image"))
     } else {
@@ -375,9 +392,10 @@ fn dispatch(run: &Run, mut req: V, ready: &mut bool) -> Option<V> {
         "ping" => json!({}),
         _ if !*ready => return Some(error(&id, -32002, "Initialize the room first")),
         "tools/list" => {
-            let count = tools().len() + usize::from(run.project());
+            let available = if run.project() { project_tools() } else { json!(tools()) };
+            let count = available.as_array().map_or(0, Vec::len);
             let _ = run.send("tools_listed", &json!({"count":count}), 3);
-            json!({"tools":if run.project(){project_tools()}else{json!(tools())}})
+            json!({"tools":available})
         }
         "tools/call" => {
             let args = params

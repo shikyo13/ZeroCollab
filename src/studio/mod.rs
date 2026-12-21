@@ -16,6 +16,7 @@ mod rooms;
 mod shell;
 mod stage;
 mod tools;
+pub(crate) use tools::saved_plugin;
 mod views;
 #[cfg(windows)]
 mod voice;

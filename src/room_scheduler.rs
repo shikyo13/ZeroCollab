@@ -708,7 +708,7 @@ fn select_turn(
             );
         }
         context["operations"] = json!(
-            "Use room_turn via ZeroCollab MCP or the executable in ZEROCOLLAB_ROOM_TOOL with --call room_turn and the tool arguments on stdin. You can use --tools for schemas. Reply normally in chat."
+            "Use room_turn via ZeroCollab MCP or the executable in ZEROCOLLAB_ROOM_TOOL with --call room_turn and the tool arguments on stdin. Use --tools for schemas and room_plugin to list saved MCP servers, load tools and call them. Reply normally in chat."
         );
         let model = providers::profile_model(who)?;
         let mut identity = providers::digest(

@@ -5,7 +5,7 @@ use super::*;
 pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
-    let observe = matches!(name, "room_read" | "tools_listed")
+    let observe = matches!(name, "room_read" | "tools_listed" | "room_plugin")
         || (name == "room_task" && args["action"] == "get");
     let tx = conn.transaction_with_behavior(if observe {
         TransactionBehavior::Deferred
@@ -23,6 +23,7 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     if observe {
         let result = match name {
             "tools_listed" => json!({"active":true}),
+            "room_plugin" => V::Null,
             "room_task" => {
                 let id = args["task_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&task);
                 read(&tx, &config(&tx)?, &actor, &json!({"section":"tasks","task_id":id}))?
@@ -30,6 +31,16 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
             _ => read(&tx, &config(&tx)?, &actor, args)?,
         };
         tx.commit()?;
+        // A tool may run for a long time or call back into the project. Never
+        // hold a SQLite transaction open across it.
+        let result = if name == "room_plugin" {
+            let info: V = serde_json::from_str(&raw)?;
+            let folder = info["review_root"].as_str().filter(|p| !p.is_empty())
+                .map(Path::new).or_else(|| path.parent()).context("Missing workspace")?;
+            crate::studio::saved_plugin(args, folder)?
+        } else {
+            result
+        };
         let mut event = providers::evidence(name, args);
         if event.is_object() {
             event["returned_bytes"] = json!(result.to_string().len());
