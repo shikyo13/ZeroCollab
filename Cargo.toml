@@ -76,10 +76,12 @@ debug = 1
 codegen-units = 1
 lto = "thin"
 
-# The tests unpack the app's artwork, which takes too long unoptimized.
 [profile.dev]
 debug = 0
-opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 1
+
+# The tests unpack the app's artwork, which takes too long unoptimized.
+[profile.test]
 opt-level = 1
