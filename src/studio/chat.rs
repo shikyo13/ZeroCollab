@@ -75,6 +75,10 @@ fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut Stri
 /// field's outline.
 const LINES: usize = 2;
 const FIELD: f32 = 74.;
+/// Height of one line, and the window height below which the field starts
+/// with a single one.
+const LINE: f32 = 20.;
+const SHORT: f32 = 560.;
 /// The route that starts a team decision.
 const DECISION: usize = 3;
 /// Where a field remembers to take focus back after sending.
@@ -332,10 +336,13 @@ impl Studio {
             let name = here.map_or(if self.hosted { "Chat" } else { "Journal" }, |s| {
                 field(s, "title")
             });
-            if p.comic() {
-                comic::caption_label(ui, name, &comic::Palette::new(p.look));
-            } else {
-                ui.label(design::title(name, 25.));
+            // A narrow window names the chat in the list beside it instead.
+            if !self.hosted || listed {
+                if p.comic() {
+                    comic::caption_label(ui, name, &comic::Palette::new(p.look));
+                } else {
+                    ui.label(design::title(name, 25.));
+                }
             }
             if self.hosted && !listed {
                 let sessions = items(&self.settings, "sessions");
@@ -349,7 +356,7 @@ impl Studio {
                         ui,
                         egui::ComboBox::from_id_salt("channel")
                             .selected_text(title)
-                            .width(180.),
+                            .width(130.),
                         |ui| {
                             for row in sessions {
                                 let id = field(row, "id");
@@ -638,10 +645,16 @@ impl Studio {
         let free = !self.locked && (self.native || !self.pending);
         // The panel grows with the message: the field is as tall as its text
         // was in the last frame, up to a share of the window.
-        let most = (ui.ctx().content_rect().height() * 0.2).max(FIELD);
+        let window = ui.ctx().content_rect().height();
+        let (lines, least) = if window < SHORT {
+            (1, FIELD - LINE)
+        } else {
+            (LINES, FIELD)
+        };
+        let most = (window * 0.2).max(least);
         let grown = editor.with("height");
-        let text = ui.data(|d| d.get_temp(grown)).unwrap_or(FIELD);
-        let tall = text.clamp(FIELD, most);
+        let text = ui.data(|d| d.get_temp(grown)).unwrap_or(least);
+        let tall = text.clamp(least, most);
         let shown = ScrollArea::vertical()
             .id_salt(("compose", &self.channel))
             .max_width(width)
@@ -652,7 +665,7 @@ impl Studio {
                     .id(editor)
                     .return_key(egui::KeyboardShortcut::new(line, egui::Key::Enter))
                     .desired_width(width)
-                    .desired_rows(LINES)
+                    .desired_rows(lines)
                     .margin(Margin::symmetric(10, 5))
                     .hint_text(hint);
                 // The scroll area would cut the field's outline off.
@@ -872,6 +885,7 @@ impl Studio {
             .id_salt(("chat", &self.channel, first.and_then(|m| m["id"].as_i64())))
             .stick_to_bottom(self.history_page.is_null())
             .auto_shrink([false, false])
+            .min_scrolled_height(0.)
             .show(ui, |ui| {
                 let rows = self.chat_rows();
                 let mut shown = false;

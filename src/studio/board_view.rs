@@ -824,11 +824,16 @@ impl Studio {
         });
     }
     fn board_tool_keys(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
-        if !narrow {
+        /// Room the keys beside the filter take, and the filter's widths.
+        const KEYS: f32 = 335.;
+        const COMPACT_KEYS: f32 = 465.;
+        const FILTER: (f32, f32) = (90., 300.);
+        if !compact {
             ui.label(design::page_title(p, "Board", 23.));
             ui.add_space(10.);
         }
-        let width = (ui.available_width() - 335.).clamp(110., 300.);
+        let keys = if compact && !narrow { COMPACT_KEYS } else { KEYS };
+        let width = (ui.available_width() - keys).clamp(FILTER.0, FILTER.1);
         let field = TextEdit::singleline(&mut self.filter).hint_text("Filter tasks");
         let edit = design::row_field(ui, width, field)
             .on_hover_text("Task, owner or path    Ctrl F");

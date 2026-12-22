@@ -12,7 +12,7 @@ use design::{alpha, rect};
 const GAP: f32 = 14.;
 /// Least width of a panel, and heights they may have.
 const PANEL: f32 = 280.;
-const TALL: (f32, f32) = (196., 250.);
+const TALL: (f32, f32) = (226., 250.);
 
 pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let c = Palette::new(p.look);

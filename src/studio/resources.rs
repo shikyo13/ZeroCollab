@@ -242,8 +242,15 @@ impl Studio {
     /// The keys for a file, in the row they are called from.
     pub(super) fn attachment_controls(&mut self, ui: &mut Ui, p: Paint) {
         if self.resources.draft.is_null() {
+            /// Window width below which the key is a single word.
+            const NARROW: f32 = 700.;
+            let word = if ui.ctx().content_rect().width() < NARROW {
+                "Attach"
+            } else {
+                "Attach file"
+            };
             if ui
-                .add_enabled(self.available(), Button::new("Attach file"))
+                .add_enabled(self.available(), Button::new(word))
                 .clicked()
             {
                 if let Some(path) = choose() {

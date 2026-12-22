@@ -142,6 +142,8 @@ fn sky(night: bool) -> (C, C) {
 /// How far the burst of the cover swells and shrinks, points.
 const SWELL: f32 = 2.5;
 fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) -> Option<Choice> {
+    // Its button is placed freely, which must not move what comes below.
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(r));
     let mut choice = None;
     let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     let (ground, ray) = sky(p.look.night);

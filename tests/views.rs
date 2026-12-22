@@ -831,7 +831,7 @@ fn comic_windows_and_workspace() {
 fn console_windows_and_workspace() {
     windows_and_workspace("console", look(Style::Console, true, false));
 }
-fn every_page(name: &str, look: Appearance) {
+fn every_page(name: &str, look: Appearance, size: eframe::egui::Vec2) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let mut app = example();
     app.set_appearance(look);
@@ -839,7 +839,7 @@ fn every_page(name: &str, look: Appearance) {
         "text":"Show whether memory carries over to a new kind of task"});
     folders(&mut app);
     chat(&mut app);
-    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    let mut h = ready(app, save.is_some(), size);
     for (page, control) in [
         ("Home", "Switch project"),
         ("Board", "List"),
@@ -882,21 +882,32 @@ fn look(style: Style, light: bool, night: bool) -> Appearance {
         night,
     }
 }
+/// The usual window, and the smallest the app allows.
+const WIDE: eframe::egui::Vec2 = eframe::egui::vec2(1400., 860.);
+const SMALL: eframe::egui::Vec2 = eframe::egui::vec2(620., 440.);
+#[test]
+fn comic_small_pages() {
+    every_page("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn console_small_pages() {
+    every_page("console-small", look(Style::Console, true, false), SMALL);
+}
 #[test]
 fn comic_pages() {
-    every_page("comic", look(Style::Comic, false, false));
+    every_page("comic", look(Style::Comic, false, false), WIDE);
 }
 #[test]
 fn comic_night_pages() {
-    every_page("comic-night", look(Style::Comic, false, true));
+    every_page("comic-night", look(Style::Comic, false, true), WIDE);
 }
 #[test]
 fn console_pages() {
-    every_page("console", look(Style::Console, true, false));
+    every_page("console", look(Style::Console, true, false), WIDE);
 }
 #[test]
 fn console_black_pages() {
-    every_page("console-black", look(Style::Console, false, false));
+    every_page("console-black", look(Style::Console, false, false), WIDE);
 }
 
 /// Frames a second of the pictures taken of something that moves.
@@ -942,6 +953,24 @@ fn turning(name: &str, look: Appearance, page: &str) {
     film(&mut h, &format!("{place}-turn"), 40, 4);
     film(&mut h, &place, 100, 5);
 }
+/// The middle and the longest of `frames` frames, in milliseconds. `change`
+/// runs before each one and counts towards it.
+fn timed(
+    h: &mut Harness<'_, Studio>,
+    frames: usize,
+    mut change: impl FnMut(&mut Studio, usize),
+) -> (f64, f64) {
+    let mut ms: Vec<f64> = (0..frames)
+        .map(|i| {
+            let start = std::time::Instant::now();
+            change(h.state_mut(), i);
+            h.step();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    (ms[frames / 2], ms[frames - 1])
+}
 /// Prints how long the app takes to lay out and draw a frame while everything
 /// moves. The graphics card's own time is not in it.
 #[test]
@@ -952,23 +981,55 @@ fn frame_times() {
             let mut h = lively(look);
             h.run_steps(60);
             h.get_by_label(page).click();
-            let mut time = |frames: usize| {
-                let mut ms: Vec<f64> = (0..frames)
-                    .map(|_| {
-                        let start = std::time::Instant::now();
-                        h.step();
-                        start.elapsed().as_secs_f64() * 1e3
-                    })
-                    .collect();
-                ms.sort_by(f64::total_cmp);
-                (ms[frames / 2], ms[frames - 1])
-            };
-            let (turn, after) = (time(36), time(300));
+            let turn = timed(&mut h, 36, |_, _| {});
+            let after = timed(&mut h, 300, |_, _| {});
             println!(
                 "{name} {page}: turning {:.2} median {:.2} worst, then {:.2} median {:.2} worst ms",
                 turn.0, turn.1, after.0, after.1
             );
         }
+    }
+}
+/// Prints how long a frame takes on a board of 500 tasks, at rest and when
+/// every frame brings a task that changed.
+#[test]
+#[ignore = "A measurement: run it alone, in the release profile"]
+fn large_board_times() {
+    const TASKS: usize = 500;
+    for (name, look) in [("comic", COMIC), ("console", CONSOLE)] {
+        let mut h = lively(look);
+        let kinds: Vec<_> = h
+            .state()
+            .board
+            .all
+            .values()
+            .map(|c| c.data.clone())
+            .collect();
+        let task = |id: usize, kind: usize| {
+            let mut t = kinds[kind % kinds.len()].clone();
+            t["id"] = json!(format!("{id:08x}"));
+            t
+        };
+        let tasks: Vec<_> = (0..TASKS).map(|k| task(k, k)).collect();
+        let base = h.state().board.revision + 1;
+        let full = json!({"stream_id":"preview","project_id":"lab","rev":base,"tasks":tasks});
+        h.state_mut().board.reset(full).unwrap();
+        assert_eq!(h.state().board.all.len(), TASKS);
+        // The sample opens on the board.
+        h.run_steps(60);
+        let rest = timed(&mut h, 120, |_, _| {});
+        let busy = timed(&mut h, 120, |app, i| {
+            let rev = base + i as i64;
+            let moved = task(i * 7 % TASKS, i * 7 + 1 + i);
+            app.board
+                .delta(json!({"stream_id":"preview","project_id":"lab","base":rev,"rev":rev + 1,
+                    "upsert":{"tasks":[moved]}}))
+                .unwrap();
+        });
+        println!(
+            "{name} board of {TASKS}: at rest {:.2} median {:.2} worst, changing {:.2} median {:.2} worst ms",
+            rest.0, rest.1, busy.0, busy.1
+        );
     }
 }
 /// A message comes in, and then work is approved.
@@ -990,7 +1051,6 @@ fn dialog(name: &str, look: Appearance) {
     let mut h = lively(look);
     h.get_by_label("Chat").click();
     h.run_steps(60);
-    // "Attach file" would open the system's own file window.
     h.get_by_label("More").click();
     h.run_steps(20);
     h.get_by_label("Attachments").click();
