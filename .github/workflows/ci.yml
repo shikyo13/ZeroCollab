@@ -41,10 +41,15 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: . -> build/cargo
+          cache-on-failure: true
 
       # One lightly optimized build runs every test. The fully optimized build
       # that ships is made with the installer.
       - name: Test ZeroCollab
+        env:
+          # Test rooms save often, and this disk is faster than the system's.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --locked --features preview
 
       - name: Check the app without the test drawing
