@@ -9,6 +9,7 @@ use egui::{
     StrokeKind, TextureHandle, Ui, emath::Rot2, epaint::TextShape, pos2, text::LayoutJob, vec2,
 };
 use std::f32::consts::TAU;
+pub mod board;
 
 /// Border of a comic panel.
 const PANEL_INK: f32 = 3.5;
@@ -30,6 +31,8 @@ pub const TONE: u8 = 41;
 /// Speed lines: one ray this wide every `RAY_STEP`, in degrees.
 const RAY_WIDTH: f32 = 4.;
 const RAY_STEP: f32 = 11.;
+/// Clear space around the point the rays leave from.
+const RAY_START: f32 = 16.;
 /// Corner radius of speech balloons.
 const BALLOON_ROUND: f32 = 26.;
 /// Room between a balloon's border and its words.
@@ -101,8 +104,10 @@ pub struct Palette {
     /// Paper the comic is printed on, and its shaded edge and page curl.
     pub paper: C,
     pub paper_edge: C,
-    /// Line art and lettering.
+    /// Line art, and lettering on bright colours.
     pub ink: C,
+    /// Lettering on paper and in balloons.
+    pub words: C,
     /// Inside of speech balloons.
     pub balloon: C,
     /// Primary colours of the page: buttons, bursts, stamps.
@@ -123,22 +128,29 @@ pub struct Palette {
     pub chrome_quiet: C,
 }
 impl Palette {
-    pub fn new(light: bool) -> Self {
-        let [ground, side, raised, edge, chrome_ink, chrome_quiet] = if light {
-            [0xd8cfba, 0xefe8d6, 0xe2d8c1, 0xbfb398, 0x16130f, 0x5b5344]
+    pub fn new(look: Appearance) -> Self {
+        let [ground, side, raised, edge, chrome_ink, chrome_quiet] = if look.light {
+            [0xd0ccc2, 0xe6e2d8, 0xf4f1e9, 0xa49e90, 0x16130f, 0x504a3e]
         } else {
             [0x151a24, 0x1d2431, 0x283143, 0x0c1017, 0xeef1f7, 0x9aa4b8]
         }
         .map(rgb);
+        let [paper, paper_edge, ink, words, balloon] = if look.night {
+            [0x222937, 0x3a465e, 0x0c1017, 0xeef1f7, 0x2e384c]
+        } else {
+            [0xfbf5e6, 0xe6dcc3, 0x16130f, 0x16130f, 0xfffdf7]
+        }
+        .map(rgb);
         Self {
-            paper: rgb(0xfbf5e6),
-            paper_edge: rgb(0xe6dcc3),
-            ink: rgb(0x16130f),
-            balloon: rgb(0xfffdf7),
+            paper,
+            paper_edge,
+            ink,
+            words,
+            balloon,
             yellow: rgb(0xffd23f),
             caption: rgb(0xffe680),
-            red: rgb(0xe8432e),
-            blue: rgb(0x2e7bd6),
+            red: rgb(0xd83823),
+            blue: rgb(0x2a70c4),
             green: rgb(0x2fae5b),
             shadow: C::BLACK,
             ground,
@@ -149,7 +161,14 @@ impl Palette {
             chrome_quiet,
         }
     }
+    /// A panel ground tinted with an agent's colour: bright on day paper,
+    /// deep on the night edition.
+    pub fn wash(&self, hue: C) -> C {
+        self.balloon.lerp_to_gamma(hue, WASH)
+    }
 }
+/// Strength of an agent's colour in a panel ground.
+const WASH: f32 = 0.34;
 
 /// A panel: fill, contents clipped to the frame, then the inked border on top.
 pub fn panel(g: &Painter, r: Rect, fill: C, p: &Palette, inside: impl FnOnce(&Painter)) {
@@ -200,9 +219,14 @@ pub fn speed_lines(g: &Painter, r: Rect, c: C) {
     let reach = r.size().length();
     let mut a = 0f32;
     while a < 360. {
-        let ends = [a, a + RAY_WIDTH].map(|d| at + Vec2::angled(d.to_radians()) * reach);
+        let [from, to] = [a, a + RAY_WIDTH].map(|d| Vec2::angled(d.to_radians()));
         g.add(Shape::convex_polygon(
-            vec![at, ends[0], ends[1]],
+            vec![
+                at + from * RAY_START,
+                at + from * reach,
+                at + to * reach,
+                at + to * RAY_START,
+            ],
             c,
             Stroke::NONE,
         ));
@@ -284,11 +308,11 @@ pub fn balloon_shape(g: &Painter, r: Rect, tail: Tail, p: &Palette) {
 /// Returns the balloon's outline without the tail.
 pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Palette) -> Rect {
     let pad = BALLOON_PAD + Vec2::splat(LINE_INK);
-    let job = LayoutJob::simple(text.into(), hand(20.), p.ink, (width - pad.x * 2.).max(1.));
+    let job = LayoutJob::simple(text.into(), hand(16.5), p.words, (width - pad.x * 2.).max(1.));
     let words = g.layout_job(job);
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
     balloon_shape(g, r, tail, p);
-    g.galley(r.min + pad, words, p.ink);
+    g.galley(r.min + pad, words, p.words);
     r
 }
 
@@ -297,10 +321,10 @@ pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Pa
 pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Palette) -> Rect {
     let pad = CAPTION_PAD + Vec2::splat(LINE_INK);
     let (job, fill) = if tag {
-        (lettered(text, 21., p.ink, 0.06), p.yellow)
+        (lettered(text, 18., p.ink, 0.06), p.yellow)
     } else {
         (
-            LayoutJob::simple(text.into(), hand(19.), p.ink, (width - pad.x * 2.).max(1.)),
+            LayoutJob::simple(text.into(), hand(15.5), p.ink, (width - pad.x * 2.).max(1.)),
             p.caption,
         )
     };
@@ -405,7 +429,7 @@ pub fn pow(ui: &mut Ui, text: &str, kind: Pow, size: f32, p: &Palette) -> Respon
         Pow::Yellow => (p.yellow, p.ink),
         Pow::Red => (p.red, C::WHITE),
         Pow::Blue => (p.blue, C::WHITE),
-        Pow::Plain => (p.balloon, p.ink),
+        Pow::Plain => (p.balloon, p.words),
     };
     let words = ui.painter().layout_job(lettered(text, size, ink, 0.05));
     let pad = BUTTON_PAD + Vec2::splat(LINE_INK);
@@ -463,6 +487,12 @@ pub fn button(parts: &mut Vec<Shape>, r: Rect, fill: C, press: Press, edge: Stro
     parts.push(
         egui::epaint::RectShape::new(r, KEY_ROUND, fill, edge, StrokeKind::Inside).into(),
     );
+}
+/// A button face in a colour of its own.
+pub fn key_face(g: &Painter, r: Rect, fill: C, press: Press, p: &Palette) {
+    let mut parts = Vec::with_capacity(2);
+    button(&mut parts, r, fill, press, Stroke::new(KEY_INK, p.ink));
+    g.extend(parts);
 }
 /// Draws a button face for a page that lays out its own buttons.
 pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {

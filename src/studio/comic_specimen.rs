@@ -21,7 +21,7 @@ fn draw(ctx: &egui::Context, sheet: &mut Sheet) {
         return;
     }
     sheet.poses.prepare(ctx);
-    let p = Palette::new(false);
+    let p = Palette::new(Appearance::default());
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.ground))
         .show(ctx, |ui| {

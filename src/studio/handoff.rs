@@ -163,11 +163,7 @@ impl Studio {
                     return;
                 }
                 ui.add_space(10.);
-                Frame::new()
-                    .fill(p.surface())
-                    .stroke((1., p.line))
-                    .corner_radius(14.)
-                    .inner_margin(20)
+                super::design::boxed(p, 20)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(title("Brief", 18.));
@@ -202,10 +198,7 @@ impl Studio {
             } else {
                 (field(entry, "actor"), field(entry, "body"))
             };
-            Frame::new()
-                .fill(p.surface())
-                .corner_radius(12.)
-                .inner_margin(14)
+            super::design::boxed(p, 14)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {

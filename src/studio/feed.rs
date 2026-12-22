@@ -659,11 +659,7 @@ impl Studio {
         egui::TopBottomPanel::bottom("compose-message")
             .resizable(false)
             .frame(
-                Frame::new()
-                    .fill(p.surface())
-                    .stroke((1., p.line))
-                    .corner_radius(14.)
-                    .inner_margin(16),
+                super::design::boxed(p, 16),
             )
             .show_inside(ui, |ui| {
                 if self.native{
@@ -858,7 +854,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                     shown=true;
                     let color=if matches!(actor,"user"|"you"|""){p.focus}else{self.crew.look(actor).hue(p.light)};
                     ui.add_space(5.);
-                    Frame::new().fill(p.surface()).stroke((1.,p.line)).corner_radius(13.).inner_margin(15).show(ui,|ui|{
+                    super::design::boxed(p, 15).show(ui,|ui|{
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui|{
                             handoff::emblem(ui,p,&self.crew,actor,34.);

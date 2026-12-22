@@ -95,13 +95,7 @@ pub(super) fn secondary(ui: &mut egui::Ui, label: &str, ink: C) {
 }
 fn text_button(ui: &mut egui::Ui, label: &str, primary: bool, p: Paint, active: bool) -> bool {
     let b = if primary {
-        Button::new(T::new(label).strong().color(C::from_rgb(14, 26, 28))).fill(
-            if p.focus.g() > 140 {
-                p.focus
-            } else {
-                C::from_rgb(109, 219, 193)
-            },
-        )
+        Button::new(T::new(label).color(p.on_accent())).fill(p.accent())
     } else {
         Button::new(label)
     };
@@ -116,6 +110,23 @@ fn line(ui: &mut egui::Ui, name: &str, entry: &mut String, hint: &str) {
     )
     .labelled_by(label.id);
 }
+/// Line under a card's title: where it starts and how tall each row is.
+const HINT_TOP: f32 = 54.;
+const HINT_ROW: f32 = 19.;
+/// What the look needs to know to draw a card's body.
+pub(super) struct CardFace {
+    pub hue: C,
+    pub owned: bool,
+    pub active: bool,
+    pub focus: bool,
+    pub hovered: bool,
+    pub done: bool,
+    pub list: bool,
+}
+/// Finished work that waits for the owner's decision.
+fn awaits_owner(c: &Card) -> bool {
+    c.lane == 3 && c.data["reviewer"] == "user" && c.data["approved"].is_null()
+}
 fn card_height(card: &Card, list: bool) -> f32 {
     if list {
         70.
@@ -127,8 +138,8 @@ fn card_height(card: &Card, list: bool) -> f32 {
             && card.data["job"]["sealed"] != true;
         let chips = !signals(&card.data).is_empty() || !items(&card.data, "labels").is_empty();
         let blank = !live && card_hint(card, false).is_empty();
-        (if live { 158. } else { 108. }) + if chips { CHIP_ROW } else { 0. }
-            - if blank { 18. } else { 0. }
+        (if live { 166. } else { 114. }) + if chips { CHIP_ROW } else { 0. }
+            - if blank { HINT_ROW } else { 0. }
     }
 }
 
@@ -514,32 +525,32 @@ pub(super) fn task_row(
     let ink = p.ink;
     let live = active && !sealed;
     let focus = res.has_focus() || selected;
-    let border = if focus {
-        ink
-    } else if active {
-        color
-    } else if res.hovered() {
-        p.quiet
-    } else {
-        p.line
-    };
-    let fill = if selected || res.hovered() {
-        p.layer()
-    } else {
-        p.surface()
-    };
     let q = b.shrink(1.);
-    g.rect(
-        q,
-        9.,
-        fill,
-        (if active || focus { 1.6 } else { 1. }, border),
-        egui::StrokeKind::Inside,
-    );
+    let face = CardFace {
+        hue: color,
+        owned: !owner.is_empty(),
+        active,
+        focus,
+        hovered: res.hovered(),
+        done: item.lane == 4,
+        list,
+    };
+    if p.comic() {
+        comic::board::card(&g, q, &face, p);
+    } else {
+        console::board::card(&g, q, &face, p);
+    }
     let font = egui::FontId::proportional;
     let done = item.lane == 4 && !list;
     let wide = list && q.width() > 355.;
-    let muted = if done { p.quiet } else { ink };
+    let muted = if !p.comic() {
+        console::TAPE_INK
+    } else if done {
+        p.quiet
+    } else {
+        ink
+    };
+    let mine = awaits_owner(item);
     let right = q.right() - 12.;
     let a = if wide {
         right - 112.
@@ -577,12 +588,19 @@ pub(super) fn task_row(
         } else {
             dashboard::sentence(owner)
         };
-        let stamp = if list {
+        let stamp = if list || mine {
             String::new()
         } else {
             age(t["updated"].as_f64().unwrap_or(0.))
         };
-        let room = if stamp.is_empty() {
+        let room = if mine && !list {
+            if p.comic() {
+                comic::board::needs_you(&g, right, ay, p);
+            } else {
+                console::board::needs_you(&g, right, ay);
+            }
+            90.
+        } else if stamp.is_empty() {
             0.
         } else {
             g.text(
@@ -605,19 +623,45 @@ pub(super) fn task_row(
         );
     }
     let end = if wide || done { a - 23. } else { right };
-    let priority = if !done && item.priority <= 2 {
+    let stamped = done && p.comic() && q.width() > 235.;
+    if stamped {
+        comic::board::done(&g, a - 14., ay, p);
+    }
+    let end = if stamped { end - 46. } else { end };
+    let pips = !p.comic() && !done && item.priority <= 2;
+    if pips && wide {
+        console::board::pips(&g, end - 4., q.center().y, item.priority);
+    }
+    let end = if pips { end - 38. } else { end };
+    let priority = if !done && p.comic() && item.priority <= 2 {
         format!("P{}   ", item.priority)
     } else {
         String::new()
     };
     let width = end - x;
+    if !p.comic() {
+        let single = list
+            || done
+            || g.layout_no_wrap(name.to_owned(), design::bold(14.5), ink)
+                .size()
+                .x
+                <= width;
+        let top = y + if done { 10. } else { 8. };
+        let tail = if pips && !wide { 38. } else { 0. };
+        let height = if single { 25. } else { 43. };
+        let strip = design::rect(x - 5., top, width + tail + 10., height);
+        console::board::label_strip(&g, strip);
+        if pips && !wide {
+            console::board::pips(&g, right + 3., top + 13., item.priority);
+        }
+    }
     design::text_rect(
         &g,
         design::rect(
             x,
             y + if done { 13. } else { 10. },
             width,
-            if list || done { 21. } else { 39. },
+            if list || done { 21. } else { 41. },
         ),
         &format!("{priority}{name}"),
         design::bold(if done { 13.5 } else { 14.5 }),
@@ -642,16 +686,16 @@ pub(super) fn task_row(
             &g,
             design::rect(
                 x,
-                y + if list { 38. } else { 51. },
+                y + if list { 38. } else { HINT_TOP },
                 width,
-                rows as f32 * 18.,
+                rows as f32 * HINT_ROW,
             ),
             hint,
             font(13.),
             tint,
             rows,
         );
-        let mut below = y + if list { 38. } else { 51. } + rows as f32 * 18.;
+        let mut below = y + if list { 38. } else { HINT_TOP } + rows as f32 * HINT_ROW;
         if !list {
             below = chip_row(&g, t, x, right, below, p);
         }
@@ -889,18 +933,16 @@ impl Studio {
         let mut dropped = None;
         let mut restore_card = None;
         let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str, roll: (f32, f32)| {
-            use super::design::*;
             let (r, res) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 37.), Sense::hover());
             let words = format!("{name}, {n} {}", if n == 1 { "card" } else { "cards" });
             res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &words));
             let g = ui.painter();
-            let y = r.center().y;
-            let c = p.stages[i];
-            g.circle_filled(egui::pos2(r.left() + 10., y), 4., c);
-            label(g, r.left() + 23., y, name, bold(15.), p.ink);
-            let ink = alpha(p.quiet, (roll.1 * 255.) as u8);
-            center(g, r.right() - 17., y + roll.0, n, bold(13.), ink);
+            if p.comic() {
+                comic::board::heading(g, r, name, n, p.stages[i], roll, p);
+            } else {
+                console::board::heading(g, r, name, n, p.stages[i], roll, p);
+            }
         };
         if self.list {
             ScrollArea::vertical().id_salt("task-list").show(ui, |ui| {
@@ -1034,20 +1076,16 @@ impl Studio {
                         dropped = Some((id.to_string(), i));
                     }
                     let g = cell.painter();
-                    g.rect_filled(
-                        zone,
-                        10.,
-                        if over {
-                            design::alpha(p.stages[i], 36)
-                        } else {
-                            design::alpha(p.ink, if p.light { 10 } else { 6 })
-                        },
-                    );
-                    if over {
-                        g.rect_stroke(zone, 10., (1., p.stages[i]), egui::StrokeKind::Inside);
+                    if p.comic() {
+                        comic::board::column(g, zone, p.stages[i], over, p);
+                        if lane.is_empty() {
+                            comic::board::empty(g, zone, p);
+                        }
+                    } else {
+                        console::board::column(g, zone, p.stages[i], over, p);
                     }
                     Frame::new()
-                        .inner_margin(Margin::symmetric(6, 3))
+                        .inner_margin(Margin::symmetric(8, 3))
                         .show(cell, |ui| {
                             ui.set_width(ui.available_width());
                             if !compact {
@@ -1272,11 +1310,7 @@ impl Studio {
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(egui::pos2(area.center().x, area.bottom() - 46.))
             .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(p.layer())
-                    .stroke((1., p.line))
-                    .corner_radius(8.)
-                    .inner_margin(Margin::symmetric(12, 6))
+                design::boxed(p, 10)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(Label::new(T::new(text).color(p.ink)).truncate());

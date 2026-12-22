@@ -200,7 +200,7 @@ pub fn theme(ctx: &egui::Context, p: Paint) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(10., 9.);
         s.spacing.button_padding = vec2(12., 7.);
-        s.spacing.interact_size.y = 34.;
+        s.spacing.interact_size.y = FIELD_ROW;
         s.spacing.text_edit_width = 210.;
         for (kind, font) in [
             (egui::TextStyle::Small, egui::FontId::proportional(13.)),
@@ -220,7 +220,9 @@ const CHECK_BOX: f32 = 22.;
 /// Opacity of widgets that cannot be used.
 const FADED: f32 = 0.5;
 /// Room drawn around a text field's own rectangle.
-const FIELD_PAD: Vec2 = vec2(4., 4.);
+const FIELD_PAD: Vec2 = vec2(4., 6.);
+/// Height of one-line fields before that room is added.
+const FIELD_ROW: f32 = 22.;
 /// Shortest filled rectangle that is a button and not a bar or a chip.
 const SHORTEST_KEY: f32 = 18.;
 
@@ -276,7 +278,7 @@ impl Skin {
                     key: if light { rgb(0xe9eaec) } else { rgb(0x35363b) },
                     hover: if light { rgb(0xf3f4f5) } else { rgb(0x414349) },
                     down: if light { rgb(0xd2d3d7) } else { rgb(0x292a2e) },
-                    chosen: if light { rgb(0xc9cbcf) } else { rgb(0x2f3035) },
+                    chosen: if light { rgb(0xc9cbcf) } else { rgb(0x303136) },
                     well: rgb(0x0f1011),
                     mark: rgb(0xff6a1a),
                     cursor: rgb(0xffb547),

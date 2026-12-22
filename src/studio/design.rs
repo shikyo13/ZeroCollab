@@ -342,6 +342,29 @@ pub fn panel(g: &Painter, r: Rect, p: Paint) {
         super::Style::Console => super::console::module(g, r, p),
     }
 }
+/// A box around grouped controls, for content egui lays out.
+pub fn boxed(p: Paint, margin: i8) -> egui::Frame {
+    let frame = egui::Frame::new().inner_margin(margin);
+    match p.look.style {
+        super::Style::Comic => frame
+            .fill(p.surface())
+            .stroke((3., super::comic::Palette::new(p.look).ink))
+            .corner_radius(2),
+        super::Style::Console => {
+            let m = super::console::Metal::new(p.light);
+            frame
+                .fill(m.top)
+                .stroke((1., m.seam))
+                .corner_radius(8)
+                .shadow(egui::Shadow {
+                    offset: [0, 2],
+                    blur: 5,
+                    spread: 0,
+                    color: C::from_black_alpha(70),
+                })
+        }
+    }
+}
 pub fn line(g: &Painter, a: Pos2, b: Pos2, c: C, w: f32) {
     g.line_segment([a, b], (w, c));
 }
@@ -574,6 +597,11 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
         "Search" => {
             circ(8., 8., 6.6);
             path(&[(13., 13.), (18., 18.)])
+        }
+        "Look" => {
+            boxy(2., 4., 13., 17.);
+            path(&[(7., 4.), (7., 2.), (18., 2.), (18., 13.), (13., 13.)]);
+            path(&[(5., 13.), (10., 8.)])
         }
         "Close" => {
             path(&[(4., 4.), (16., 16.)]);

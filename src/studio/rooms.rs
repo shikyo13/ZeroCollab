@@ -28,11 +28,7 @@ pub(super) struct RoomControls {
     pub limit: Option<V>,
 }
 pub(super) fn card(ui: &mut Ui, p: Paint, draw: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(p.surface())
-        .corner_radius(15.)
-        .inner_margin(17)
-        .stroke((1., p.line))
+    boxed(p, 17)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             draw(ui);
@@ -58,13 +54,9 @@ fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
 pub(super) fn primary(ui: &mut Ui, p: Paint, s: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        Button::new(title(s, 14.).color(C::WHITE))
+        Button::new(title(s, 14.).color(p.on_accent()))
             .min_size(vec2(116., 34.))
-            .fill(if p.light {
-                rgb(0x5740ce)
-            } else {
-                rgb(0x6953db)
-            }),
+            .fill(p.accent()),
     )
     .clicked()
 }
@@ -643,11 +635,7 @@ impl Studio {
         }
         let compact = ui.available_width() < 458.;
         let mut send = false;
-        Frame::new()
-            .corner_radius(10)
-            .fill(p.surface())
-            .stroke((1., p.line))
-            .inner_margin(8)
+        super::design::boxed(p, 8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {

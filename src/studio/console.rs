@@ -7,6 +7,7 @@ use egui::{
     Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, epaint::RectShape, pos2, vec2,
 };
 use std::f32::consts::PI;
+pub mod board;
 
 /// Glass, lit text and unlit text of a display.
 pub const DISPLAY: C = C::from_rgb(0x0f, 0x10, 0x11);
@@ -16,6 +17,9 @@ pub const AMBER: C = C::from_rgb(0xff, 0xb5, 0x47);
 pub const GREEN: C = C::from_rgb(0x39, 0xe5, 0x8c);
 pub const RED: C = C::from_rgb(0xff, 0x4b, 0x3e);
 pub const ORANGE: C = C::from_rgb(0xff, 0x6a, 0x1a);
+/// Label tape and the print on it.
+pub const TAPE: C = C::from_rgb(0xf3, 0xef, 0xe2);
+pub const TAPE_INK: C = C::from_rgb(0x1c, 0x1b, 0x18);
 /// Colour of an unlit segment, meter step or dot.
 const UNLIT: C = C::from_rgb(0x20, 0x20, 0x20);
 /// Darkness of the shadow a key throws on the panel.
@@ -463,11 +467,26 @@ fn dots(ch: char) -> [u8; 5] {
 pub fn matrix_width(text: &str, dot: f32) -> f32 {
     text.chars().count() as f32 * 6. * dot
 }
+/// Dot spacing that lands on whole pixels, so every dot is the same size.
+fn on_pixels(g: &Painter, dot: f32) -> f32 {
+    let density = g.ctx().pixels_per_point();
+    (dot * density).round().max(1.) / density
+}
+/// Dots closer than this, in pixels, are drawn touching.
+const SOLID_DOTS: f32 = 3.;
 /// One line of dot-matrix text, cut to `width`. Seven dots tall.
 pub fn matrix(g: &Painter, at: Pos2, width: f32, dot: f32, text: &str, c: C) {
+    let dot = on_pixels(g, dot);
+    let density = g.ctx().pixels_per_point();
+    let at = (at.to_vec2() * density).round().to_pos2() / density;
     let fits = (width / (6. * dot)) as usize;
     let mut mesh = Mesh::default();
-    let size = Vec2::splat(dot * 0.8);
+    let gap = if dot * density < SOLID_DOTS {
+        0.
+    } else {
+        1. / density
+    };
+    let size = Vec2::splat(dot - gap);
     for (i, ch) in text.chars().take(fits).enumerate() {
         for (col, bits) in dots(ch).into_iter().enumerate() {
             for row in 0..7 {
@@ -682,14 +701,14 @@ pub fn cable(g: &Painter, a: Pos2, b: Pos2, c: C, pulse: Option<f32>) {
 }
 /// A strip of label tape holding one line of text.
 pub fn tape(g: &Painter, r: Rect, text: &str, size: f32) {
-    g.rect_filled(r, 1.5, rgb(0xf3efe2));
+    g.rect_filled(r, 1.5, TAPE);
     g.rect_stroke(r, 1.5, (1., rgb(0xc9c3b0)), StrokeKind::Inside);
     design::text_rect(
         g,
         Rect::from_center_size(r.center(), vec2(r.width() - 14., size * 1.35)),
         text,
         design::bold(size),
-        rgb(0x1c1b18),
+        TAPE_INK,
         1,
     );
 }

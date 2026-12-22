@@ -1071,6 +1071,28 @@ impl Studio {
         }
     }
 
+    /// What a page lies on: a printed sheet, or the console's desk.
+    fn sheet(&self, p: Paint, wide: bool) -> Frame {
+        let inside = Margin::symmetric(if wide { 18 } else { 9 }, if wide { 14 } else { 10 });
+        let frame = Frame::new().fill(p.base).inner_margin(inside);
+        if !p.comic() || !wide {
+            return frame;
+        }
+        frame
+            .outer_margin(Margin {
+                left: 14,
+                right: 16,
+                top: 8,
+                bottom: 14,
+            })
+            .corner_radius(3)
+            .shadow(egui::Shadow {
+                offset: [5, 6],
+                blur: 0,
+                spread: 0,
+                color: C::from_black_alpha(90),
+            })
+    }
     fn keep_running(&self) -> bool {
         self.native
             && !self.quitting
@@ -1215,6 +1237,14 @@ impl Studio {
             });
             return;
         }
+        if p.comic() {
+            // The ground shows around the printed sheet.
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                ctx.content_rect(),
+                0.,
+                comic::Palette::new(self.appearance).ground,
+            );
+        }
         self.navigation(ctx, p, status, paused);
         if !self.receipt.is_empty()
             && !matches!(
@@ -1252,11 +1282,7 @@ impl Studio {
                 .show(ctx, |ui| self.details(ui, p));
         }
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(p.base)
-                    .inner_margin(Margin::symmetric(if wide { 16 } else { 9 }, 10)),
-            )
+            .frame(self.sheet(p, wide))
             .show(ctx, |ui| match self.page {
                 Page::Rooms => self.rooms(ui, p),
                 Page::Crew => self.crew_page(ui, p),

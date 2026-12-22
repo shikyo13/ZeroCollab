@@ -567,11 +567,7 @@ impl Studio {
             self.handoffs(ui, p, &run);
             return;
         }
-        Frame::new()
-            .fill(p.surface())
-            .stroke((1., p.line))
-            .corner_radius(13.)
-            .inner_margin(16)
+        super::design::boxed(p, 16)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_min_height(ui.available_height().max(50.));
@@ -653,11 +649,7 @@ impl Studio {
 }
 pub(super) fn turn_report(ui: &mut Ui, t: &V, p: Paint) {
     let who = id(field(t, "actor"));
-    Frame::new()
-        .fill(p.surface())
-        .stroke((1., p.line))
-        .corner_radius(14.)
-        .inner_margin(17)
+    super::design::boxed(p, 17)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let r = block(ui, 46.);
