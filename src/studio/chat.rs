@@ -217,7 +217,7 @@ impl Studio {
                 room.width() - if draft { 44. } else { 0. },
                 20.,
             );
-            design::text_rect(g, title, field(row, "title"), design::bold(15.), ink, 1);
+            design::line_in(g, title, field(row, "title"), design::bold(15.), ink);
             if draft {
                 design::right(
                     g,

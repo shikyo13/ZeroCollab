@@ -399,13 +399,16 @@ impl Studio {
         let mut leaf = self.leaf;
         let running = show.seats.iter().any(|s| s.running);
         let mut work = None;
+        let mut watch = None;
         let act = egui::ScrollArea::vertical()
             .id_salt("stage")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let act = match p.look.style {
                     Style::Comic => comic::live::draw(ui, &show, &mut leaf, p),
-                    Style::Console => console::live::draw(ui, &show, p),
+                    Style::Console => console::live::draw(ui, &show, p, |ui| {
+                        watch = self.live_tools(ui);
+                    }),
                 };
                 ui.add_space(14.);
                 let frame = if p.comic() {
@@ -426,6 +429,7 @@ impl Studio {
             ui.ctx().request_repaint_after(TICK);
         }
         self.follow_work(work);
+        self.watch(watch);
         match act {
             Some(Act::Open(id)) => self.open_task(&id, 0),
             Some(Act::Follow(name)) if self.focus == name => self.focus.clear(),

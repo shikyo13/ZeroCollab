@@ -1,6 +1,19 @@
 use super::board_view::secondary;
 use super::*;
-use egui::{ScrollArea};
+use egui::ScrollArea;
+
+/// Agents that get a key of their own to follow them. More share a list.
+const FOLLOW_KEYS: usize = 4;
+/// What was pressed to change the view of Live.
+pub(super) enum Watch {
+    PopOut,
+    Stage,
+    Transcript,
+    /// Holds the view still, or lets it catch up.
+    Still,
+    Everyone,
+    Only(String),
+}
 
 impl Studio {
     pub(super) fn live_view(&mut self, ui: &mut egui::Ui, p: Paint) {
@@ -12,17 +25,20 @@ impl Studio {
         if self.still.is_some() {
             ui.colored_label(p.stages[2], "View paused. The room continues working.");
         }
-        if self.bare() && !p.comic() {
-            design::boxed(p, 10).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.live_tools(ui);
-            });
-            ui.add_space(10.);
-        } else {
-            self.live_tools(ui);
-            ui.add_space(8.);
+        let staged = !self.transcript && !self.live.people.is_empty();
+        if staged && !p.comic() {
+            self.stage(ui, p);
+            return;
         }
-        if !self.transcript && !self.live.people.is_empty() {
+        let choice = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(design::title("Live", 25.));
+                self.live_tools(ui)
+            })
+            .inner;
+        self.watch(choice);
+        ui.add_space(8.);
+        if staged {
             self.stage(ui, p);
             return;
         }
@@ -134,7 +150,7 @@ impl Studio {
                     ui.add_space(12.);
                     if self.native {
                         let work = self.session_tape(ui, p);
-                            self.follow_work(work);
+                        self.follow_work(work);
                         if !self.live.tools.is_empty() {
                             ui.heading("Tool activity");
                             self.activity(ui, p);
@@ -147,62 +163,46 @@ impl Studio {
             });
     }
     /// What to watch on Live, and how.
-    fn live_tools(&mut self, ui: &mut egui::Ui) {
-        let agents = self.runtime["agents"].as_object();
+    pub(super) fn live_tools(&self, ui: &mut egui::Ui) -> Option<Watch> {
+        let mut choice = None;
+        let mut key = |ui: &mut egui::Ui, on: bool, label: &str, watch: Watch| {
+            if ui.add(design::toggle(on, label)).clicked() {
+                choice = Some(watch);
+            }
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::title("Live", 25.));
-            if self.native && ui.button("Pop out").clicked() {
-                self.resources.mini = true;
+            if self.native {
+                key(ui, false, "Pop out", Watch::PopOut);
             }
-            ui.add_space(10.);
-            if ui.add(design::toggle(!self.transcript, "Stage")).clicked() {
-                self.transcript = false;
-            }
-            if ui.add(design::toggle(self.transcript, "Transcript")).clicked() {
-                self.transcript = true;
-                self.still = None;
-            }
+            key(ui, !self.transcript, "Stage", Watch::Stage);
+            key(ui, self.transcript, "Transcript", Watch::Transcript);
             if !self.transcript {
-                if ui
-                    .button(if self.still.is_some() {
-                        "Catch up"
-                    } else {
-                        "Pause view"
-                    })
-                    .clicked()
-                {
-                    self.still = if self.still.is_some() {
-                        None
-                    } else {
-                        Some(self.live.clone())
-                    };
-                }
-                ui.checkbox(&mut self.reduced, "Reduce motion");
+                let still = self.still.is_some();
+                let label = if still { "Catch up" } else { "Pause view" };
+                key(ui, still, label, Watch::Still);
             }
-            ui.separator();
-            if ui
-                .add(design::toggle(self.focus.is_empty(), "Everyone"))
-                .clicked()
-            {
-                self.focus.clear();
-            }
-            let current = if self.focus.is_empty() {
-                "Filter agents".to_owned()
-            } else {
-                format!("@{}", self.focus)
-            };
+            ui.add_space(8.);
+            ui.label("Follow");
+            key(ui, self.focus.is_empty(), "Everyone", Watch::Everyone);
+            let agents = self.runtime["agents"].as_object();
+            let names: Vec<_> = agents
+                .into_iter()
+                .flatten()
+                .filter(|(_, a)| a["archived"] != true)
+                .map(|(name, _)| name)
+                .collect();
             let mut list = |ui: &mut egui::Ui| {
-                for (name, agent) in agents.into_iter().flatten() {
-                    if agent["archived"] == true {
-                        continue;
-                    }
-                    let label = format!("@{name}");
-                    if ui.add(design::toggle(self.focus == *name, label)).clicked() {
-                        self.focus = name.to_string();
-                    }
+                for name in &names {
+                    let on = self.focus == **name;
+                    key(ui, on, &format!("@{name}"), Watch::Only(name.to_string()));
                 }
             };
-            if agents.is_some_and(|a| a.len() > 3) {
+            if names.len() > FOLLOW_KEYS {
+                let current = if self.focus.is_empty() {
+                    "Filter agents".to_owned()
+                } else {
+                    format!("@{}", self.focus)
+                };
                 egui::ComboBox::from_id_salt("live-members")
                     .selected_text(current)
                     .show_ui(ui, list);
@@ -210,6 +210,22 @@ impl Studio {
                 list(ui);
             }
         });
+        choice
+    }
+    pub(super) fn watch(&mut self, choice: Option<Watch>) {
+        match choice {
+            Some(Watch::PopOut) => self.resources.mini = true,
+            Some(Watch::Stage) => self.transcript = false,
+            Some(Watch::Transcript) => {
+                self.transcript = true;
+                self.still = None;
+            }
+            Some(Watch::Still) if self.still.is_some() => self.still = None,
+            Some(Watch::Still) => self.still = Some(self.live.clone()),
+            Some(Watch::Everyone) => self.focus.clear(),
+            Some(Watch::Only(name)) => self.focus = name,
+            None => {}
+        }
     }
     pub(super) fn activity(&self, ui: &mut egui::Ui, p: Paint) {
         let mut count = 0;

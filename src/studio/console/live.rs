@@ -18,8 +18,19 @@ const TALL: f32 = 380.;
 const SCREEN: f32 = 116.;
 const LOG_ROWS: usize = 9;
 const LOG_ROW: f32 = 21.;
+/// Height of the keys above the log.
+const LOG_KEYS: f32 = 44.;
+/// Size of an agent's face, and of the printed name beside it.
+const FACE: f32 = 42.;
+const NAME: f32 = 16.;
 
-pub fn draw(ui: &mut egui::Ui, show: &Show, p: Paint) -> Option<Act> {
+/// Draws the rack. `tools` lays out the keys that choose what it shows.
+pub fn draw(
+    ui: &mut egui::Ui,
+    show: &Show,
+    p: Paint,
+    tools: impl FnOnce(&mut egui::Ui),
+) -> Option<Act> {
     let start = ui.cursor().min;
     let width = ui.available_width();
     let n = show.seats.len().max(1);
@@ -54,8 +65,20 @@ pub fn draw(ui: &mut egui::Ui, show: &Show, p: Paint) -> Option<Act> {
         }
     }
     let rows = show.events.len().clamp(1, LOG_ROWS) as f32;
-    let r = rect(start.x, y, width, 70. + rows * LOG_ROW);
-    act = log(ui, r, show, p).or(act);
+    let r = rect(start.x, y, width, 70. + LOG_KEYS + rows * LOG_ROW);
+    module(ui.painter(), r, p);
+    screws(ui.painter(), r, p);
+    let inner = r.shrink2(vec2(PAD, 14.));
+    heading(ui.painter(), inner, ["", "Exchange log", ""], None, p);
+    let keys = rect(inner.left(), inner.top() + 26., inner.width(), LOG_KEYS);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(keys), tools);
+    let glass = Rect::from_min_max(pos2(inner.left(), keys.bottom() + 4.), inner.max);
+    display(ui.painter(), glass, p);
+    let lines = glass.shrink2(vec2(10., 7.));
+    act = home::event_log(ui, lines, show.events.iter().copied(), LOG_ROW)
+        .filter(|id| show.board.all.contains_key(id))
+        .map(Act::Open)
+        .or(act);
     ui.advance_cursor_after_rect(Rect::from_min_max(start, r.max));
     act
 }
@@ -67,13 +90,21 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
     screws(&g, r, p);
     let inner = r.shrink2(vec2(PAD, 14.));
     let hue = s.look.hue(false);
-    s.look.draw(&g, p.face, inner.min + vec2(17., 14.), 36.);
-    let head = Rect::from_min_max(inner.min + vec2(42., 4.), inner.right_bottom());
+    s.look.draw(&g, p.face, inner.min + vec2(20., 16.), FACE);
+    let y = inner.top() + 17.;
+    let end = design::label(
+        &g,
+        inner.left() + 50.,
+        y,
+        s.name(),
+        design::tape(NAME),
+        p.ink,
+    );
     let lit = if s.running { GREEN } else { AMBER };
-    heading(&g, head, ["", &s.name(), ""], Some((lit, s.running)), p);
+    lamp(&g, pos2(end + 16., y), 5., lit, s.running);
 
     let mut act = None;
-    let task = rect(inner.left(), inner.top() + 38., inner.width(), 24.);
+    let task = rect(inner.left(), inner.top() + 40., inner.width(), 24.);
     let res = hit(ui, task, &s.target, ("seat", &s.id)).on_hover_text(&s.target);
     if res.clicked() {
         act = Some(match &s.task {
@@ -82,7 +113,7 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
         });
     }
     let c = if res.hovered() { p.focus } else { p.ink };
-    design::text_rect(&g, task, &s.title, design::bold(16.), c, 1);
+    design::line_in(&g, task, &s.title, design::bold(14.), c);
 
     let mut y = task.bottom() + 4.;
     if let Some(pace) = &s.pace {
@@ -147,11 +178,4 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
         act = Some(Act::Read(s.id.clone()));
     }
     act
-}
-
-fn log(ui: &egui::Ui, r: Rect, show: &Show, p: Paint) -> Option<Act> {
-    let list = home::list_module(ui, r, "Latest", p);
-    home::event_log(ui, list, show.events.iter().copied(), LOG_ROW)
-        .filter(|id| show.board.all.contains_key(id))
-        .map(Act::Open)
 }

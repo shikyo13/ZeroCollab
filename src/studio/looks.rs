@@ -391,17 +391,17 @@ impl Skin {
                 }
                 *shape = Shape::Vec(parts);
             }
-            Shape::Text(t) if !self.paint.comic() && field.is_positive() => {
+            // The theme sets every text in ink, so a hint only keeps its own
+            // colour as the one to fall back on.
+            Shape::Text(t) if self.paint.comic() => {
+                if faded(t.fallback_color, self.hint).is_some() {
+                    t.override_text_color = Some(self.paint.quiet);
+                }
+            }
+            Shape::Text(t) if field.is_positive() => {
                 let words = t.galley.rect.translate(t.pos.to_vec2());
                 if field.expand(1.).contains(words.left_top()) && words.top() < field.bottom() {
-                    let hint = t.galley.job.sections.first().is_some_and(|s| {
-                        let own = if s.format.color == C::PLACEHOLDER {
-                            t.fallback_color
-                        } else {
-                            s.format.color
-                        };
-                        own == self.hint
-                    });
+                    let hint = faded(t.fallback_color, self.hint).is_some();
                     t.override_text_color = Some(if hint {
                         console::DISPLAY_DIM
                     } else {

@@ -441,6 +441,13 @@ pub fn center(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C)
 pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) -> f32 {
     letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER).left()
 }
+/// One line in the middle of `r`'s height, cut where the room ends.
+pub fn line_in(g: &Painter, r: Rect, s: &str, font: FontId, c: C) {
+    let mut job = egui::text::LayoutJob::simple_singleline(s.into(), font, c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(1.));
+    let words = g.layout_job(job);
+    g.galley(pos2(r.left(), r.center().y - words.size().y / 2.), words, c);
+}
 pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize) {
     let mut job = egui::text::LayoutJob::simple(
         s[..s.floor_char_boundary(s.len().min(1050))].into(),
