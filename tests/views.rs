@@ -66,11 +66,14 @@ const HISTORY: [(usize, &str, &str, &str); 11] = [
     (0, "user", "create", "create"),
 ];
 
+/// Seconds since 1970, as the room keeps time.
+fn since_epoch() -> f64 {
+    let now = std::time::SystemTime::now();
+    let past = now.duration_since(std::time::UNIX_EPOCH);
+    past.unwrap().as_secs_f64()
+}
 fn example() -> Studio {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = since_epoch();
     let mut ui = Studio::new(Source::Room {
         path: Default::default(),
         create: false,
@@ -448,10 +451,7 @@ fn installed_run() {
 /// ZC_NATIVE_PICTURES to a folder to keep a picture of each.
 /// Two chats, with a conversation in the one on screen.
 fn chat(app: &mut Studio) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+    let now = since_epoch();
     let mut settings = app.settings.clone();
     settings["last_session"] = json!("team");
     settings["sessions"] =
@@ -613,6 +613,13 @@ fn past_and_settings(name: &str, look: Appearance) {
     let mut app = example();
     app.set_appearance(look);
     app.runtime["limits"]["parallel_agents"] = json!(3);
+    let now = since_epoch();
+    app.runtime["jobs"].as_array_mut().unwrap().extend([
+        json!({"task_id":"00000017","agent":"codex","phase":"project","state":"queued",
+            "title":"Isolate the window resize cost","remaining":90}),
+        json!({"task_id":"0000001c","agent":"gemini","phase":"review","state":"failed",
+            "title":"Confirm the test corpus","reason":"The provider closed the connection."}),
+    ]);
     app.apply_preview(json!({"type":"management","data":{
         "audit":{"project_id":"lab","enabled":true,"config":{"interval_minutes":30}},
         "usage":[
@@ -621,16 +628,16 @@ fn past_and_settings(name: &str, look: Appearance) {
             {"actor":"opus","turns":18,"ms":5_220_000,"bytes":655_800,"reported":18}],
         "projects":[{"id":"lab","name":"Studio trials"},{"id":"site","name":"Website"}],
         "receipts":[
-            {"id":91,"attempt":91,"task":"0000001d","actor":"codex","phase":"work","reason":"assigned","bytes":18_240,
+            {"id":91,"attempt":91,"task":"0000001d","actor":"codex","phase":"work","reason":"assigned","bytes":18_240,"time":now-1_860.,
                 "reply":{"model":"gpt-6.3-astra","reported_model":"gpt-6.3-astra","ms":180_400,"tools":["Read","Bash"],
                     "report":{"decision":"deliver","to":"opus","text":"The cold trace is ready. A second pass reads the same records."}}},
-            {"id":90,"attempt":90,"question":"Which layout reads fewer records?","actor":"opus","phase":"chat","reason":"question","bytes":4_120,
+            {"id":90,"attempt":90,"question":"Which layout reads fewer records?","actor":"opus","phase":"chat","reason":"question","bytes":4_120,"time":now-5_400.,
                 "reply":{"model":"claude-opus-5-5","ms":21_300,"report":{"decision":"answer","text":"The compact one, by 31%."}}}],
         "records":[
-            {"id":1,"kind":"decision","state":"saved","pinned":1,"revision":"r71","text":"Compare layouts on forty paired runs, never on one."},
-            {"id":2,"kind":"memory","state":"saved","pinned":0,"revision":"r64","text":"The corpus must carry a licence on file."},
-            {"id":3,"kind":"spec","state":"saved","pinned":1,"revision":"r12","text":"Both arms of a trial get the same budget."},
-            {"id":4,"kind":"request","state":"open","to":"user","revision":"r75","text":"May the trial use the second corpus?"}]}}));
+            {"id":1,"kind":"decision","actor":"user","time":now-9_000.,"state":"saved","pinned":1,"revision":"r71","text":"Compare layouts on forty paired runs, never on one."},
+            {"id":2,"kind":"memory","actor":"codex","time":now-90_000.,"state":"saved","pinned":0,"revision":"r64","text":"The corpus must carry a licence on file."},
+            {"id":3,"kind":"spec","actor":"user","time":now-200_000.,"state":"saved","pinned":1,"revision":"r12","text":"Both arms of a trial get the same budget."},
+            {"id":4,"kind":"request","actor":"gemini","time":now-600.,"state":"open","to":"user","revision":"r75","text":"May the trial use the second corpus?"}]}}));
     let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
     h.state_mut().detach();
     let shot = |h: &mut Harness<'_, Studio>, state: &str| {
@@ -686,6 +693,67 @@ fn comic_past_and_settings() {
 #[test]
 fn console_past_and_settings() {
     past_and_settings("console", look(Style::Console, true, false));
+}
+/// Opens tasks in every state, the task forms and the dialogs.
+fn tasks_and_dialogs(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-task-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    for (title, state) in [
+        ("Isolate the window resize cost", "open"),
+        ("Measure transfer to a new task", "working"),
+        ("Confirm the test corpus", "blocked"),
+        ("Compare memory layouts", "review"),
+        ("Preserve the raw logs", "done"),
+    ] {
+        h.get_all_by_label(title).next().unwrap().click();
+        shot(&mut h, state);
+        if state == "open" {
+            h.set_size(eframe::egui::vec2(640., 540.));
+            shot(&mut h, "narrow");
+            h.set_size(eframe::egui::vec2(1400., 860.));
+            h.run_steps(4);
+            h.get_by_label("Edit").click();
+            shot(&mut h, "edit");
+            h.get_by_label("Discard").click();
+            h.run_steps(4);
+        }
+        let back = h.query_by_label("All tasks").is_some();
+        if back {
+            h.get_by_label("All tasks").click();
+            h.run_steps(4);
+        }
+    }
+    h.get_by_label_contains("New task").click();
+    shot(&mut h, "new");
+    h.get_by_label("Discard").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Search").click();
+    shot(&mut h, "search");
+    h.key_press(eframe::egui::Key::Escape);
+    h.run_steps(4);
+    h.get_by_label("Team").click();
+    h.run_steps(4);
+    h.get_by_label("Add teammate").click();
+    shot(&mut h, "teammate");
+}
+#[test]
+fn comic_tasks_and_dialogs() {
+    tasks_and_dialogs("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_tasks_and_dialogs() {
+    tasks_and_dialogs("console", look(Style::Console, true, false));
 }
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);

@@ -14,8 +14,6 @@ const GAP: f32 = 14.;
 const PANEL: f32 = 280.;
 const TALL: (f32, f32) = (196., 250.);
 /// Room between a panel's edge and its contents, and under its caption.
-const PAD: f32 = 20.;
-const HEAD: f32 = 50.;
 
 pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let c = Palette::new(p.look);
@@ -44,9 +42,7 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
             w,
             h,
         );
-        panel(ui.painter(), r, c.balloon, &c, |_| {});
-        caption(ui.painter(), r.min, name, w, true, &c);
-        let inner = Rect::from_min_max(r.min + vec2(PAD, HEAD), r.max - Vec2::splat(12.));
+        let inner = design::captioned(ui, r, name, p);
         let builder = egui::UiBuilder::new().max_rect(inner).id_salt(name);
         let ui = &mut ui.new_child(builder);
         ui.spacing_mut().item_spacing = vec2(9., 9.);

@@ -212,6 +212,7 @@ pub fn theme(ctx: &egui::Context, p: Paint) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(10., 9.);
         s.spacing.button_padding = vec2(12., 7.);
+        s.spacing.window_margin = egui::Margin::same(18);
         s.spacing.interact_size.y = FIELD_ROW;
         s.spacing.text_edit_width = 210.;
         for (kind, font) in [

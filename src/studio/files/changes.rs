@@ -1,6 +1,8 @@
 //! The right of the Files page: what the team changed, the files its tasks
 //! hold, and the text of the one that is open.
 use super::*;
+use crate::board::Card;
+use std::collections::BTreeMap;
 
 /// Share of the panel the list of changed files may take.
 const LIST: f32 = 0.42;
@@ -96,24 +98,35 @@ impl Studio {
     }
     /// Files that unfinished tasks hold, so nobody else changes them.
     fn claims(&self, ui: &mut Ui, p: Paint) -> Option<Act> {
-        let mut held: Vec<Row> = Vec::new();
-        let mut tasks = Vec::new();
-        for c in self.board.lanes.iter().take(4).flatten() {
+        /// Lanes by how much their tasks matter to whoever wants the file:
+        /// working, in review, blocked, open.
+        const ORDER: [usize; 4] = [1, 3, 2, 0];
+        let mut files: BTreeMap<&str, Vec<&Card>> = BTreeMap::new();
+        for c in ORDER.iter().flat_map(|lane| &self.board.lanes[*lane]) {
             for path in items(&c.data, "paths").iter().filter_map(V::as_str) {
-                let title = field(&c.data, "title");
-                let who = c.owner();
-                held.push(Row {
-                    who: who.into(),
-                    look: self.crew.look(who),
-                    path: path.into(),
-                    note: title.into(),
-                    counts: None,
-                    name: format!("Open task holding {path}: {title}"),
-                    chosen: false,
-                });
-                tasks.push(c.id().to_owned());
+                files.entry(path).or_default().push(c);
             }
         }
+        let held = files.into_iter().map(|(path, tasks)| {
+            let first = tasks[0];
+            let title = field(&first.data, "title");
+            let state = crate::board::TITLES[first.lane];
+            let more = match tasks.len() {
+                1 => String::new(),
+                n => format!(", and {} more", n - 1),
+            };
+            let row = Row {
+                who: first.owner().into(),
+                look: self.crew.look(first.owner()),
+                path: path.into(),
+                note: format!("{state}: {title}{more}"),
+                counts: None,
+                name: format!("Open task holding {path}: {title}"),
+                chosen: false,
+            };
+            (row, first.id().to_owned())
+        });
+        let held: Vec<_> = held.collect();
         section(ui, p, "Files in use", "held by a task");
         if held.is_empty() {
             ui.colored_label(p.quiet, "No task holds a file.");
@@ -121,9 +134,9 @@ impl Studio {
         }
         let mut act = None;
         list(ui, p, |ui| {
-            for (row, id) in held.iter().zip(tasks) {
+            for (row, id) in &held {
                 if list_row(ui, row, true, p) {
-                    act = Some(Act::Task(id));
+                    act = Some(Act::Task(id.clone()));
                 }
             }
         });

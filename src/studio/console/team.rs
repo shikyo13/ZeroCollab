@@ -105,13 +105,13 @@ fn print(g: &Painter, r: Rect, mate: &Mate, p: Paint) {
     } else {
         &mate.role
     };
-    lit_text(&g, row(1, 2), &role.to_uppercase(), PRINT, DISPLAY_INK, 2);
+    lit_written(&g, row(1, 2), role, PRINT, DISPLAY_INK, 2);
     let fact = |i: usize, name: &str, value: &str| {
         let r = row(i, 1);
         let left = egui::Align2::LEFT_TOP;
         let used = lit(&g, r.min, left, name, PRINT, DISPLAY_DIM).width() + 8.;
         let room = rect(r.left() + used, r.top(), r.width() - used, LINE);
-        lit_text(&g, room, &value.to_uppercase(), PRINT, DISPLAY_INK, 1);
+        lit_written(&g, room, value, PRINT, DISPLAY_INK, 1);
     };
     let mut next = 3;
     if let Some(setup) = &mate.setup {

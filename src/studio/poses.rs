@@ -1,7 +1,11 @@
 //! Comic poses for each robot shell, drawn at any size and recoloured with
 //! the agent's finish. Art decodes off the UI thread and uploads as it lands.
 #![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
-use super::{crew::Look, design::split_pixel, *};
+use super::{
+    crew::Look,
+    design::{Tiles, split_pixel},
+    *,
+};
 use egui::{Painter, Pos2, Rect, TextureHandle, pos2, vec2};
 use std::sync::mpsc;
 
@@ -80,6 +84,23 @@ const ART: [[&[u8]; 8]; 3] = [
     ],
 ];
 pub const COUNT: usize = 24;
+/// Each shell's head on a square, for faces beside names and on cards.
+const HEADS: [&[u8]; 3] = [
+    include_bytes!("poses/scout-head.webp"),
+    include_bytes!("poses/lynx-head.webp"),
+    include_bytes!("poses/sol-head.webp"),
+];
+/// The heads side by side, in the layers `Tiles` draws a finish with.
+fn heads() -> Option<egui::ColorImage> {
+    let all: Vec<_> = HEADS.iter().map(|art| layers(art)).collect::<Option<_>>()?;
+    let [side, rows] = all[0].size;
+    let row = |y: usize| {
+        let of = move |im: &egui::ColorImage| im.pixels[y * side..(y + 1) * side].to_vec();
+        all.iter().flat_map(of)
+    };
+    let pixels = (0..rows).flat_map(row).collect();
+    Some(egui::ColorImage::new([side * HEADS.len(), rows], pixels))
+}
 
 fn hue(c: C) -> Option<(f32, f32)> {
     let [r, g, b, _] = c.to_array().map(f32::from);
@@ -134,15 +155,29 @@ fn layers(art: &[u8]) -> Option<egui::ColorImage> {
     out.source_size.y = out.size[1] as f32;
     Some(out)
 }
+/// The picture at half the size, each pixel the mean of the four it covers.
+fn halved(im: &egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = im.size.map(|side| side / 2);
+    let mean = |i: usize| {
+        let (x, y) = (i % w * 2, i / w * 2);
+        let four = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
+        let four = four.map(|(x, y)| im.pixels[y * im.size[0] + x].to_array());
+        let of = |k: usize| (four.iter().map(|c| u32::from(c[k])).sum::<u32>() / 4) as u8;
+        C::from_rgba_premultiplied(of(0), of(1), of(2), of(3))
+    };
+    egui::ColorImage::new([w, h], (0..w * h).map(mean).collect())
+}
 
 pub struct Poses {
     art: Vec<Option<TextureHandle>>,
+    heads: Option<[TextureHandle; 2]>,
     pending: Option<mpsc::Receiver<(usize, egui::ColorImage)>>,
 }
 impl Poses {
     pub fn new() -> Self {
         Self {
             art: vec![None; COUNT],
+            heads: None,
             pending: None,
         }
     }
@@ -155,8 +190,11 @@ impl Poses {
             let _ = std::thread::Builder::new()
                 .name("comic-poses".into())
                 .spawn(move || {
-                    for (i, art) in ART.iter().flatten().enumerate() {
-                        let Some(image) = layers(art) else { continue };
+                    let poses = ART.iter().flatten().map(|art| layers(art));
+                    // The heads come first: every page shows them.
+                    let all = std::iter::once(heads()).chain(poses);
+                    for (i, image) in all.enumerate() {
+                        let Some(image) = image else { continue };
                         if out.send((i, image)).is_err() {
                             return;
                         }
@@ -168,11 +206,17 @@ impl Poses {
             loop {
                 match rx.try_recv() {
                     Ok((i, image)) => {
-                        self.art[i] = Some(ctx.load_texture(
-                            "Comic pose",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                        let load = |image| {
+                            let options = egui::TextureOptions::LINEAR;
+                            ctx.load_texture("Comic pose", image, options)
+                        };
+                        match i.checked_sub(1) {
+                            Some(pose) => self.art[pose] = Some(load(image)),
+                            None => {
+                                let half = halved(&image);
+                                self.heads = Some([load(image), load(half)]);
+                            }
+                        }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -182,6 +226,16 @@ impl Poses {
                 }
             }
         }
+    }
+    /// The drawn heads, once they are decoded.
+    pub fn faces(&self, looks: [Look; 3]) -> Option<Tiles> {
+        let [large, half] = self.heads.as_ref()?;
+        Some(Tiles {
+            texture: large.id(),
+            half: Some(half.id()),
+            full: true,
+            looks,
+        })
     }
     pub fn ready(&self) -> usize {
         self.art.iter().flatten().count()

@@ -44,7 +44,7 @@ pub fn folder(ui: &mut Ui, f: &Folder, free: bool, why: &str, p: Paint) -> bool 
     display(g, glass, p);
     let inner = glass.shrink2(vec2(11., 7.));
     let line = |i: f32| rect(inner.left(), inner.top() + i * 18., inner.width(), 18.);
-    lit_text(g, line(0.), &f.path.to_uppercase(), 13.5, DISPLAY_INK, 1);
+    lit_written(g, line(0.), &f.path, 13.5, DISPLAY_INK, 1);
     lit_text(g, line(1.), &f.note.to_uppercase(), 13.5, AMBER, 1);
 
     let switch = Rect::from_min_max(
@@ -158,8 +158,8 @@ pub fn row(ui: &mut Ui, row: &Row, free: bool, p: Paint) -> bool {
     }
     let left = r.left() + 46.;
     let line = |y: f32| rect(left, r.top() + y, right - 8. - left, 18.);
-    lit_text(g, line(5.), &row.path, 14., DISPLAY_INK, 1);
-    lit_text(g, line(23.), &row.note, 12.5, DISPLAY_DIM, 1);
+    lit_written(g, line(5.), &row.path, 14., DISPLAY_INK, 1);
+    lit_written(g, line(23.), &row.note, 12.5, DISPLAY_DIM, 1);
     res.clicked() && free
 }
 

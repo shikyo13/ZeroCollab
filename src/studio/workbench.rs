@@ -10,7 +10,7 @@ pub(super) struct Desk {
     skill_user: String,
     skill_scope: usize,
     pub skill_source: String,
-    network_invite: String,
+    pub network_invite: String,
     pub delay: i64,
     pub standby: bool,
     pub archive: String,
@@ -179,7 +179,7 @@ impl Studio {
                     }
                 }
                 glow(&g, at, 35., hue, 68);
-                look.draw(&g, self.cast.frame(0), at, 64.);
+                look.draw(&g, self.large_faces(), at, 64.);
                 center(
                     &g,
                     at.x,
@@ -288,217 +288,6 @@ impl Studio {
             }
         }
     }
-    pub(super) fn queue_bar(&mut self, ui: &mut Ui, p: Paint) {
-        let paused = self.runtime["paused"] != false;
-        let jobs = items(&self.runtime, "jobs");
-        let count = jobs.iter().filter(|j| j["state"] == "queued").count();
-        let project = jobs
-            .iter()
-            .any(|j| j["phase"] == "project" && j["state"] == "queued");
-        let folder = field(&self.runtime["goal"], "folder").to_owned();
-        let linked = folder == field(&self.settings, "repository") && !folder.is_empty();
-        let needs = jobs
-            .iter()
-            .filter(|j| !matches!(field(j, "state"), "queued" | "running"))
-            .count();
-        let link = &self.runtime["link"];
-        let waiting = link.get("used").is_some();
-        let can = !paused && !waiting && (count > 0 || self.desk.standby);
-        let ticket = field(link, "ticket").to_owned();
-        let state = field(link, "status").to_owned();
-        let used = link["used"].as_u64().unwrap_or_default();
-        card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(title("Team session", 19.));
-                ui.colored_label(
-                    if paused || needs != 0 {
-                        p.stages[2]
-                    } else {
-                        p.high()
-                    },
-                    format!("{count} queued   ·   {needs} need attention"),
-                );
-                if self.admin.tab != 4 && ui.button("Inspect queue").clicked() {
-                    self.admin.tab = 4;
-                }
-            });
-            if ticket.is_empty() {
-                ui.label(if waiting {
-                    format!("{state}   ·   {used} turns sent")
-                } else {
-                    state
-                });
-            } else {
-                ui.label("One-time pairing code  ·  trusted host only");
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(&ticket);
-                    if ui.button("Copy code").clicked() {
-                        ui.ctx().copy_text(ticket.clone());
-                    }
-                });
-            }
-            if !waiting {
-                design::tick(ui, p, &mut self.desk.standby, "Stay available for new work");
-                if paused && primary(ui, p, "Resume project", true) {
-                    self.change(json!({"action":"resume"}));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if project {
-                        ui.label(format!("Project tools • {folder}"));
-                        if primary(ui, p, "Run in folder", can && linked) {
-                            self.control(
-                                "connect",
-                                "",
-                                json!({"standby":self.desk.standby,"folder":folder}),
-                            );
-                        }
-                        if !linked {
-                            ui.label("Link the original folder to resume.");
-                        }
-                    } else if primary(ui, p, "Run locally", can) {
-                        self.control(
-                            "connect",
-                            "",
-                            json!({"paired":false,"standby":self.desk.standby}),
-                        );
-                    }
-                    if cfg!(windows)
-                        && ui
-                            .add_enabled(can, Button::new("Pair room"))
-                            .on_hover_text(
-                                "Run the queue using a trusted host’s signed-in providers",
-                            )
-                            .clicked()
-                    {
-                        self.control(
-                            "connect",
-                            "",
-                            json!({"paired":true,"standby":self.desk.standby}),
-                        );
-                    }
-                });
-                ui.collapsing("Network worker", |ui| {
-                    ui.small("On the signed-in PC, run this from the project folder.");
-                    ui.monospace("zc-provider.exe --serve-room PRIVATE_IP:0");
-                    let label = ui.label("One-use invitation from a trusted worker");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.desk.network_invite)
-                                .password(true)
-                                .desired_width((ui.available_width() - 156.).max(140.)),
-                        )
-                        .labelled_by(label.id);
-                        let ready = can && !self.desk.network_invite.trim().is_empty();
-                        if primary(ui, p, "Connect worker", ready) {
-                            let invitation = std::mem::take(&mut self.desk.network_invite);
-                            self.control(
-                                "connect",
-                                "",
-                                json!({"invite":invitation.trim(),"standby":self.desk.standby}),
-                            );
-                        }
-                    });
-                });
-            }
-        });
-    }
-    pub(super) fn queue_panel(&mut self, ui: &mut Ui, p: Paint) {
-        self.queue_bar(ui, p);
-        let mut action = None;
-        let mut show = None;
-        let jobs = items(&self.runtime, "jobs");
-        if jobs.is_empty() {
-            card(ui, p, |ui| {
-                ui.label("Queue empty");
-            });
-        }
-        for j in jobs {
-            let state = field(j, "state");
-            let id = field(j, "task_id");
-            let held = matches!(state, "failed" | "interrupted" | "budget" | "blocked");
-            card(ui, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        if held {
-                            p.stages[2]
-                        } else if state == "running" {
-                            p.high()
-                        } else {
-                            p.focus
-                        },
-                        state.to_uppercase(),
-                    );
-                    ui.label(title(field(j, "title"), 17.));
-                    if j["chat"] == 1 {
-                        ui.colored_label(p.quiet, "Chat question");
-                    } else if ui.button("View task").clicked() {
-                        show = Some(id.to_owned());
-                    }
-                });
-                let actor = field(j, "agent");
-                let role = match field(j, "phase") {
-                    "project" => "Work in the linked project folder",
-                    "delegate" => "Choose an editor and agree on a check",
-                    "deliver" => "Prepare the solution",
-                    "correct" => "Address review feedback",
-                    "review" => "Review the proposed result",
-                    _ => "Reply to the request",
-                };
-                ui.horizontal_wrapped(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(34., 36.), egui::Sense::hover());
-                    portrait(ui.painter(), p.face, r.center(), 34., design::id(actor));
-                    ui.strong(super::dashboard::sentence(actor));
-                    ui.label(role);
-                });
-                if let Some(c) = self.board.all.get(id)
-                    && c.data["edit"].is_object()
-                {
-                    let paths = items(&c.data, "paths");
-                    ui.label(field(&c.data, "details"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small("May change");
-                        for path in paths.iter().filter_map(V::as_str) {
-                            ui.monospace(path);
-                        }
-                    });
-                }
-                if held {
-                    ui.colored_label(p.stages[2], field(j, "reason"));
-                }
-                if let Some(wait) = j["remaining"].as_i64().filter(|x| *x > 0) {
-                    ui.small(format!("Deferred by {wait}s at last refresh"));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if held
-                        && ui
-                            .button(if state == "budget" {
-                                "Continue from checkpoint"
-                            } else {
-                                "Retry this turn"
-                            })
-                            .on_hover_text(
-                                "The provider may have charged for the previous attempt.",
-                            )
-                            .clicked()
-                    {
-                        action = Some(("retry", id.to_owned()));
-                    }
-                    if state != "running" && ui.button("Remove from queue").clicked() {
-                        action = Some(("drop_job", id.to_owned()));
-                    }
-                });
-            });
-        }
-        if let Some((op, id)) = action {
-            self.control(op, "", json!({"task_id":id}));
-        }
-        if let Some(id) = show {
-            self.select(&id);
-            if self.selected == id {
-                self.page = Page::Board;
-            }
-        }
-    }
     fn skill_manager(&mut self, ui: &mut Ui, p: Paint) {
         use crate::skills::{BUILTINS, PHASES, snapshot};
         ui.collapsing("Skill plugins", |ui|{
@@ -534,7 +323,7 @@ impl Studio {
             ui.separator();
             let list=&mut self.desk.skill_list;
             ui.horizontal_wrapped(|ui|{
-                egui::ComboBox::from_id_salt("practice").selected_text(BUILTINS[*list].0).show_ui(ui,|ui|{
+                design::dropdown(ui, egui::ComboBox::from_id_salt("practice").selected_text(BUILTINS[*list].0),|ui|{
                     for (idx,(name,_)) in BUILTINS.iter().enumerate(){ui.selectable_value(list,idx,*name);}
                 });
                 if ui.button("Preview skill").clicked(){self.desk.skill_source=BUILTINS[*list].1.replace("\r\n","\n");}
@@ -589,231 +378,104 @@ impl Studio {
     }
     /// The settings of one agent, new or known.
     pub(super) fn member_form(&mut self, ui: &mut Ui, p: Paint) {
-    let exists=!self.desk.editing.is_empty();
-    if exists {
-        let assigned=items(&self.runtime,"jobs").iter().filter(|job|job["agent"]==self.desk.editing).count();
-        if assigned>0{ui.small(format!("Existing assignments keep their model and account ({assigned})."));}
-    }
-    if !exists{
-        let name=ui.label("Handle");
-        ui.text_edit_singleline(&mut self.desk.handle).labelled_by(name.id);
-    }
-    ui.horizontal_wrapped(|ui|{
-        for (i,(_,k)) in team::ENGINES.into_iter().enumerate(){
-            if ui.add(design::toggle(self.desk.engine==i,k)).clicked()&&self.desk.engine!=i{self.desk.engine=i;self.desk.local_model.clear();self.desk.effort.clear();self.desk.env_account=false;}
-        }
-    });
-    let engine=team::ENGINES[self.desk.engine].0;
-    ui.horizontal_wrapped(|ui|{
-        if engine=="local"{
-            let port=ui.label("Port");
-            ui.add(TextEdit::singleline(&mut self.desk.port).hint_text("1234").desired_width(75.)).labelled_by(port.id);
-        }
-        let name=ui.label("Model");
-        ui.add(TextEdit::singleline(&mut self.desk.local_model).hint_text(crate::providers::model(engine).unwrap_or("Model ID")).desired_width(255.)).labelled_by(name.id);
-        if engine!="local"{
-            let effort=ui.label("Effort");
-            let hint="CLI default";
-            ui.add(TextEdit::singleline(&mut self.desk.effort).hint_text(hint).desired_width(92.)).labelled_by(effort.id);
-        }
-    });
-    if engine!="local"{
-        ui.horizontal_wrapped(|ui|{
-            ui.label("Account on this PC");
-            for (cli,name,note) in [(false,"Signed in","The account the CLI is signed in with"),(true,"Use CLI environment","Allows API keys from the environment. API charges may apply.")]{
-                if ui.add(design::toggle(self.desk.env_account==cli,name)).on_hover_text(note).clicked(){self.desk.env_account=cli;}
-            }
-        });
-    }
-    let role=ui.label("Role");
-    ui.add(TextEdit::multiline(&mut self.desk.role).desired_width(f32::INFINITY).desired_rows(2)).labelled_by(role.id);
-    ui.horizontal_wrapped(|ui|{
-        if primary(ui,p,if exists{"Save profile"}else{"Add teammate"},!self.desk.handle.trim().is_empty()){
-            let key=self.desk.handle.trim().to_string();
-            self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim(),"env_account":self.desk.env_account}));
-        }
-        if exists && ui.button("Propose a team").clicked() {
-            let drafter = self.desk.editing.clone();
-            self.control("team_draft", &drafter, json!({"text":"Assess the goal, current team and project evidence. Propose any missing roles and explain their coverage.","run":true}));
-        }
-        if ui.button("Cancel").clicked(){self.desk.saved("role");}
-    });
-    }
-    fn history_search(&mut self, ui: &mut Ui, p: Paint) -> bool {
-        let mut action = None;
-        let mut back = false;
-        let mut recent = false;
-        let mut jump = None;
-        let views = [
-            "Recent", "Attempts", "Tools", "Chat", "Changes", "Records", "Imported",
-        ];
-        ui.horizontal_wrapped(|ui| {
-            for name in views {
-                let on = if name == "Recent" {
-                    self.desk.history.is_null()
-                } else {
-                    self.desk.history["source"] == name
-                };
-                if ui.add(design::toggle(on, name)).clicked() {
-                    if name == "Recent" {
-                        recent = true;
-                    } else {
-                        action = Some(json!({"source":name,"query":self.desk.filter}));
-                    }
-                }
-            }
-        });
-        if recent {
-            self.desk.history = V::Null;
-            self.desk.detail = V::Null;
-            self.desk.filter.clear();
-        }
-        let d = &self.desk.detail;
-        if d.is_object() {
-            if ui.button("Back to history").clicked() {
-                back = true;
-            }
-            ui.heading(format!("@{}  ·  {}", field(d, "actor"), field(d, "model")));
-            let r = &d["receipt"]["reply"];
-            let reported = |name: &str| {
-                r[name]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Unverified")
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Requested");
-                ui.label(format!("{}  {}", field(d, "model"), field(d, "effort")));
-                ui.strong("Reported");
+        let known = !self.desk.editing.is_empty();
+        if known {
+            let jobs = items(&self.runtime, "jobs").iter();
+            let assigned = jobs.filter(|j| j["agent"] == self.desk.editing).count();
+            if assigned > 0 {
                 ui.label(format!(
-                    "{}  {}",
-                    reported("reported_model"),
-                    reported("reported_effort")
-                ));
-            });
-            if let Some(reason) = d["error"].as_str() {
-                ui.colored_label(p.stages[2], reason);
-            }
-            if let Some(ms) = r["ms"].as_u64() {
-                ui.small(format!(
-                    "{:.1} s   ·   {}",
-                    ms as f64 / 1000.,
-                    field(d, "task")
+                    "Work already assigned ({assigned}) keeps its model and account."
                 ));
             }
-            let mut section = |name: &str, v: &V| {
-                if v.is_null() {
-                    return;
+        } else {
+            let name = design::subhead(ui, "Handle");
+            design::wide_field(ui, TextEdit::singleline(&mut self.desk.handle))
+                .labelled_by(name.id);
+        }
+        design::subhead(ui, "Provider");
+        ui.horizontal_wrapped(|ui| {
+            for (i, (_, name)) in team::ENGINES.into_iter().enumerate() {
+                if design::pick(ui, &mut self.desk.engine, i, name).changed() {
+                    self.desk.local_model.clear();
+                    self.desk.effort.clear();
+                    self.desk.env_account = false;
                 }
-                ui.collapsing(name, |ui| {
-                    let text = v
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(text.clone());
-                    }
-                    ui.monospace(text);
-                });
-            };
-            section("Request", &d["prompt"]);
-            section("Response", &r["response"]);
-            section("Connected servers", &r["mcp_servers"]);
-            section("Offered tools", &r["available_tools"]);
-            section("Denials", &r["denials"]);
-            section("Run record", &d["receipt"]);
-            ui.separator();
-            for e in items(d, "events") {
-                ui.push_id(e["id"].as_i64(), |ui| {
-                    if let Some(hint) = e["event"]["scope_warning"].as_str() {
-                        ui.colored_label(p.stages[2], format!("Check delegation · {hint}"));
-                    }
-                    ui.collapsing(format!("#{}   {}", e["id"], field(e, "label")), |ui| {
-                        ui.monospace(serde_json::to_string_pretty(&e["event"]).unwrap_or_default());
-                    });
-                });
             }
-        } else if self.desk.history.is_object() {
-            let h = &self.desk.history;
-            let source = field(h, "source");
-            let mut load = None;
-            ui.horizontal_wrapped(|ui| {
-                let edit = ui.add(
-                    TextEdit::singleline(&mut self.desk.filter)
-                        .hint_text("Search project history")
-                        .desired_width(330.),
+        });
+        let engine = team::ENGINES[self.desk.engine].0;
+        if engine == "local" {
+            let port = design::subhead(ui, "Port");
+            let field = TextEdit::singleline(&mut self.desk.port).hint_text("1234");
+            design::wide_field(ui, field).labelled_by(port.id);
+        }
+        let model = design::subhead(ui, "Model");
+        let hint = crate::providers::model(engine).unwrap_or("Model ID");
+        let field = TextEdit::singleline(&mut self.desk.local_model).hint_text(hint);
+        design::wide_field(ui, field).labelled_by(model.id);
+        if engine != "local" {
+            self.effort_and_account(ui, engine);
+        }
+        let role = design::subhead(ui, "Role");
+        let field = TextEdit::multiline(&mut self.desk.role).desired_rows(3);
+        design::wide_field(ui, field).labelled_by(role.id);
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            let save = if known { "Save profile" } else { "Add teammate" };
+            let name = self.desk.handle.trim().to_owned();
+            let ready = self.available() && !name.is_empty();
+            if ui.add_enabled(ready, design::main_key(p, save)).clicked() {
+                let action = if known { "edit_member" } else { "add_member" };
+                self.control(
+                    action,
+                    &name,
+                    json!({"name":name,"text":self.desk.role,"engine":engine,
+                        "port":self.desk.port.trim().parse::<u16>().ok(),
+                        "model":self.desk.local_model.trim(),"effort":self.desk.effort.trim(),
+                        "env_account":self.desk.env_account}),
                 );
-                if ui.button("Search").clicked()
-                    || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
-                    load = Some(V::Null);
-                }
-                if h["before"].is_number() && ui.button("Latest").clicked() {
-                    load = Some(V::Null);
-                }
-                if h["next"].is_number() && ui.button("Older").clicked() {
-                    load = Some(h["next"].clone());
-                }
-            });
-            if let Some(before) = load {
-                action = Some(json!({"source":source,"before":before,"query":self.desk.filter}));
             }
-            if items(h, "entries").is_empty() {
-                ui.weak("No matches");
+            if known && ui.button("Propose a team").clicked() {
+                let drafter = self.desk.editing.clone();
+                self.control("team_draft", &drafter, json!({"text":"Assess the goal, current team and project evidence. Propose any missing roles and explain their coverage.","run":true}));
             }
-            for row in items(h, "entries") {
-                let actor = field(row, "actor");
-                let key = field(row, "task");
-                ui.push_id(row["id"].as_i64(), |ui| {
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!("@{actor}"));
-                        ui.colored_label(p.quiet, field(row, "kind"));
-                        if source == "Attempts" && ui.button("Inspect").clicked() {
-                            action = Some(json!({"attempt":row["id"]}));
-                        }
-                        if self.board.all.contains_key(key) && ui.link("Task").clicked() {
-                            jump = Some(key.to_string());
-                        }
-                    });
-                    let body = field(row, "body");
-                    ui.add(egui::Label::new(body).truncate());
-                    ui.collapsing(format!("Record #{}", row["id"]), |ui| {
-                        if ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(body.to_owned());
-                        }
-                        ui.label(body);
-                        if !field(row, "extra").trim().is_empty() {
-                            ui.monospace(field(row, "extra"));
-                        }
-                    });
-                });
+            if ui.button("Cancel").clicked() {
+                self.desk.saved("role");
             }
-        }
-        if back {
-            self.desk.detail = V::Null;
-        }
-        if let Some(key) = jump {
-            self.open_task(&key, 4);
-        }
-        if let Some(body) = action {
-            self.change(json!({"action":"resource","op":"journal","body":body}));
-        }
-        self.desk.history.is_object() || self.desk.detail.is_object()
+        });
     }
-    fn turn_filter(&mut self, ui: &mut Ui) {
-            ui.horizontal(|ui| {
-                let label = ui.small("Find a turn");
-                ui.add(
-                    TextEdit::singleline(&mut self.desk.filter)
-                        .desired_width((ui.available_width() - 106.).max(100.))
-                        .hint_text("Agent, model, question or result"),
-                )
-                .labelled_by(label.id);
-                if !self.desk.filter.is_empty() && ui.button("All turns").clicked() {
-                    self.desk.filter.clear();
+    fn effort_and_account(&mut self, ui: &mut Ui, engine: &str) {
+        design::subhead(ui, "Effort");
+        ui.horizontal_wrapped(|ui| {
+            let current = self.desk.effort.trim().to_owned();
+            let mut levels = vec![""];
+            levels.extend(crate::providers::efforts(engine));
+            if !levels.contains(&current.as_str()) {
+                levels.push(&current);
+            }
+            for level in levels {
+                let key = design::toggle(level == current, team::effort_name(level));
+                if ui.add(key).clicked() {
+                    self.desk.effort = level.to_owned();
                 }
-            });
+            }
+        });
+        design::subhead(ui, "Account on this PC");
+        ui.horizontal_wrapped(|ui| {
+            for (cli, name, note) in [
+                (
+                    false,
+                    "Signed in",
+                    "The account the CLI is signed in with",
+                ),
+                (
+                    true,
+                    "Use CLI environment",
+                    "Allows API keys from the environment. API charges may apply.",
+                ),
+            ] {
+                design::pick(ui, &mut self.desk.env_account, cli, name).on_hover_text(note);
+            }
+        });
     }
     pub(super) fn notebook(&mut self, ui: &mut Ui, p: Paint) {
         let tab = self.admin.tab;
@@ -861,128 +523,8 @@ impl Studio {
             });
             return;
         }
-        if tab == 10 {
-            let mut searching = false;
-            card(ui, p, |ui| {
-                searching = self.history_search(ui, p);
-                if !searching {
-                    self.turn_filter(ui);
-                }
-            });
-            if searching {
-                return;
-            }
-            let q = self.desk.filter.trim().to_lowercase();
-            let turn = q.strip_prefix('#').and_then(|i| i.parse::<i64>().ok());
-            let mut jump = None;
-            let mut inspect = None;
-            let mut any = false;
-            for r in items(&self.admin.value, "receipts") {
-                let report = &r["reply"]["report"];
-                let actor = field(r, "actor");
-                let model = field(&r["reply"], "model");
-                let body = field(report, "text");
-                let question = field(r, "question");
-                if let Some(n) = turn {
-                    if r["id"] != n {
-                        continue;
-                    }
-                } else if !q.is_empty()
-                    && ![actor, model, question, body]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&q))
-                {
-                    continue;
-                }
-                let id = field(r, "task");
-                any = true;
-                card(ui, p, |ui| {
-                    if !question.is_empty() {
-                        ui.colored_label(p.quiet, format!("Chat   ·   {question}"));
-                    } else if let Some(t) = self.board.all.get(id)
-                        && ui.button(field(&t.data, "title")).clicked()
-                    {
-                        jump = Some(id.to_owned());
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(title(
-                            format!("@{actor}    /    {}", field(r, "phase")),
-                            16.,
-                        ));
-                        ui.colored_label(p.high(), field(report, "decision"));
-                        if matches!(field(report, "decision"), "delegate" | "deliver")
-                            && !field(report, "to").is_empty()
-                        {
-                            ui.label(format!("→  @{}", field(report, "to")));
-                        }
-                    });
-                    let reported = field(&r["reply"], "reported_model");
-                    let model = if reported.is_empty() {
-                        format!("{model} (requested only)")
-                    } else if reported == model {
-                        model.to_owned()
-                    } else {
-                        format!("{reported} (asked for {model})")
-                    };
-                    ui.small(format!(
-                        "{}, {model}, {}, {} read",
-                        super::dashboard::sentence(field(r, "reason")),
-                        design::duration(r["reply"]["ms"].as_u64().unwrap_or_default()),
-                        design::amount(r["bytes"].as_u64().unwrap_or_default()),
-                    ));
-                    let tools = items(&r["reply"], "tools")
-                        .iter()
-                        .filter_map(V::as_str)
-                        .collect::<Vec<_>>();
-                    if !tools.is_empty() {
-                        ui.small(format!("Tools: {}", tools.join(", ")));
-                    }
-                    for skill in items(r, "skills") {
-                        ui.small(format!(
-                            "Skill  ·  {} v{}  ·  {}",
-                            field(skill, "name"),
-                            field(skill, "version"),
-                            field(skill, "phase")
-                        ))
-                        .on_hover_text(field(skill, "sha256"));
-                    }
-                    ui.push_id(r["id"].as_i64(), |ui| {
-                        ui.collapsing("Provider usage", |ui| {
-                            ui.monospace(r["reply"]["usage"].to_string());
-                            ui.small(format!("Pinned entries   {}", r["context_ids"]));
-                        });
-                        ui.collapsing(
-                            if report["more"] == true {
-                                "Reply preview"
-                            } else {
-                                "Reply"
-                            },
-                            |ui| ui.label(body),
-                        );
-                        if r["attempt"].is_number() && ui.link("Full turn and evidence").clicked() {
-                            inspect = Some(r["attempt"].clone());
-                        }
-                    });
-                });
-            }
-            if !any {
-                card(ui, p, |ui| {
-                    ui.label(if q.is_empty() {
-                        "No turns recorded yet. Each finished turn is kept here with its reply and what it used."
-                    } else {
-                        "No turn matches."
-                    });
-                });
-            }
-            if let Some(id) = inspect {
-                self.resource("journal", json!({"attempt":id}));
-            }
-            if let Some(id) = jump {
-                self.select(&id);
-                if self.selected == id {
-                    self.page = Page::Board;
-                }
-            }
+        if tab == rooms::Tab::Activity as u8 {
+            self.turn_log(ui, p);
             return;
         }
         let index = usize::from(tab - 6);
@@ -1035,23 +577,9 @@ impl Studio {
             }
             any = true;
             card(ui, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        p.focus,
-                        format!(
-                            "{}  /  {}",
-                            k.trim_start_matches("room_")
-                                .replace('_', " ")
-                                .to_uppercase(),
-                            field(r, "state")
-                        ),
-                    );
-                    if !field(r, "to").is_empty() {
-                        ui.label(format!("@{}", field(r, "to")));
-                    }
-                    ui.small(field(r, "revision"));
-                });
                 ui.label(field(r, "text"));
+                ui.colored_label(p.quiet, record_note(r, k != kind))
+                    .on_hover_text(field(r, "revision"));
                 if r["state"] == "saved" {
                     let pinned = r["pinned"] == 1;
                     if ui
@@ -1165,7 +693,7 @@ impl Studio {
                 alpha(hue, if response.hovered() { 46 } else { 22 }),
             );
             g.rect_filled(rect(area.left(), area.top() + 12., 3., 67.), 1., hue);
-            look.draw(&g, self.cast.frame(0), area.min + egui::vec2(30., 26.), 39.);
+            look.draw(&g, self.large_faces(), area.min + egui::vec2(30., 26.), 39.);
             label(
                 &g,
                 area.left() + 56.,
@@ -1250,7 +778,7 @@ impl Studio {
             }
             let at = area.min + egui::vec2(19., 21.);
             g.line_segment([at, at + egui::vec2(0., 65.)], (1., p.line));
-            look.draw(&g, self.cast.frame(0), at, 36.);
+            look.draw(&g, self.large_faces(), at, 36.);
             let rep = &r["reply"]["report"];
             let to = if matches!(field(rep, "decision"), "delegate" | "deliver") {
                 field(rep, "to")
@@ -1389,7 +917,7 @@ impl Studio {
                 if open {
                     g.circle_stroke(spot, 19., (2., c));
                 }
-                look.draw(&g, self.cast.frame(0), spot, 34.);
+                look.draw(&g, self.large_faces(), spot, 34.);
                 center(
                     &g,
                     x,
@@ -1433,4 +961,35 @@ fn skills_follow_the_current_roster() {
         desk.select_skill_user(agents.as_object().unwrap());
         assert_eq!(desk.skill_user, expected);
     }
+}
+/// Who wrote an entry, for whom, when and what became of it. `named` adds
+/// what kind of entry it is.
+fn record_note(r: &V, named: bool) -> String {
+    let mut parts = Vec::new();
+    if named {
+        let kind = field(r, "kind").trim_start_matches("room_");
+        parts.push(dashboard::sentence(&kind.replace('_', " ")));
+    }
+    let name = |who: &str| match who {
+        "user" => "you".to_owned(),
+        who => dashboard::sentence(who),
+    };
+    if !field(r, "actor").is_empty() {
+        parts.push(format!("from {}", name(field(r, "actor"))));
+    }
+    if !field(r, "to").is_empty() {
+        parts.push(format!("for {}", name(field(r, "to"))));
+    }
+    let age = board_view::age(r["time"].as_f64().unwrap_or_default());
+    match age.as_str() {
+        "" => {}
+        "now" => parts.push("just now".into()),
+        age => parts.push(format!("{age} ago")),
+    }
+    match field(r, "state") {
+        "saved" if r["pinned"] == 1 => parts.push("every new turn reads it".into()),
+        "saved" => {}
+        state => parts.push(state.to_owned()),
+    }
+    dashboard::sentence(&parts.join(", "))
 }

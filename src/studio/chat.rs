@@ -319,10 +319,12 @@ impl Studio {
                     .map(|s| field(s, "title"))
                     .unwrap_or("Choose a chat");
                 ui.add_enabled_ui(ready && (native || self.message.is_empty()), |ui| {
-                    egui::ComboBox::from_id_salt("channel")
-                        .selected_text(title)
-                        .width(180.)
-                        .show_ui(ui, |ui| {
+                    design::dropdown(
+                        ui,
+                        egui::ComboBox::from_id_salt("channel")
+                            .selected_text(title)
+                            .width(180.),
+                        |ui| {
                             for row in sessions {
                                 let id = field(row, "id");
                                 let label = field(row, "title");
@@ -337,7 +339,8 @@ impl Studio {
                                     chosen = Some(id.to_owned());
                                 }
                             }
-                        });
+                        },
+                    );
                 });
             }
             if native && editing == 0 {
@@ -469,11 +472,10 @@ impl Studio {
         let editing = self.desk.chat_editor;
         if editing != 0 && self.native {
             let can = self.available();
-            ui.horizontal_wrapped(|ui| {
+            design::row(ui, |ui| {
                 let cap = ui.label("Chat name");
-                let edit = ui
-                    .add(TextEdit::singleline(&mut self.desk.channel).desired_width(240.))
-                    .labelled_by(cap.id);
+                let field = TextEdit::singleline(&mut self.desk.channel);
+                let edit = design::row_field(ui, 240., field).labelled_by(cap.id);
                 let save = can && !self.desk.channel.trim().is_empty();
                 if ui
                     .add_enabled(
@@ -506,12 +508,9 @@ impl Studio {
     }
     fn find_in_chat(&mut self, ui: &mut egui::Ui, show_search: bool) {
         if self.find_chat || !self.chat_query.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                let search = ui.add(
-                    TextEdit::singleline(&mut self.chat_query)
-                        .desired_width(240.)
-                        .hint_text("Sender or message"),
-                );
+            design::row(ui, |ui| {
+                let field = TextEdit::singleline(&mut self.chat_query);
+                let search = design::row_field(ui, 240., field.hint_text("Sender or message"));
                 if show_search {
                     search.request_focus();
                 }
@@ -1110,14 +1109,11 @@ impl Studio {
             ui.strong(field(panel, "votes")).on_hover_text(
                 "Recorded votes. Check the evidence and any unresolved objections before deciding.",
             );
-            ui.horizontal_wrapped(|ui| {
+            design::row(ui, |ui| {
                 let cap = ui.label("Your decision");
-                ui.add(
-                    TextEdit::singleline(&mut self.desk.verdict)
-                        .desired_width(360.)
-                        .hint_text("Explain what you chose and why"),
-                )
-                .labelled_by(cap.id);
+                let field = TextEdit::singleline(&mut self.desk.verdict)
+                    .hint_text("Explain what you chose and why");
+                design::row_field(ui, 360., field).labelled_by(cap.id);
                 if ui
                     .add_enabled(
                         available && !self.desk.verdict.trim().is_empty(),

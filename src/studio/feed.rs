@@ -204,9 +204,11 @@ impl Studio {
                 } else {
                     format!("@{}", self.focus)
                 };
-                egui::ComboBox::from_id_salt("live-members")
-                    .selected_text(current)
-                    .show_ui(ui, list);
+                design::dropdown(
+                    ui,
+                    egui::ComboBox::from_id_salt("live-members").selected_text(current),
+                    list,
+                );
             } else {
                 list(ui);
             }

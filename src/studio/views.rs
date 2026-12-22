@@ -51,13 +51,14 @@ impl Views {
     }
     fn pickers(&mut self, ui: &mut Ui) -> bool {
         let mut repaint = false;
-        egui::ComboBox::from_id_salt("owners")
-            .selected_text(match self.owner.as_str() {
+        design::dropdown(
+            ui,
+            egui::ComboBox::from_id_salt("owners").selected_text(match self.owner.as_str() {
                 "" => "Everyone",
                 "*" => "Unassigned",
                 s => s,
-            })
-            .show_ui(ui, |ui| {
+            }),
+            |ui| {
                 repaint |= ui
                     .selectable_value(&mut self.owner, String::new(), "Everyone")
                     .changed();
@@ -67,22 +68,25 @@ impl Views {
                 for k in &self.owners {
                     repaint |= ui.selectable_value(&mut self.owner, k.clone(), k).changed();
                 }
-            });
+            },
+        );
         if !self.areas.is_empty() || !self.area.is_empty() {
-            egui::ComboBox::from_id_salt("areas")
-                .selected_text(if self.area.is_empty() {
+            design::dropdown(
+                ui,
+                egui::ComboBox::from_id_salt("areas").selected_text(if self.area.is_empty() {
                     "All tags"
                 } else {
                     &self.area
-                })
-                .show_ui(ui, |ui| {
+                }),
+                |ui| {
                     repaint |= ui
                         .selectable_value(&mut self.area, String::new(), "All tags")
                         .changed();
                     for k in &self.areas {
                         repaint |= ui.selectable_value(&mut self.area, k.clone(), k).changed();
                     }
-                });
+                },
+            );
         }
         repaint
     }
@@ -165,13 +169,15 @@ impl Views {
             }
             ui.separator();
             let sorts = ["Priority", "Recent", "Oldest", "Title"];
-            egui::ComboBox::from_id_salt("sort")
-                .selected_text(sorts[self.sort])
-                .show_ui(ui, |ui| {
+            design::dropdown(
+                ui,
+                egui::ComboBox::from_id_salt("sort").selected_text(sorts[self.sort]),
+                |ui| {
                     for (n, k) in sorts.iter().enumerate() {
                         repaint |= ui.selectable_value(&mut self.sort, n, *k).changed();
                     }
-                });
+                },
+            );
             repaint |= self.pickers(ui);
             repaint |= design::tick(ui, p, &mut self.show_done, "Include done").changed();
         });

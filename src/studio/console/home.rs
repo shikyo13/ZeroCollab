@@ -155,6 +155,7 @@ fn display_row(
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
     job.wrap.max_rows = ((r.height() / LOG_LINE) as usize).max(1);
+    job.wrap.break_anywhere = job.wrap.max_rows == 1;
     let line = g.layout_job(job);
     g.galley(
         pos2(r.left(), r.center().y - line.size().y / 2.),

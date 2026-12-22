@@ -105,6 +105,8 @@ pub struct Grid {
     pub shortest: f32,
     pub tallest: f32,
 }
+/// Width of the form that sets up an agent.
+const FORM: f32 = 500.;
 /// Most agents side by side.
 const COLUMNS: usize = 4;
 /// Teams larger than this get a field to search them.
@@ -297,16 +299,12 @@ impl Studio {
         } else {
             format!("Set up {}", sentence(name))
         };
-        let mut open = true;
-        egui::Window::new(title)
-            .id(egui::Id::new("member-form"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| self.member_form(ui, p));
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        design::dialog(ctx, p, &title, FORM, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 130.).max(96.))
+                .show(ui, |ui| self.member_form(ui, p));
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.desk.saved("role");
         }
     }

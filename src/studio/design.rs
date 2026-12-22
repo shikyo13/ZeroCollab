@@ -45,29 +45,38 @@ impl Paint {
 #[derive(Clone, Copy)]
 pub struct Tiles {
     pub texture: egui::TextureId,
+    /// The same picture at half the size, which small faces are drawn from:
+    /// the renderer skips pixels when it shrinks a picture further than that.
+    pub half: Option<egui::TextureId>,
     pub full: bool,
     pub looks: [super::crew::Look; 3],
 }
+/// Pixels a face may cover while it is drawn from the smaller picture.
+const HALF_FACE: f32 = 50.;
 impl Tiles {
     pub fn draw(self, g: &Painter, at: Pos2, size: f32, look: super::crew::Look) {
         let d = Rect::from_center_size(at, Vec2::splat(size));
         if !d.intersects(g.clip_rect()) {
             return;
         }
+        let texture = match self.half {
+            Some(half) if size * g.pixels_per_point() <= HALF_FACE => half,
+            _ => self.texture,
+        };
         let shape = look.shape() as f32;
         let h = if self.full { 1. / 3. } else { 2. / 3. };
         if let Some(hue) = look.pigment() {
             let w = if self.full { 1. / 3. } else { 1. / 6. };
             let v = 2. / 3.;
-            g.image(self.texture, d, rect(shape * w, h, w, 1. / 3.), C::WHITE);
+            g.image(texture, d, rect(shape * w, h, w, 1. / 3.), C::WHITE);
             g.image(
-                self.texture,
+                texture,
                 d,
                 rect(shape * w + if self.full { 0. } else { 0.5 }, v, w, 1. / 3.),
                 hue,
             );
         } else {
-            g.image(self.texture, d, rect(shape / 3., 0., 1. / 3., h), C::WHITE);
+            g.image(texture, d, rect(shape / 3., 0., 1. / 3., h), C::WHITE);
         }
     }
 }
@@ -232,6 +241,7 @@ impl Cast {
     pub fn icon(&self) -> Option<Tiles> {
         Some(Tiles {
             texture: self.small.as_ref()?.id(),
+            half: None,
             full: true,
             looks: self.looks,
         })
@@ -240,6 +250,7 @@ impl Cast {
         let i = if n < self.frames.len() { n } else { 0 };
         Some(Tiles {
             texture: self.frames.get(i)?.id(),
+            half: None,
             full: i == 0,
             looks: self.looks,
         })
@@ -760,6 +771,60 @@ pub fn module(ui: &mut Ui, p: Paint) -> Ui {
         super::Style::Console => super::console::inset(ui, p),
     }
 }
+/// The name of a field or a fact, above it.
+pub fn subhead(ui: &mut Ui, name: &str) -> egui::Response {
+    // Nearer to what it names than to what is above.
+    ui.add_space(4.);
+    ui.label(title(name, 14.5))
+}
+/// A dialog in the middle of the window, with its name at the top.
+pub fn dialog(
+    ctx: &egui::Context,
+    p: Paint,
+    name: &str,
+    width: f32,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let window = ctx.content_rect();
+    let width = width.min(window.width() - 40.);
+    // The page steps back while the dialog is open.
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        window,
+        0.,
+        C::from_black_alpha(110),
+    );
+    egui::Window::new(name)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .default_size(vec2(width, window.height() - 60.))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            section(ui, p, name, "");
+            ui.add_space(4.);
+            contents(ui);
+        });
+}
+/// A captioned panel or module at `r`. Returns the room inside it.
+pub fn captioned(ui: &Ui, r: Rect, name: &str, p: Paint) -> Rect {
+    let g = ui.painter();
+    match p.look.style {
+        super::Style::Comic => {
+            let c = super::comic::Palette::new(p.look);
+            super::comic::panel(g, r, c.balloon, &c, |_| {});
+            super::comic::caption(g, r.min, name, r.width(), true, &c);
+            Rect::from_min_max(r.min + vec2(18., 46.), r.max - Vec2::splat(12.))
+        }
+        super::Style::Console => {
+            super::console::module(g, r, p);
+            super::console::screws(g, r, p);
+            let inner = r.shrink2(vec2(20., 14.));
+            super::console::heading(g, inner, ["", name, ""], None, p);
+            inner.with_min_y(inner.top() + 28.)
+        }
+    }
+}
 /// A button that stays down while it is on, for a row of an egui layout.
 pub fn toggle(on: bool, label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
     egui::Button::new(label.into()).selected(on)
@@ -826,6 +891,48 @@ pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {
         .inner_margin(room)
         .show(ui, |ui| ui.add(field.desired_width(ui.available_width())))
         .inner
+}
+/// A menu that opens from a key, level with the keys beside it.
+pub fn dropdown<R>(
+    ui: &mut Ui,
+    menu: egui::ComboBox,
+    choices: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    // egui centres the menu's key by this height before it knows its own.
+    let least = ui.spacing().interact_size.y;
+    let words = ui.text_style_height(&egui::TextStyle::Button);
+    ui.spacing_mut().interact_size.y = words + 2. * ui.spacing().button_padding.y;
+    let shown = menu.show_ui(ui, |ui| {
+        ui.spacing_mut().interact_size.y = least;
+        choices(ui)
+    });
+    ui.spacing_mut().interact_size.y = least;
+    shown
+}
+/// Height of a row that holds a field, a tick box or a menu beside keys.
+const ROW: f32 = 34.;
+/// A row whose names, fields and keys all sit on one middle line.
+pub fn row<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    // egui centres an item in the height the row has when it is placed, so a
+    // row that grows later leaves its first items too high.
+    let least = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = ROW;
+    let shown = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = least;
+        contents(ui)
+    });
+    ui.spacing_mut().interact_size.y = least;
+    shown
+}
+/// A one-line field between keys in a row, level with them.
+pub fn row_field(ui: &mut Ui, width: f32, field: egui::TextEdit) -> egui::Response {
+    /// Height of the words in the row.
+    const WORDS: f32 = 20.;
+    /// Room at the ends for the edge the look draws around the field.
+    const EDGE: f32 = 4.;
+    let (r, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+    let inner = Rect::from_center_size(r.center(), vec2(width - 2. * EDGE, WORDS));
+    ui.put(inner, field.vertical_align(egui::Align::Center))
 }
 /// The main action of a page or dialog, for a row of an egui layout.
 pub fn main_key(p: Paint, label: &str) -> egui::Button<'static> {
@@ -953,6 +1060,7 @@ mod palette_tests {
         let crew = super::super::crew::Crew::default();
         let tile = Tiles {
             texture: egui::TextureId::Managed(19),
+            half: None,
             looks: super::super::crew::DEFAULTS,
             full: false,
         };

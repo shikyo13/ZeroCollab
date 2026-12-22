@@ -326,9 +326,9 @@ impl Studio {
                 }else if self.resources.tab==0{
                     ui.label(title("Attach a file",19.));
 
-                    ui.horizontal_wrapped(|ui|{
+                    design::row(ui, |ui|{
                         let label=ui.label("File path");
-                        ui.add(TextEdit::singleline(&mut self.resources.path).desired_width(290.)).labelled_by(label.id);
+                        design::row_field(ui, 290., TextEdit::singleline(&mut self.resources.path)).labelled_by(label.id);
                         if ui.button("Browse").clicked()&&let Some(path)=choose(){self.resources.path=path;}
                         if ui.add_enabled(self.available()&&!self.resources.path.is_empty()&&self.resources.draft.is_null(),Button::new("Add to draft")).clicked(){
                             self.page=Page::Chat;

@@ -23,6 +23,7 @@ mod looks;
 mod pace;
 pub use looks::{Appearance, Style};
 mod poses;
+mod queue;
 mod preferences;
 mod prose;
 mod resources;
@@ -30,7 +31,10 @@ mod rooms;
 mod shell;
 mod stage;
 mod story;
+mod task;
+mod task_form;
 mod team;
+mod turn_log;
 mod tools;
 mod turning;
 pub(crate) use tools::saved_plugin;
@@ -1077,6 +1081,13 @@ impl Studio {
                     .any(|s| s["id"] == v["channel"]))
     }
     /// Reloads faces and widget colours when the look changes.
+    /// Faces for places that show them large.
+    fn large_faces(&self) -> Option<design::Tiles> {
+        match self.appearance.style {
+            Style::Comic => self.poses.faces(self.cast.looks),
+            Style::Console => self.cast.frame(0),
+        }
+    }
     fn theme(&mut self, ctx: &egui::Context, p: Paint) {
         if self.configured != Some(self.appearance) {
             looks::theme(ctx, p);
@@ -1106,7 +1117,7 @@ impl Studio {
     fn bare(&self) -> bool {
         match self.page {
             Page::Overview => self.native,
-            Page::Board => self.selected.is_empty(),
+            Page::Board => self.board_shown(),
             Page::Crew | Page::Files => true,
             Page::Rooms => self.hosted && self.native,
             Page::Chat => !self.show_history || self.hosted,
@@ -1116,7 +1127,6 @@ impl Studio {
                     && !self.transcript
                     && !self.live.people.is_empty()
             }
-            _ => false,
         }
     }
     /// What a page lies on: a printed sheet, or the console's desk.
@@ -1149,6 +1159,11 @@ impl Studio {
                 spread: 0,
                 color: C::from_black_alpha(115),
             })
+    }
+    /// Space around the panel at the right, in line with the page's own edge.
+    fn beside(&self, p: Paint) -> Margin {
+        let edge = self.sheet(p, true).outer_margin;
+        Margin { left: 0, ..edge }
     }
     fn keep_running(&self) -> bool {
         self.native
@@ -1239,14 +1254,19 @@ impl Studio {
             self.fonts_ready = Some(self.appearance.style);
         }
         let mut p = self.appearance.paint();
-        p.face = self.cast.icon();
         match self.appearance.style {
-            Style::Comic => self.poses.prepare(ctx),
-            Style::Console => p.kit = self.hardware.kit(ctx, p.light),
+            Style::Comic => {
+                self.poses.prepare(ctx);
+                p.face = self.poses.faces(self.cast.looks);
+            }
+            Style::Console => {
+                p.face = self.cast.icon();
+                p.kit = self.hardware.kit(ctx, p.light);
+            }
         }
         self.theme(ctx, p);
         ctx.style_mut(|s| s.animation_time = if self.reduced { 0. } else { 0.16 });
-        let wide = ctx.content_rect().width() >= 1030.;
+        let wide = ctx.content_rect().width() >= task::WIDE;
         let paused = if self.hosted {
             self.runtime["paused"] == true
         } else {
@@ -1335,13 +1355,18 @@ impl Studio {
                     });
                 });
         }
-        if self.page == Page::Board && !self.selected.is_empty() && wide {
+        let place = self.task_place(ctx.content_rect().size());
+        if place == Some(task::Place::Beside) {
             egui::SidePanel::right("inspector")
                 .resizable(true)
                 .default_width(363.)
                 .width_range(285.0..=480.0)
-                .frame(Frame::new().fill(p.rail).inner_margin(16))
-                .show(ctx, |ui| self.details(ui, p));
+                .show_separator_line(false)
+                .frame(design::boxed(p, 16).outer_margin(self.beside(p)))
+                .show(ctx, |ui| {
+                    ui.set_min_height(ui.available_height());
+                    self.task_column(ui, p, task::Place::Beside)
+                });
         }
         egui::CentralPanel::default()
             .frame(self.sheet(p, wide))
@@ -1356,23 +1381,21 @@ impl Studio {
                     Page::Rooms => self.rooms(ui, p),
                     Page::Crew => self.team_page(ui, p),
                     Page::Overview => self.overview(ui, p),
-                    Page::Board
-                        if wide
-                            && self.tab == 4
-                            && self
-                                .board
-                                .all
-                                .get(&self.selected)
-                                .is_some_and(|c| c.lane != 3) =>
-                    {
-                        self.board_view(ui, p)
-                    }
+                    Page::Board if wide && self.board_shown() => self.board_view(ui, p),
                     Page::Board
                         if !wide
                             && !self.selected.is_empty()
                             && (items(&self.inspected, "turns").is_empty() || self.tab == 4) =>
                     {
-                        self.details(ui, p)
+                        let frame = if self.bare() && !p.comic() {
+                            design::boxed(p, 14)
+                        } else {
+                            Frame::new()
+                        };
+                        frame.show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            self.task_column(ui, p, task::Place::Alone)
+                        });
                     }
                     Page::Board
                         if !self.selected.is_empty()

@@ -17,6 +17,7 @@ pub mod history;
 pub mod home;
 pub mod live;
 pub mod settings;
+pub mod task;
 pub mod team;
 
 /// Border of a comic panel.
@@ -533,6 +534,60 @@ pub fn you(g: &Painter, at: Pos2, size: f32, who: &str, c: &Palette) {
     g.circle(at, size / 2., c.yellow, (2.5, c.ink));
     let font = lettering(size * if word.len() > 1 { 0.36 } else { 0.5 });
     design::center(g, at.x, at.y, word, font, c.ink);
+}
+
+/// Someone who tells something in a panel of their own colour.
+pub struct Teller<'a> {
+    pub who: &'a str,
+    /// Their robot, or none for the owner, the team and nobody.
+    pub look: Option<crew::Look>,
+    pub pose: poses::Pose,
+    pub caption: &'a str,
+    pub said: &'a str,
+    /// Room kept free for keys next to the caption and under the balloon.
+    pub keys_beside: f32,
+    pub keys_below: f32,
+}
+/// Draws the panel: the figure on the left, a caption and a balloon beside
+/// it. Returns where the balloon starts.
+pub fn told(ui: &Ui, r: Rect, t: &Teller, art: &super::home::Art, c: &Palette) -> f32 {
+    /// Widest balloon that is comfortable to read.
+    const READABLE: f32 = 620.;
+    // Keys beside the caption need the whole top row.
+    let corner = t.keys_beside > 0.;
+    let top = if corner { 46. } else { 26. };
+    let tall = (r.height() - top).min(r.width() * 0.42);
+    let stage = r.left() + (tall * 0.95).min(r.width() * 0.3);
+    let ground = match t.look {
+        Some(look) => c.wash(look.hue(false)),
+        None => c.caption,
+    };
+    let middle = (r.left() + stage) / 2.;
+    panel(ui.painter(), r, ground, c, |g| {
+        halftone(g, r, design::alpha(c.ink, TONE));
+        match t.look {
+            Some(look) => {
+                let feet = pos2(middle + 4., r.bottom() - 10.);
+                live::robot(g, t.pose, look, feet, tall, false, art);
+            }
+            None => you(g, pos2(middle, r.center().y), tall.min(104.), t.who, c),
+        }
+    });
+    let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let top = if corner {
+        r.min
+    } else {
+        pos2(stage + 6., r.top() + 16.)
+    };
+    let width = r.right() - top.x - 16. - t.keys_beside;
+    let head = caption(&g, top, t.caption, width, corner, c);
+    let left = stage + 18.;
+    let width = (r.right() - stage - 40.).min(READABLE);
+    let room = r.bottom() - t.keys_below - head.bottom() - 14.;
+    let rows = ((room - balloon_height(0)) / BALLOON_LINE).max(1.) as usize;
+    let at = pos2(left, head.bottom() + 12.);
+    balloon_rows(&g, at, t.said, width, rows, Tail::Left, c);
+    left
 }
 
 /// A filled star-shaped outline: a fan from its centre, edged with a thin

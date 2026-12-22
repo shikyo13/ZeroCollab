@@ -14,8 +14,9 @@ pub mod history;
 pub mod home;
 pub mod live;
 pub mod settings;
-pub mod team;
 pub mod sheet;
+pub mod task;
+pub mod team;
 pub use sheet::{Hardware, Kit};
 
 /// Glass, lit text and unlit text of a display.
@@ -181,8 +182,15 @@ pub fn lit(g: &Painter, at: Pos2, anchor: egui::Align2, text: &str, size: f32, c
 /// Lit capitals over up to `rows` lines, cut where the room ends. Returns the
 /// height they take.
 pub fn lit_text(g: &Painter, r: Rect, text: &str, size: f32, c: C, rows: usize) -> f32 {
-    let mut job =
-        egui::text::LayoutJob::simple(text.into(), design::lit(size), c, r.width().max(1.));
+    lit_in(g, r, text, design::lit(size), c, rows)
+}
+/// The same with small letters, for what must read as it is written: paths,
+/// models and whole sentences.
+pub fn lit_written(g: &Painter, r: Rect, text: &str, size: f32, c: C, rows: usize) -> f32 {
+    lit_in(g, r, text, mono(size), c, rows)
+}
+fn lit_in(g: &Painter, r: Rect, text: &str, font: egui::FontId, c: C, rows: usize) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(text.into(), font, c, r.width().max(1.));
     job.wrap.max_rows = rows;
     job.wrap.break_anywhere = rows == 1;
     let words = g.layout_job(job);

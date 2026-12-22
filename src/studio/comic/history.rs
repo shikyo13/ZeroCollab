@@ -6,7 +6,6 @@ use super::{
         home::Art,
         story::Event,
     },
-    live::robot,
     *,
 };
 use design::{alpha, hit, rect};
@@ -203,42 +202,22 @@ fn who(g: &Painter, at: Pos2, size: f32, e: &Event, past: &Past, p: Paint, c: &P
 /// The chosen event, told by whoever did it.
 fn moment(ui: &mut Ui, r: Rect, e: &Event, past: &Past, art: &Art, c: &Palette) -> Option<Act> {
     const KEYS: f32 = 38.;
-    /// Widest line of the balloon that is comfortable to read.
-    const READABLE: f32 = 620.;
-    let tall = r.height() - 26.;
-    let stage = r.left() + (tall * 0.95).min(r.width() * 0.3);
-    panel(ui.painter(), r, hue(e, past, c), c, |g| {
-        halftone(g, r, alpha(c.ink, TONE));
-        if e.who == "user" {
-            you(
-                g,
-                pos2((r.left() + stage) / 2., r.center().y),
-                104.,
-                "user",
-                c,
-            );
-        } else {
-            let feet = pos2((r.left() + stage) / 2. + 4., r.bottom() - 10.);
-            let look = past.crew.look(&e.who);
-            robot(g, e.beat.pose(), look, feet, tall, false, art);
-        }
-    });
-    let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    let when = format!("{}, {}, {}", past.when(e), people(e), e.beat.name());
-    let top = pos2(stage + 6., r.top() + 16.);
-    let head = caption(&g, top, &when, r.right() - top.x - 16., false, c);
-    let width = (r.right() - stage - 40.).min(READABLE);
-    let room = r.bottom() - KEYS - 24. - head.bottom() - 14.;
-    let rows = ((room - balloon_height(0)) / BALLOON_LINE).max(1.) as usize;
     let mut said = e.says();
     if !e.title.is_empty() && !said.contains(&e.title) {
         said = format!("{}: {said}", e.title);
     }
-    let at = pos2(stage + 18., head.bottom() + 12.);
-    balloon_rows(&g, at, &said, width, rows, Tail::Left, c);
+    let teller = Teller {
+        who: &e.who,
+        look: (e.who != "user").then(|| past.crew.look(&e.who)),
+        pose: e.beat.pose(),
+        caption: &format!("{}, {}, {}", past.when(e), people(e), e.beat.name()),
+        said: &said,
+        keys_beside: 0.,
+        keys_below: KEYS + 24.,
+    };
+    let mut x = told(ui, r, &teller, art, c);
 
     let mut act = None;
-    let mut x = stage + 18.;
     let mut key = |name: &str, kind: Pow, wide: f32, act_now: Act, free: bool| {
         let b = rect(x, r.bottom() - KEYS - 16., wide, KEYS);
         x = b.right() + 10.;
