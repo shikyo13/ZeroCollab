@@ -39,14 +39,21 @@ impl Studio {
         self.page == page
             && (!self.native
                 || page != Page::Rooms
-                || (name == "History") == matches!(self.admin.tab, 6..=10))
+                || (name == "History") == rooms::Tab::PAST.iter().any(|t| *t as u8 == self.admin.tab))
     }
     pub(super) fn go(&mut self, page: Page, name: &str) {
         self.page = page;
         self.replay = None;
         self.turn = None;
         if page == Page::Rooms && self.hosted {
-            self.admin.tab = if name == "History" { 10 } else { 0 };
+            let first = if name == "History" {
+                rooms::Tab::Timeline
+            } else if self.native {
+                rooms::Tab::General
+            } else {
+                rooms::Tab::Manager
+            };
+            self.admin.tab = first as u8;
             self.send(json!({"action":"management"}));
         }
         // Turns taken by each agent.
@@ -284,7 +291,7 @@ impl Studio {
             "Reduce motion"
         };
         if key(2, motion, "Motion", !self.reduced) {
-            self.reduced = !self.reduced;
+            self.set_motion(self.reduced);
         }
     }
 }

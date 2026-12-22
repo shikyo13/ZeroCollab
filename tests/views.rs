@@ -607,6 +607,70 @@ fn comic_files() {
 fn console_files() {
     files_at_work("console", look(Style::Console, true, false));
 }
+/// Looks through the past and the settings, with the controls live.
+fn past_and_settings(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    app.runtime["limits"]["parallel_agents"] = json!(3);
+    app.apply_preview(json!({"type":"management","data":{
+        "audit":{"project_id":"lab","enabled":true,"config":{"interval_minutes":30}}}}));
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    h.get_by_label("History").click();
+    h.run_steps(4);
+    h.get_by_label("Earlier").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Handoff, ").click();
+    shot(&mut h, "past");
+    h.get_by_label_contains("Blockers").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Handoff, ").is_none());
+    h.get_by_label_contains("Blocked, ");
+    h.get_by_label("Open task").click();
+    h.run_steps(4);
+    h.get_by_label("Settings").click();
+    shot(&mut h, "choices");
+    h.get_by_label("Back up").click();
+    h.run_steps(4);
+    h.get_by_label("Create verified backup");
+    for (page, tabs) in [
+        (
+            "Settings",
+            &[
+                "Manager", "Goals", "Agents", "Limits", "Work queue", "Projects", "Backups",
+                "Connections", "Tools", "Server",
+            ][..],
+        ),
+        (
+            "History",
+            &["Activity", "Decisions", "Memory", "Spec", "Requests"],
+        ),
+    ] {
+        // The comic's page has its name as a title as well.
+        h.get_all_by_label(page).next().unwrap().click();
+        h.run_steps(4);
+        for tab in tabs {
+            h.get_all_by_label(tab).next().unwrap().click();
+            shot(&mut h, &tab.to_lowercase().replace(' ', "-"));
+        }
+    }
+}
+#[test]
+fn comic_past_and_settings() {
+    past_and_settings("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_past_and_settings() {
+    past_and_settings("console", look(Style::Console, true, false));
+}
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let mut app = example();

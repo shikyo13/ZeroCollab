@@ -552,7 +552,7 @@ fn body(feet: Pos2, height: f32) -> Rect {
     )
 }
 /// A robot over its shadow.
-fn robot(
+pub fn robot(
     g: &Painter,
     pose: Pose,
     look: crew::Look,

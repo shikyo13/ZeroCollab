@@ -27,6 +27,81 @@ pub(super) struct RoomControls {
 
     pub limit: Option<V>,
 }
+/// A page of History or Settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tab {
+    Manager,
+    Goals,
+    Agents,
+    Limits,
+    Queue,
+    Projects,
+    Decisions,
+    Memory,
+    Spec,
+    Requests,
+    Activity,
+    Server,
+    Backups,
+    Connections,
+    Tools,
+    General,
+    Timeline,
+}
+impl Tab {
+    pub const PAST: [Self; 6] = [
+        Self::Timeline,
+        Self::Activity,
+        Self::Decisions,
+        Self::Memory,
+        Self::Spec,
+        Self::Requests,
+    ];
+    const SETTINGS: [Self; 11] = [
+        Self::General,
+        Self::Manager,
+        Self::Goals,
+        Self::Agents,
+        Self::Limits,
+        Self::Queue,
+        Self::Projects,
+        Self::Backups,
+        Self::Connections,
+        Self::Tools,
+        Self::Server,
+    ];
+    /// Pages of a room this computer joined over the network.
+    const JOINED: [Self; 6] = [
+        Self::Manager,
+        Self::Goals,
+        Self::Agents,
+        Self::Limits,
+        Self::Tools,
+        Self::Projects,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Manager => "Manager",
+            Self::Goals => "Goals",
+            Self::Agents => "Agents",
+            Self::Limits => "Limits",
+            Self::Queue => "Work queue",
+            Self::Projects => "Projects",
+            Self::Decisions => "Decisions",
+            Self::Memory => "Memory",
+            Self::Spec => "Spec",
+            Self::Requests => "Requests",
+            Self::Activity => "Activity",
+            Self::Server => "Server",
+            Self::Backups => "Backups",
+            Self::Connections => "Connections",
+            Self::Tools => "Tools",
+            Self::General => "General",
+            Self::Timeline => "Timeline",
+        }
+    }
+}
 pub(super) fn card(ui: &mut Ui, p: Paint, draw: impl FnOnce(&mut Ui)) {
     boxed(p, 17)
         .show(ui, |ui| {
@@ -142,65 +217,34 @@ impl Studio {
             ScrollArea::vertical().show(ui, |ui| self.room_entry(ui, p));
             return;
         }
-        let names = if self.native {
-            [
-                "Manager",
-                "Goals",
-                "Agents",
-                "Limits",
-                "Work queue",
-                "Projects",
-                "Decisions",
-                "Memory",
-                "Spec",
-                "Requests",
-                "Activity",
-                "Server",
-                "Backups",
-                "Connections",
-                "Tools",
-            ]
-            .as_slice()
-        } else {
-            ["Manager", "Goals", "Agents", "Limits", "Tools", "Projects"].as_slice()
-        };
-        let index = self.admin.tab as usize;
-        let section = names.get(index).copied().unwrap_or("Settings");
-        ui.horizontal_wrapped(|ui| {
-            ui.menu_button(title(format!("{section}  ˅"), 22.), |ui| {
-                for (idx, name) in names.iter().enumerate() {
-                    if self.native && matches!(idx, 5 | 6 | 11) {
-                        ui.separator();
-                    }
-                    if ui
-                        .selectable_value(&mut self.admin.tab, idx as u8, *name)
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                }
+        if self.on_desk() && !p.comic() {
+            boxed(p, 12).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.section_keys(ui);
             });
-            if self.native {
-                for (idx, name) in if matches!(index, 6..=10) {
-                    [
-                        (10, "Activity"),
-                        (6, "Decisions"),
-                        (7, "Memory"),
-                        (9, "Requests"),
-                    ]
-                } else {
-                    [(5, "Projects"), (2, "Agents"), (3, "Limits"), (14, "Tools")]
-                } {
-                    if index != idx {
-                        ui.selectable_value(&mut self.admin.tab, idx as u8, name);
+            ui.add_space(4.);
+        } else {
+            if p.comic() {
+                let past = Tab::PAST.iter().any(|t| *t as u8 == self.admin.tab);
+                let name = if past { "History" } else { "Settings" };
+                ui.label(page_title(p, name, 25.));
+            }
+            self.section_keys(ui);
+            ui.add_space(8.);
+        }
+        if self.on_desk() {
+            ScrollArea::vertical()
+                .id_salt(("desk", self.admin.tab))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.admin.tab == Tab::Timeline as u8 {
+                        self.past_events(ui, p);
+                    } else {
+                        self.preferences(ui, p);
                     }
-                }
-            }
-            if ui.small_button("Refresh").clicked() {
-                self.send(json!({"action":"management"}));
-            }
-        });
-        ui.add_space(8.);
+                });
+            return;
+        }
         ScrollArea::vertical()
             .id_salt(("room", self.admin.tab))
             .auto_shrink([false, false])
@@ -219,6 +263,31 @@ impl Studio {
                     _ => self.tools_panel(ui, p),
                 });
             });
+    }
+    /// Whether the open page is drawn as panels or modules of its own.
+    pub(super) fn on_desk(&self) -> bool {
+        self.native && [Tab::General, Tab::Timeline].iter().any(|t| *t as u8 == self.admin.tab)
+    }
+    /// The pages of History or Settings, whichever is open.
+    fn section_keys(&mut self, ui: &mut Ui) {
+        let pages: &[Tab] = if !self.native {
+            &Tab::JOINED
+        } else if Tab::PAST.iter().any(|t| *t as u8 == self.admin.tab) {
+            &Tab::PAST
+        } else {
+            &Tab::SETTINGS
+        };
+        ui.horizontal_wrapped(|ui| {
+            for tab in pages {
+                let on = self.admin.tab == *tab as u8;
+                if ui.add(toggle(on, tab.name())).clicked() {
+                    self.admin.tab = *tab as u8;
+                }
+            }
+            if ui.button("Refresh").clicked() {
+                self.send(json!({"action":"management"}));
+            }
+        });
     }
     fn manager_panel(&mut self, ui: &mut Ui, p: Paint) {
         let mut wake = self.runtime["limits"]["ready_task_wakes"] == 1;

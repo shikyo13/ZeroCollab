@@ -2,6 +2,7 @@ mod activity;
 mod board_motion;
 mod board_view;
 mod chat;
+mod clock;
 mod comic;
 #[cfg(all(test, feature = "preview"))]
 mod comic_specimen;
@@ -14,6 +15,7 @@ mod feed;
 mod files;
 mod finder;
 mod handoff;
+mod history;
 mod home;
 #[cfg(test)]
 mod interaction_tests;
@@ -21,6 +23,7 @@ mod looks;
 mod pace;
 pub use looks::{Appearance, Style};
 mod poses;
+mod preferences;
 mod prose;
 mod resources;
 mod rooms;
@@ -165,6 +168,7 @@ pub struct Studio {
     hardware: console::Hardware,
     poses: poses::Poses,
     story: story::Story,
+    recall: history::Recall,
     leaf: comic::live::Leaf,
     connected: bool,
     locked: bool,
@@ -265,6 +269,7 @@ impl Studio {
             hardware: Default::default(),
             poses: poses::Poses::new(),
             story: story::Story::default(),
+            recall: history::Recall::default(),
             leaf: Default::default(),
             connected: false,
             locked: false,
@@ -1088,12 +1093,22 @@ impl Studio {
         }
     }
 
+    fn set_motion(&mut self, on: bool) {
+        self.reduced = !on;
+        if !self.preview
+            && let Err(e) = self.crew.save_motion(on)
+        {
+            self.error = format!("Unable to save the motion setting: {e}");
+        }
+    }
+
     /// Pages that lay out modules of their own on the console's desk.
     fn bare(&self) -> bool {
         match self.page {
             Page::Overview => self.native,
             Page::Board => self.selected.is_empty(),
             Page::Crew | Page::Files => true,
+            Page::Rooms => self.hosted && self.on_desk(),
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
                 self.hosted
@@ -1206,6 +1221,10 @@ impl Studio {
                 match self.crew.load() {
                     Ok(look) => self.appearance = look,
                     Err(e) => self.error = format!("Unable to load display settings: {e}"),
+                }
+                // Until it is chosen here, motion follows Windows.
+                if let Ok(Some(on)) = self.crew.motion() {
+                    self.reduced = !on;
                 }
             }
             design::fonts(ctx, self.appearance.style);

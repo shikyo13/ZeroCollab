@@ -67,14 +67,23 @@ pub enum Access {
     Read,
 }
 impl Access {
-    fn new(settings: &V) -> Self {
+    pub const ALL: [Self; 3] = [Self::Edit, Self::Propose, Self::Read];
+    /// What the team may do, in a sentence.
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Self::Edit => "The team may prepare changes and local branches.",
+            Self::Propose => "The team may propose changes, without branches.",
+            Self::Read => "The team may only read files.",
+        }
+    }
+    pub(super) fn new(settings: &V) -> Self {
         match field(settings, "access") {
             "browse" => Self::Read,
             "review" => Self::Propose,
             _ => Self::Edit,
         }
     }
-    fn mode(self) -> &'static str {
+    pub(super) fn mode(self) -> &'static str {
         match self {
             Self::Edit => "branch",
             Self::Propose => "review",

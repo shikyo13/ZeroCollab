@@ -13,8 +13,10 @@ pub mod board;
 pub mod chat;
 pub mod files;
 mod frame;
+pub mod history;
 pub mod home;
 pub mod live;
+pub mod settings;
 pub mod team;
 
 /// Border of a comic panel.

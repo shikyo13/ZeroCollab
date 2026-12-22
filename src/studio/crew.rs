@@ -80,21 +80,29 @@ impl Crew {
         self.db = Some(db);
         Ok(())
     }
-    fn appearance(&self) -> Result<Appearance> {
+    fn preference(&self, name: &str) -> Result<Option<i64>> {
         let db = self.db.as_ref().context("Display store unavailable")?;
-        let code: Option<i64> = db
-            .query_row(
-                "SELECT value FROM preferences WHERE name='appearance'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let read = "SELECT value FROM preferences WHERE name=?1";
+        Ok(db.query_row(read, [name], |r| r.get(0)).optional()?)
+    }
+    fn save_preference(&self, name: &str, value: i64) -> Result<()> {
+        let db = self.db.as_ref().context("Display store unavailable")?;
+        db.execute("INSERT INTO preferences VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", params![name, value])?;
+        Ok(())
+    }
+    fn appearance(&self) -> Result<Appearance> {
+        let code = self.preference("appearance")?;
         Ok(code.map(Appearance::from_code).unwrap_or_default())
     }
     pub fn save_appearance(&self, look: Appearance) -> Result<()> {
-        let db = self.db.as_ref().context("Display store unavailable")?;
-        db.execute("INSERT INTO preferences VALUES('appearance',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [look.code()])?;
-        Ok(())
+        self.save_preference("appearance", look.code())
+    }
+    /// Whether the app may move, when that was chosen here.
+    pub fn motion(&self) -> Result<Option<bool>> {
+        Ok(self.preference("motion")?.map(|on| on != 0))
+    }
+    pub fn save_motion(&self, on: bool) -> Result<()> {
+        self.save_preference("motion", i64::from(on))
     }
     /// Opens the store and returns how the app was last drawn.
     pub fn load(&mut self) -> Result<Appearance> {
