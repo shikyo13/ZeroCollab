@@ -253,13 +253,31 @@ impl Cast {
 /// beside the font files.
 const BANGERS: &[u8] = include_bytes!("fonts/Bangers-Regular.ttf");
 const PATRICK_HAND: &[u8] = include_bytes!("fonts/PatrickHand-Regular.ttf");
-const BARLOW: &[u8] = include_bytes!("fonts/BarlowCondensed-Bold.ttf");
 const PLEX_MONO: &[u8] = include_bytes!("fonts/IBMPlexMono-Medium.ttf");
+const ARCHIVO: &[u8] = include_bytes!("fonts/Archivo-Regular.ttf");
+const ARCHIVO_LEGEND: &[u8] = include_bytes!("fonts/Archivo-Legend.ttf");
+/// Families only the console prints with: quiet capitals, label tape, the
+/// maker's name, lit capitals and dot-matrix lettering.
+const CONSOLE_FACES: [(&str, &[u8]); 5] = [
+    (CAPTION, include_bytes!("fonts/Archivo-Caption.ttf")),
+    (TAPE, include_bytes!("fonts/Archivo-Tape.ttf")),
+    (NAMEPLATE, include_bytes!("fonts/Archivo-ExtraBold.ttf")),
+    (LIT, include_bytes!("fonts/IBMPlexMono-Lit.ttf")),
+    (DOTS, include_bytes!("fonts/Doto-Black.ttf")),
+];
+const CAPTION: &str = "Caption";
+const TAPE: &str = "Tape";
+const NAMEPLATE: &str = "Nameplate";
+const LIT: &str = "Lit";
+const DOTS: &str = "Dots";
+/// Windows' own interface face, for the comic's sidebar.
+const PLAIN: &str = "Plain";
 /// How much larger each small-bodied face is drawn, so one size reads the
 /// same in every look.
 const BANGERS_SCALE: f32 = 1.14;
 const PATRICK_HAND_SCALE: f32 = 1.2;
-const BARLOW_SCALE: f32 = 1.16;
+/// Spaced capitals look larger than the mixed lettering sizes are chosen for.
+const LEGEND_SCALE: f32 = 0.88;
 /// Largest system font accepted.
 const SYSTEM_FONT_LIMIT: usize = 4 << 20;
 
@@ -292,6 +310,20 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
     let bold = FontFamily::Name("Display".into());
     defs.families
         .insert(bold.clone(), defs.families[&body].clone());
+    // Every family exists in both looks, since a page may still draw with the
+    // other look's lettering in the frame that switches.
+    for (name, _) in CONSOLE_FACES {
+        let like = if name == LIT {
+            &FontFamily::Monospace
+        } else {
+            &body
+        };
+        let list = defs.families[like].clone();
+        defs.families.insert(FontFamily::Name(name.into()), list);
+    }
+    let plain = FontFamily::Name(PLAIN.into());
+    defs.families
+        .insert(plain.clone(), defs.families[&body].clone());
     let mut add = |family: &FontFamily, name: &str, data: Vec<u8>| {
         defs.font_data
             .insert(name.into(), egui::FontData::from_owned(data).into());
@@ -302,6 +334,7 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
     for (name, family) in [
         ("segoeui", &body),
         ("seguisb", &bold),
+        ("seguisb", &plain),
         ("consola", &FontFamily::Monospace),
     ] {
         if let Some(data) = system_face(name) {
@@ -314,9 +347,10 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
             add(&body, "patrick", enlarged(PATRICK_HAND, PATRICK_HAND_SCALE));
         }
         super::Style::Console => {
-            add(&bold, "barlow", enlarged(BARLOW, BARLOW_SCALE));
-            if let Some(data) = system_face("bahnschrift") {
-                add(&body, "bahnschrift", data);
+            add(&bold, "legend", enlarged(ARCHIVO_LEGEND, LEGEND_SCALE));
+            add(&body, "archivo", ARCHIVO.to_vec());
+            for (name, data) in CONSOLE_FACES {
+                add(&FontFamily::Name(name.into()), name, data.to_vec());
             }
             add(&FontFamily::Monospace, "plex", PLEX_MONO.to_vec());
         }
@@ -325,6 +359,33 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
 }
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Display".into()))
+}
+fn family(name: &'static str, size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(name.into()))
+}
+/// Quiet printed capitals.
+pub fn caption(size: f32) -> FontId {
+    family(CAPTION, size * LEGEND_SCALE)
+}
+/// Embossed label tape.
+pub fn tape(size: f32) -> FontId {
+    family(TAPE, size)
+}
+/// The maker's name on the front panel.
+pub fn nameplate(size: f32) -> FontId {
+    family(NAMEPLATE, size)
+}
+/// Lit capitals on a display.
+pub fn lit(size: f32) -> FontId {
+    family(LIT, size)
+}
+/// Dot-matrix lettering.
+pub fn dots(size: f32) -> FontId {
+    family(DOTS, size)
+}
+/// Plain interface lettering, in either look.
+pub fn plain(size: f32) -> FontId {
+    family(PLAIN, size)
 }
 pub fn title(s: impl Into<String>, size: f32) -> T {
     T::new(s).font(bold(size))
@@ -351,17 +412,8 @@ pub fn boxed(p: Paint, margin: i8) -> egui::Frame {
             .stroke((3., super::comic::Palette::new(p.look).ink))
             .corner_radius(2),
         super::Style::Console => {
-            let m = super::console::Metal::new(p.light);
-            frame
-                .fill(m.top)
-                .stroke((1., m.seam))
-                .corner_radius(8)
-                .shadow(egui::Shadow {
-                    offset: [0, 2],
-                    blur: 5,
-                    spread: 0,
-                    color: C::from_black_alpha(70),
-                })
+            // The look's skin turns this fill into a metal module.
+            frame.fill(super::console::Metal::new(p.light).top)
         }
     }
 }
@@ -375,17 +427,19 @@ pub fn letter(
     font: FontId,
     c: C,
     anchor: egui::Align2,
-) {
-    g.text(point, anchor, s.to_string(), font, c);
+) -> Rect {
+    g.text(point, anchor, s.to_string(), font, c)
 }
-pub fn label(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::LEFT_CENTER)
+/// Text from `x` to the right. Returns where it ends.
+pub fn label(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) -> f32 {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::LEFT_CENTER).right()
 }
 pub fn center(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::CENTER_CENTER)
+    letter(g, pos2(x, y), s, font, c, egui::Align2::CENTER_CENTER);
 }
-pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER)
+/// Text that ends at `x`. Returns where it starts.
+pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) -> f32 {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER).left()
 }
 pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize) {
     let mut job = egui::text::LayoutJob::simple(
@@ -400,15 +454,7 @@ pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize)
     g.with_clip_rect(r).galley(r.min, galley, c);
 }
 /// Text wrapped to `width`, at most `rows` lines. Returns its height.
-pub fn passage(
-    g: &Painter,
-    at: Pos2,
-    width: f32,
-    s: &str,
-    font: FontId,
-    c: C,
-    rows: usize,
-) -> f32 {
+pub fn passage(g: &Painter, at: Pos2, width: f32, s: &str, font: FontId, c: C, rows: usize) -> f32 {
     let mut job = egui::text::LayoutJob::simple(s.into(), font, c, width.max(1.));
     job.wrap.max_rows = rows;
     let galley = g.layout_job(job);
@@ -636,23 +682,42 @@ pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
         super::Style::Console => super::console::cap(g, r, press, p),
     }
 }
+/// A button that stays down while it is on, for a row of an egui layout.
+pub fn toggle(on: bool, label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label.into()).selected(on)
+}
+/// What a button drawn by `action` and its kin is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Plain,
+    /// The main action on the page.
+    Main,
+    /// Switched on, and stays down.
+    On,
+}
 pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) -> bool {
+    let purpose = if primary { Use::Main } else { Use::Plain };
+    button(ui, r, name, sym, p, purpose)
+}
+pub fn button(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, purpose: Use) -> bool {
     let res = hit(
         ui,
         r,
         name,
         (name, r.left().round() as i32, r.top().round() as i32),
     );
-    let press = if res.is_pointer_button_down_on() {
-        Press::Down
-    } else if primary {
-        Press::Main
-    } else if res.hovered() {
-        Press::Hover
-    } else {
-        Press::Up
+    let press = match (purpose, res.is_pointer_button_down_on(), res.hovered()) {
+        (Use::Main, true, _) => Press::MainDown,
+        (Use::Main, _, true) => Press::MainHover,
+        (Use::Main, ..) => Press::Main,
+        (Use::On, ..) => Press::Chosen,
+        (_, true, _) => Press::Down,
+        (_, _, true) => Press::Hover,
+        _ => Press::Up,
     };
-    let c = if press == Press::Main {
+    // The comic's lettering sits low on its line, the console's capitals high.
+    let lift = if p.comic() { -1. } else { 0.5 };
+    let c = if purpose == Use::Main {
         p.on_accent()
     } else {
         p.ink
@@ -677,7 +742,7 @@ pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) 
         center(
             g,
             r.center().x + if sym.is_empty() { 0. } else { 10. },
-            r.center().y - 1.,
+            r.center().y + lift,
             name,
             bold(14.),
             c,
@@ -690,6 +755,10 @@ pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) 
     }
 }
 pub fn glow(g: &Painter, at: Pos2, r: f32, c: C, opacity: u8) {
+    g.add(halo(at, r, c, opacity));
+}
+/// Light that fades out over `r` from its middle.
+pub fn halo(at: Pos2, r: f32, c: C, opacity: u8) -> Shape {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(at, alpha(c, opacity));
     for i in 0..=48 {
@@ -699,7 +768,7 @@ pub fn glow(g: &Painter, at: Pos2, r: f32, c: C, opacity: u8) {
             mesh.add_triangle(0, i, i + 1)
         }
     }
-    g.add(mesh);
+    mesh.into()
 }
 pub fn portrait(g: &Painter, tex: Option<Tiles>, at: Pos2, size: f32, who: usize) {
     if let Some(t) = tex

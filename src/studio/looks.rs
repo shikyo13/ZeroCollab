@@ -162,10 +162,7 @@ impl Paint {
     }
     /// Text on top of `accent`.
     pub fn on_accent(self) -> C {
-        match self.look.style {
-            Style::Comic => C::WHITE,
-            Style::Console => rgb(0x1f0b00),
-        }
+        C::WHITE
     }
 }
 
@@ -224,7 +221,8 @@ pub fn theme(ctx: &egui::Context, p: Paint) {
             s.text_styles.insert(kind, font);
         }
     });
-    *ctx.plugin_or_default::<Skin>().lock() = skin;
+    let hint = ctx.style().visuals.weak_text_color();
+    *ctx.plugin_or_default::<Skin>().lock() = Skin { hint, ..skin };
 }
 
 /// Smallest square treated as a check box rather than a field.
@@ -247,7 +245,11 @@ pub struct Skin {
     down: C,
     chosen: C,
     well: C,
+    /// Marks a boxed group, drawn as a metal module on the console.
+    plate: C,
     mark: C,
+    /// Colour egui gives a field's hint.
+    hint: C,
     cursor: C,
     edge: Stroke,
     round: u8,
@@ -271,7 +273,9 @@ impl Skin {
                     down: if night { rgb(0x2a3550) } else { rgb(0xffd240) },
                     chosen: if night { rgb(0x8a6a08) } else { rgb(0xffd23e) },
                     well: if night { rgb(0x181e2a) } else { rgb(0xfffffb) },
+                    plate: C::PLACEHOLDER,
                     mark: if night { rgb(0xffd23f) } else { rgb(0xd83822) },
+                    hint: C::PLACEHOLDER,
                     cursor: p.focus,
                     edge: Stroke::new(2.5_f32, if night { rgb(0x0c1017) } else { ink }),
                     round: 7,
@@ -294,7 +298,9 @@ impl Skin {
                     // One step from `console::DISPLAY`, so displays a page draws
                     // itself are not taken for text fields.
                     well: rgb(0x0f1012),
+                    plate: console::Metal::new(light).top,
                     mark: rgb(0xff6a1a),
+                    hint: C::PLACEHOLDER,
                     cursor: rgb(0xffb547),
                     edge: Stroke::new(1_f32, if light { rgb(0x9a9ca1) } else { rgb(0x111214) }),
                     round: 6,
@@ -351,12 +357,17 @@ impl Skin {
                         *field = r.rect;
                     }
                     let mut parts = Vec::new();
-                    console::well(&mut parts, r.rect, if small { 3. } else { 6. });
+                    console::well(&mut parts, r.rect, self.paint);
                     if r.stroke.color == self.paint.focus {
                         parts.push(ring(r.rect, self.paint.focus));
                     }
                     *shape = Shape::Vec(parts);
                 }
+            }
+            Shape::Rect(r) if !self.paint.comic() && r.fill == self.plate => {
+                let mut parts = Vec::new();
+                console::plate(&mut parts, r.rect, self.paint);
+                *shape = Shape::Vec(parts);
             }
             Shape::Rect(r) => {
                 let Some((press, opacity)) = self.button(r) else {
@@ -369,10 +380,7 @@ impl Skin {
                 let mut parts = Vec::new();
                 match self.paint.look.style {
                     Style::Comic => comic::button(&mut parts, r.rect, r.fill, press, self.edge),
-                    Style::Console => {
-                        let tex = self.paint.kit.map(|k| k.key);
-                        console::key(&mut parts, r.rect, press, self.paint.light, tex)
-                    }
+                    Style::Console => console::key(&mut parts, r.rect, press, self.paint),
                 }
                 if opacity < 1. {
                     for part in &mut parts {
@@ -387,7 +395,12 @@ impl Skin {
                 let words = t.galley.rect.translate(t.pos.to_vec2());
                 if field.expand(1.).contains(words.left_top()) && words.top() < field.bottom() {
                     let hint = t.galley.job.sections.first().is_some_and(|s| {
-                        s.format.color != self.paint.ink && s.format.color != C::PLACEHOLDER
+                        let own = if s.format.color == C::PLACEHOLDER {
+                            t.fallback_color
+                        } else {
+                            s.format.color
+                        };
+                        own == self.hint
                     });
                     t.override_text_color = Some(if hint {
                         console::DISPLAY_DIM
@@ -423,6 +436,8 @@ pub enum Press {
     Chosen,
     /// The main action on the page.
     Main,
+    MainHover,
+    MainDown,
 }
 impl egui::Plugin for Skin {
     fn debug_name(&self) -> &'static str {

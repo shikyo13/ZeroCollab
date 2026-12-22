@@ -585,8 +585,8 @@ const KEY_SHADOW: f32 = 3.;
 pub fn button(parts: &mut Vec<Shape>, r: Rect, fill: C, press: Press, edge: Stroke) {
     let (lift, drop) = match press {
         Press::Up | Press::Main => (0., KEY_SHADOW),
-        Press::Hover => (-1., KEY_SHADOW + 1.),
-        Press::Down | Press::Chosen => (1., 1.),
+        Press::Hover | Press::MainHover => (-1., KEY_SHADOW + 1.),
+        Press::Down | Press::MainDown | Press::Chosen => (1., 1.),
     };
     let r = r.translate(Vec2::splat(lift));
     parts.push(Shape::rect_filled(
@@ -606,7 +606,7 @@ pub fn key_face(g: &Painter, r: Rect, fill: C, press: Press, p: &Palette) {
 pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
     let night = p.look.night;
     let fill = match press {
-        Press::Main => p.accent(),
+        Press::Main | Press::MainHover | Press::MainDown => p.accent(),
         Press::Hover | Press::Down | Press::Chosen => p.layer(),
         Press::Up => p.surface(),
     };

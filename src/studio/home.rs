@@ -107,9 +107,17 @@ pub struct Art<'a> {
 }
 
 impl Studio {
+    /// Agents at work, and turns waiting for one. The room lists at most one
+    /// run for an agent, however many jobs it holds.
+    pub(super) fn workload(&self) -> (usize, usize) {
+        let queued = items(&self.runtime, "jobs")
+            .iter()
+            .filter(|j| j["state"] == "queued");
+        (items(&self.runtime, "runs").len(), queued.count())
+    }
     fn home(&self) -> Home {
         let jobs = items(&self.runtime, "jobs");
-        let count = |state: &str| jobs.iter().filter(|j| j["state"] == state).count();
+        let (working, queued) = self.workload();
         let first = |state: &str| jobs.iter().find(|j| j["state"] == state);
         let stuck = jobs
             .iter()
@@ -151,8 +159,8 @@ impl Studio {
             next,
             done,
             total,
-            working: count("running"),
-            queued: count("queued"),
+            working,
+            queued,
             reviews: self.review_count(),
             waiting,
             crew: self.members(),

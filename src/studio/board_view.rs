@@ -494,6 +494,7 @@ pub(super) fn task_row(
     if !ui.is_rect_visible(b) {
         return false;
     }
+    let light = p.light;
     // Cartridges are dark in either finish.
     let p = if p.comic() { p } else { p.on_dark() };
     let res = ui.interact(
@@ -546,7 +547,7 @@ pub(super) fn task_row(
     let done = item.lane == 4 && !list;
     let wide = list && q.width() > 355.;
     let muted = if !p.comic() {
-        console::DISPLAY_INK
+        console::board::tape_ink(light)
     } else if done {
         p.quiet
     } else {
@@ -641,18 +642,23 @@ pub(super) fn task_row(
         String::new()
     };
     let width = end - x;
+    let heading = if p.comic() {
+        design::bold(if done { 13.5 } else { 14.5 })
+    } else {
+        design::tape(12.5)
+    };
     if !p.comic() {
         let single = list
             || done
-            || g.layout_no_wrap(name.to_owned(), design::bold(14.5), ink)
+            || g.layout_no_wrap(name.to_owned(), heading.clone(), ink)
                 .size()
                 .x
                 <= width;
-        let top = y + if done { 10. } else { 8. };
+        let top = y + 8.;
         let tail = if pips && !wide { 38. } else { 0. };
-        let height = if single { 25. } else { 43. };
+        let height = if single { 26. } else { 38. };
         let strip = design::rect(x - 5., top, width + tail + 10., height);
-        console::board::label_strip(&g, strip);
+        console::board::label_strip(&g, strip, p);
         if pips && !wide {
             console::board::pips(&g, right + 3., top + 13., item.priority);
         }
@@ -661,12 +667,16 @@ pub(super) fn task_row(
         &g,
         design::rect(
             x,
-            y + if done { 13. } else { 10. },
+            y + match (p.comic(), done) {
+                (true, true) => 13.,
+                (true, false) => 10.,
+                (false, _) => 14.,
+            },
             width,
             if list || done { 21. } else { 41. },
         ),
         &format!("{priority}{name}"),
-        design::bold(if done { 13.5 } else { 14.5 }),
+        heading,
         muted,
         if list || done { 1 } else { 2 },
     );
@@ -844,22 +854,8 @@ impl Studio {
         }
         ui.add_space(11.);
     }
-    pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        // Five columns stay down to about 760 px of window; lane tabs only below that.
-        let compact = ui.available_width() < 700.;
-        let narrow = ui.available_width() < 535.;
-        if self.native {
-            egui::TopBottomPanel::bottom("board-goal")
-                .frame(
-                    Frame::new()
-                        .fill(p.base)
-                        .inner_margin(Margin::symmetric(0, 6)),
-                )
-                .resizable(false)
-                .show_inside(ui, |ui| {
-                    self.goal_input(ui, p, true);
-                });
-        }
+    /// The row above the columns: the filter, what is shown, and a new task.
+    fn board_tools(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
         ui.horizontal_wrapped(|ui| {
             if !narrow {
                 ui.label(design::title("Board", 23.));
@@ -905,7 +901,7 @@ impl Studio {
                 if !compact
                     && !self.list
                     && ui
-                        .selectable_label(self.fit_lanes, "Fit lanes")
+                        .add(design::toggle(self.fit_lanes, "Fit lanes"))
                         .on_hover_text("Show only lanes that have cards. Every lane returns while you drag.")
                         .clicked()
                 {
@@ -914,7 +910,7 @@ impl Studio {
                 if !narrow
                     && !self.list
                     && ui
-                        .selectable_label(self.following, "Follow")
+                        .add(design::toggle(self.following, "Follow"))
                         .on_hover_text("Follow active cards")
                         .clicked()
                 {
@@ -923,6 +919,35 @@ impl Studio {
                 }
             });
         });
+    }
+    pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
+        // Five columns stay down to about 760 px of window; lane tabs only below that.
+        let compact = ui.available_width() < 700.;
+        let narrow = ui.available_width() < 535.;
+        if self.native {
+            let frame = if p.comic() {
+                Frame::new()
+                    .fill(p.base)
+                    .inner_margin(Margin::symmetric(0, 6))
+            } else {
+                design::boxed(p, 12).outer_margin(Margin {
+                    top: 12,
+                    ..Default::default()
+                })
+            };
+            egui::TopBottomPanel::bottom("board-goal")
+                .frame(frame)
+                .show_separator_line(p.comic())
+                .resizable(false)
+                .show_inside(ui, |ui| {
+                    self.goal_input(ui, p, true);
+                });
+        }
+        if p.comic() {
+            self.board_tools(ui, p, compact, narrow);
+        } else {
+            design::boxed(p, 12).show(ui, |ui| self.board_tools(ui, p, compact, narrow));
+        }
         ui.add_space(4.);
         if !self.native {
             self.band(ui, p);
@@ -943,7 +968,7 @@ impl Studio {
             if p.comic() {
                 comic::board::heading(g, r, name, n, p.stages[i], roll, p);
             } else {
-                console::board::heading(g, r, name, n, p.stages[i], roll, p);
+                console::board::heading(g, r, name, n, p.on_dark().stages[i], roll, p);
             }
         };
         if self.list {
@@ -1052,6 +1077,9 @@ impl Studio {
             if shown.is_empty() {
                 shown.push(0);
             }
+            if !p.comic() {
+                ui.spacing_mut().item_spacing.x = console::board::GAP;
+            }
             ui.columns(shown.len(), |cols| {
                 for (j, cell) in cols.iter_mut().enumerate() {
                     let i = shown[j];
@@ -1086,8 +1114,13 @@ impl Studio {
                     } else {
                         console::board::column(g, zone, p.stages[i], over, p);
                     }
+                    let inside = if p.comic() {
+                        Margin::symmetric(8, 3)
+                    } else {
+                        console::board::INSIDE
+                    };
                     Frame::new()
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .inner_margin(inside)
                         .show(cell, |ui| {
                             ui.set_width(ui.available_width());
                             if !compact {
@@ -1120,7 +1153,7 @@ impl Studio {
                                     "Show completed"
                                 };
                                 ui.horizontal(|ui| {
-                                    if ui.small_button(name).clicked() {
+                                    if ui.button(name).clicked() {
                                         self.show_done = !self.show_done;
                                     }
                                 });
@@ -1147,7 +1180,7 @@ impl Studio {
                             }
                             ScrollArea::vertical()
                                 .id_salt(("lane", i))
-                                .max_height((zone.bottom() - ui.cursor().top() - 4.).max(1.))
+                                .max_height((zone.bottom() - ui.cursor().top() - f32::from(inside.bottom).max(4.)).max(1.))
                                 .auto_shrink([false, false])
                                 .show_viewport(ui, |ui, view| {
                                     let gap = ui.spacing().item_spacing.y;

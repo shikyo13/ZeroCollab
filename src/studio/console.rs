@@ -1,7 +1,6 @@
-//! Studio-console drawing pieces: metal modules, key caps, displays,
-//! segment digits, dot-matrix text, meters, knobs, faders, scopes and
-//! patch cables. The turned and moulded parts are rendered by
-//! `art/console.py`; everything that shows a value is drawn here.
+//! Studio-console drawing pieces: metal modules, key caps, displays, segment
+//! digits, lit lettering, knobs, switches and patch cables. The materials are
+//! pictures from `sheet`; everything that shows a value is drawn here.
 use super::{design::rgb, looks::Press, *};
 use egui::{
     Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, epaint::RectShape, pos2, vec2,
@@ -9,8 +8,11 @@ use egui::{
 use std::f32::consts::PI;
 pub mod board;
 pub mod chat;
+pub mod frame;
 pub mod home;
 pub mod live;
+pub mod sheet;
+pub use sheet::{Hardware, Kit};
 
 /// Glass, lit text and unlit text of a display.
 pub const DISPLAY: C = C::from_rgb(0x0f, 0x10, 0x11);
@@ -25,74 +27,12 @@ pub const TAPE: C = C::from_rgb(0xf3, 0xef, 0xe2);
 pub const TAPE_INK: C = C::from_rgb(0x1c, 0x1b, 0x18);
 /// Colour of an unlit segment, meter step or dot.
 const UNLIT: C = C::from_rgb(0x20, 0x20, 0x20);
-/// Darkness of the shadow a key throws on the panel.
-const KEY_SHADOW: u8 = 90;
-/// Edge of a key cap texture kept unstretched, as a fraction of the cap.
-const KEY_CORNER_UV: f32 = 0.21;
-/// The same edge on screen, in points.
-const KEY_CORNER: f32 = 13.;
-/// Transparent rim around the cap in its texture.
-const KEY_RIM_UV: f32 = 0.016;
-/// Screw head size and its distance from a module's corner.
-const SCREW: f32 = 12.;
-const SCREW_INSET: f32 = 11.;
+/// Rivet size and its distance from a module's corner.
+const RIVET: f32 = 11.;
+const RIVET_INSET: f32 = 12.5;
 /// Corner radius of metal modules.
-const MODULE_ROUND: f32 = 8.;
+const MODULE_ROUND: f32 = 6.;
 
-/// Rendered hardware, one texture each.
-#[derive(Clone, Copy)]
-pub struct Kit {
-    knob: TextureId,
-    fader: TextureId,
-    screw: TextureId,
-    lens: TextureId,
-    lever: [TextureId; 2],
-    jog: TextureId,
-    pub key: TextureId,
-}
-const PARTS: [&[u8]; 8] = [
-    include_bytes!("console/knob.webp"),
-    include_bytes!("console/fader.webp"),
-    include_bytes!("console/screw.webp"),
-    include_bytes!("console/lens.webp"),
-    include_bytes!("console/lever-off.webp"),
-    include_bytes!("console/lever-on.webp"),
-    include_bytes!("console/jog.webp"),
-    include_bytes!("console/key.webp"),
-];
-/// Keeps the hardware textures alive.
-#[derive(Default)]
-pub struct Hardware {
-    parts: Vec<egui::TextureHandle>,
-}
-impl Hardware {
-    pub fn kit(&mut self, ctx: &egui::Context) -> Option<Kit> {
-        if self.parts.is_empty() {
-            for part in PARTS {
-                let im =
-                    image::load_from_memory_with_format(part, image::ImageFormat::WebP).ok()?;
-                let size = [im.width() as usize, im.height() as usize];
-                let im = egui::ColorImage::from_rgba_unmultiplied(size, im.into_rgba8().as_raw());
-                let filter = egui::TextureOptions::LINEAR
-                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
-                self.parts
-                    .push(ctx.load_texture("Console part", im, filter));
-            }
-        }
-        let [knob, fader, screw, lens, off, on, jog, key] =
-            <[TextureId; 8]>::try_from(self.parts.iter().map(|t| t.id()).collect::<Vec<_>>())
-                .ok()?;
-        Some(Kit {
-            knob,
-            fader,
-            screw,
-            lens,
-            lever: [off, on],
-            jog,
-            key,
-        })
-    }
-}
 const WHOLE: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
 
 fn image(g: &Painter, tex: TextureId, r: Rect, turn: f32) {
@@ -110,6 +50,17 @@ pub fn blend(r: Rect, top: C, bottom: C) -> Shape {
     mesh.colored_vertex(r.right_top(), top);
     mesh.colored_vertex(r.right_bottom(), bottom);
     mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh.into()
+}
+/// A sideways blend between two colours.
+pub fn across(r: Rect, left: C, right: C) -> Shape {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(r.left_top(), left);
+    mesh.colored_vertex(r.right_top(), right);
+    mesh.colored_vertex(r.right_bottom(), right);
+    mesh.colored_vertex(r.left_bottom(), left);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     mesh.into()
@@ -145,58 +96,70 @@ impl Metal {
         }
     }
 }
-/// The desk the modules are bolted to.
+/// The desk the modules are bolted to, lit from above its middle.
 pub fn desk(g: &Painter, r: Rect, p: Paint) {
-    let (top, bottom) = if p.light {
-        (rgb(0xaaacb1), rgb(0x7f8186))
+    const COLUMNS: u32 = 12;
+    const ROWS: u32 = 8;
+    let (near, far) = if p.light {
+        (rgb(0xb3b5ba), rgb(0x7c7e83))
     } else {
-        (rgb(0x17181a), rgb(0x0b0b0d))
+        (rgb(0x2c2d31), rgb(0x0c0c0e))
     };
-    g.add(blend(r, top, bottom));
-}
-/// A bolted panel. Small ones go without screws.
-pub fn module(g: &Painter, r: Rect, p: Paint) {
-    let m = Metal::new(p.light);
-    g.add(
-        RectShape::filled(
-            r.translate(vec2(0., 2.)),
-            MODULE_ROUND,
-            C::from_black_alpha(60),
-        )
-        .with_blur_width(5.),
-    );
-    g.rect_filled(r, MODULE_ROUND, m.bottom);
-    // The rounded rows keep the plain colour, the blend fills between them.
-    let band = r.shrink2(vec2(0., MODULE_ROUND));
-    if band.is_positive() {
-        let cap = Rect::from_min_max(r.min, pos2(r.right(), r.top() + MODULE_ROUND * 2.));
-        g.rect_filled(cap, MODULE_ROUND, m.top);
-        g.add(blend(band, m.top, m.bottom));
+    let mut mesh = Mesh::default();
+    for y in 0..=ROWS {
+        for x in 0..=COLUMNS {
+            let part = vec2(x as f32 / COLUMNS as f32, y as f32 / ROWS as f32);
+            // Reaches the far colour in the bottom corners.
+            let away = vec2((part.x - 0.5) * 2., part.y).length() / 2f32.sqrt();
+            mesh.colored_vertex(r.min + part * r.size(), mix(near, far, away));
+            if x < COLUMNS && y < ROWS {
+                let a = y * (COLUMNS + 1) + x;
+                mesh.add_triangle(a, a + 1, a + COLUMNS + 2);
+                mesh.add_triangle(a, a + COLUMNS + 2, a + COLUMNS + 1);
+            }
+        }
     }
-    g.rect_stroke(r, MODULE_ROUND, (1., m.seam), StrokeKind::Inside);
-    g.line_segment(
-        [
-            pos2(r.left() + MODULE_ROUND, r.top() + 1.5),
-            pos2(r.right() - MODULE_ROUND, r.top() + 1.5),
-        ],
-        (1., m.shine),
-    );
+    g.add(mesh);
 }
-/// Screws in the corners of a module that has bare metal there.
+/// A brushed panel. Small ones go without rivets.
+pub fn module(g: &Painter, r: Rect, p: Paint) {
+    let mut parts = Vec::with_capacity(2);
+    plate(&mut parts, r, p);
+    g.extend(parts);
+}
+pub fn plate(parts: &mut Vec<Shape>, r: Rect, p: Paint) {
+    if let Some(kit) = p.kit {
+        parts.push(kit.stretch(&sheet::MODULE, r));
+        parts.push(kit.grain(r.shrink(1.)));
+    } else {
+        parts.push(Shape::rect_filled(r, MODULE_ROUND, Metal::new(p.light).top));
+    }
+}
+/// Room inside a module for a page's own layout.
+const INSET: Vec2 = vec2(20., 16.);
+/// The rest of `ui` as a module of its own on the console, and as it is on
+/// the comic's page.
+pub fn inset(ui: &mut egui::Ui, p: Paint) -> egui::Ui {
+    let r = ui.available_rect_before_wrap();
+    if p.comic() {
+        return ui.new_child(egui::UiBuilder::new().max_rect(r));
+    }
+    module(ui.painter(), r, p);
+    screws(ui.painter(), r, p);
+    ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(INSET)))
+}
+/// Rivets in the corners of a module that has bare metal there.
 pub fn screws(g: &Painter, r: Rect, p: Paint) {
     let Some(kit) = p.kit else { return };
-    let inner = r.shrink(SCREW_INSET);
-    for (i, at) in [
+    let inner = r.shrink(RIVET_INSET);
+    for at in [
         inner.left_top(),
         inner.right_top(),
         inner.left_bottom(),
         inner.right_bottom(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let spot = Rect::from_center_size(at, Vec2::splat(SCREW));
-        image(g, kit.screw, spot, i as f32 * 1.3);
+    ] {
+        let spot = Rect::from_center_size(at, Vec2::splat(RIVET));
+        g.add(kit.place(&sheet::RIVET, spot));
     }
 }
 
@@ -204,50 +167,101 @@ pub fn screws(g: &Painter, r: Rect, p: Paint) {
 pub fn mono(size: f32) -> egui::FontId {
     egui::FontId::monospace(size)
 }
+/// Lit capitals on a display, with the glow around them.
+pub fn lit(g: &Painter, at: Pos2, anchor: egui::Align2, text: &str, size: f32, c: C) -> Rect {
+    let words = g.layout_no_wrap(text.into(), design::lit(size), c);
+    let r = anchor.anchor_size(at, words.size());
+    glowing(g, r.min, words, c);
+    r
+}
+/// Lit capitals over up to `rows` lines, cut where the room ends. Returns the
+/// height they take.
+pub fn lit_text(g: &Painter, r: Rect, text: &str, size: f32, c: C, rows: usize) -> f32 {
+    let mut job =
+        egui::text::LayoutJob::simple(text.into(), design::lit(size), c, r.width().max(1.));
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    let words = g.layout_job(job);
+    let height = words.size().y;
+    glowing(g, r.min, words, c);
+    height
+}
+/// Copies of the text that make up its glow, at each distance in points.
+const GLOW: [(f32, u8); 2] = [(1.2, 14), (2.8, 9)];
+const GLOW_COPIES: usize = 8;
+fn glowing(g: &Painter, at: Pos2, words: Arc<egui::Galley>, c: C) {
+    // Unlit print has no glow.
+    if c != DISPLAY_DIM {
+        for (away, strength) in GLOW {
+            for i in 0..GLOW_COPIES {
+                let turn = i as f32 * 2. * PI / GLOW_COPIES as f32;
+                g.galley_with_override_text_color(
+                    at + Vec2::angled(turn) * away,
+                    words.clone(),
+                    design::alpha(c, strength),
+                );
+            }
+        }
+    }
+    g.galley(at, words, c);
+}
 /// A display of figures, each under its name, side by side.
-pub fn readouts(g: &Painter, r: Rect, facts: &[(&str, String)], c: C) {
-    display(g, r);
+pub fn readouts(g: &Painter, r: Rect, facts: &[(&str, String)], c: C, p: Paint) {
+    display(g, r, p);
+    figures(g, r, facts, c);
+}
+/// The figures alone, for a display that shows more than them.
+pub fn figures(g: &Painter, r: Rect, facts: &[(&str, String)], c: C) {
     let w = r.width() / facts.len().max(1) as f32;
     for (i, (name, value)) in facts.iter().enumerate() {
         let x = r.left() + i as f32 * w + 10.;
         let g = g
             .with_clip_rect(design::rect(x, r.top(), w - 12., r.height()).intersect(g.clip_rect()));
-        design::label(&g, x, r.top() + 15., name, mono(11.5), DISPLAY_DIM);
-        design::label(&g, x, r.top() + 34., value, mono(15.), c);
+        let left = egui::Align2::LEFT_CENTER;
+        lit(&g, pos2(x, r.top() + 15.), left, name, 11., DISPLAY_DIM);
+        lit(&g, pos2(x, r.top() + 33.), left, value, 15., c);
     }
 }
 /// Height of a row of figures.
 pub const READOUT: f32 = 48.;
-/// One segment for each task, lit when it is done.
-pub fn tally(g: &Painter, r: Rect, done: usize, of: usize, c: C) {
-    /// More tasks than this share the segments between them.
-    const MOST: usize = 24;
-    display(g, r);
-    let inner = r.shrink(5.);
-    let n = of.clamp(1, MOST);
-    let lit = if of > MOST { done * n / of } else { done };
-    let step = inner.width() / n as f32;
+/// Most segments of a tally. More tasks than this share them.
+const SEGMENTS_MOST: usize = 16;
+/// A column with one segment for each task, lit from below as they finish.
+pub fn tally(g: &Painter, r: Rect, done: usize, of: usize, c: C, p: Paint) {
+    display(g, r, p);
+    let inner = r.shrink(6.);
+    let n = of.clamp(1, SEGMENTS_MOST);
+    let on = if of > n { done * n / of } else { done };
+    let step = inner.height() / n as f32;
     for i in 0..n {
-        let part = design::rect(
-            inner.left() + i as f32 * step + 1.,
-            inner.top(),
-            step - 2.,
-            inner.height(),
-        );
-        g.rect_filled(part, 1.5, if i < lit { c } else { UNLIT });
+        let top = inner.bottom() - (i + 1) as f32 * step + 1.;
+        let part = design::rect(inner.left(), top, inner.width(), step - 2.);
+        let mut parts = Vec::with_capacity(2);
+        if i < on {
+            let halo = RectShape::filled(part.expand(1.), 2., design::alpha(c, 110));
+            parts.push(halo.with_blur_width(6.).into());
+        }
+        let fill = if i < on { c } else { UNLIT };
+        parts.push(Shape::rect_filled(part, 1.5, fill));
+        g.extend(parts);
     }
 }
-/// A module's printed heading with a rule to its right edge. The lamp shows
-/// its colour and whether it is lit.
-pub fn heading(g: &Painter, r: Rect, first: &str, second: &str, lit: Option<(C, bool)>, p: Paint) {
+/// A module's printed heading with a rule to its right edge: a quiet number, a
+/// name and a quiet note. The lamp shows its colour and whether it is lit.
+pub fn heading(g: &Painter, r: Rect, words: [&str; 3], lit: Option<(C, bool)>, p: Paint) {
     let y = r.top() + 10.;
     let mut x = r.left();
-    for (text, c) in [(first, p.quiet), (second, p.ink)] {
+    let [number, name, note] = words;
+    let quiet = design::caption(LEGEND);
+    for (text, font, c) in [
+        (number, quiet.clone(), p.quiet),
+        (name, design::bold(LEGEND), p.ink),
+        (note, quiet, p.quiet),
+    ] {
         if text.is_empty() {
             continue;
         }
-        let c = if second.is_empty() { p.ink } else { c };
-        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), design::bold(15.), c);
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, c);
         job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - x - 20.).max(1.));
         let words = g.layout_job(job);
         let w = words.size().x;
@@ -262,6 +276,10 @@ pub fn heading(g: &Painter, r: Rect, first: &str, second: &str, lit: Option<(C, 
         g.hline(x + 2.0..=r.right(), y + 0.5, (1., p.line));
     }
 }
+/// Size of the words on a key.
+pub const KEY_WORDS: f32 = 13.5;
+/// Size of printed headings.
+const LEGEND: f32 = 13.;
 /// A key whose cap carries a short word and whose name says what it does.
 pub fn legend(ui: &egui::Ui, r: Rect, word: &str, name: &str, on: bool, p: Paint) -> bool {
     let res = design::hit(ui, r, name, ("legend", name)).on_hover_text(name);
@@ -279,135 +297,69 @@ pub fn legend(ui: &egui::Ui, r: Rect, word: &str, name: &str, on: bool, p: Paint
     design::center(
         g,
         r.center().x,
-        r.center().y - 1.,
+        r.center().y + if on { TRAVEL } else { 0. } + 0.5,
         word,
-        design::bold(14.),
+        design::bold(KEY_WORDS),
         p.ink,
     );
     res.clicked()
 }
 
 /// A recessed display or text field.
-pub fn well(parts: &mut Vec<Shape>, r: Rect, round: f32) {
-    parts.push(Shape::rect_filled(
-        r.translate(vec2(0., 1.)),
-        round,
-        C::from_white_alpha(70),
-    ));
-    parts.push(Shape::rect_filled(r, round, DISPLAY));
-    let lip = r.shrink2(vec2(round * 0.6, 0.));
-    parts.push(blend(
-        Rect::from_min_max(
-            lip.min + vec2(0., 1.),
-            pos2(lip.right(), (lip.top() + 6.).min(lip.bottom())),
-        ),
-        C::BLACK,
-        C::TRANSPARENT,
-    ));
-    parts.push(Shape::rect_stroke(
-        r,
-        round,
-        Stroke::new(1_f32, C::BLACK),
-        StrokeKind::Inside,
-    ));
+pub fn well(parts: &mut Vec<Shape>, r: Rect, p: Paint) {
+    parts.push(match p.kit {
+        Some(kit) => kit.stretch(&sheet::DISPLAY, r),
+        None => Shape::rect_filled(r, 6., DISPLAY),
+    });
 }
-pub fn display(g: &Painter, r: Rect) {
-    let mut parts = Vec::with_capacity(4);
-    well(&mut parts, r, 5.);
+pub fn display(g: &Painter, r: Rect, p: Paint) {
+    let mut parts = Vec::with_capacity(1);
+    well(&mut parts, r, p);
     g.extend(parts);
 }
 
-/// A moulded key cap. `tex` is the rendered cap, tinted here.
-pub fn key(parts: &mut Vec<Shape>, r: Rect, press: Press, light: bool, tex: Option<TextureId>) {
-    let base = if light { rgb(0xf4f5f6) } else { rgb(0x43454b) };
-    let (tint, drop) = match press {
-        Press::Up => (base, 0.),
-        Press::Hover => (mix(base, C::WHITE, if light { 0.6 } else { 0.12 }), 0.),
-        Press::Down => (mix(base, C::BLACK, 0.1), 1.5),
-        Press::Chosen => (mix(base, C::BLACK, if light { 0.14 } else { 0.25 }), 1.),
-        Press::Main => (ORANGE, 0.),
+/// How far a key sinks when it is held down or switched on.
+const TRAVEL: f32 = 2.;
+/// A moulded key cap.
+pub fn key(parts: &mut Vec<Shape>, r: Rect, press: Press, p: Paint) {
+    let (part, sunk) = match press {
+        Press::Up => (&sheet::KEY, false),
+        Press::Hover => (&sheet::KEY_HOVER, false),
+        Press::Down | Press::Chosen => (&sheet::KEY_DOWN, true),
+        Press::Main => (&sheet::MAIN, false),
+        Press::MainHover => (&sheet::MAIN_HOVER, false),
+        Press::MainDown => (&sheet::MAIN, true),
     };
-    if drop < 1.5 {
-        parts.push(
-            RectShape::filled(
-                r.translate(vec2(0., 2.)),
-                6.,
-                C::from_black_alpha(KEY_SHADOW),
-            )
-            .with_blur_width(3.)
-            .into(),
-        );
-    }
-    let r = r.translate(vec2(0., drop));
-    match tex {
-        Some(tex) => parts.push(nine_slice(tex, r, tint)),
-        None => parts.push(Shape::rect_filled(r, 6., tint)),
-    }
+    let r = r.translate(vec2(0., if sunk { TRAVEL } else { 0. }));
+    parts.push(match p.kit {
+        Some(kit) => kit.stretch(part, r),
+        None => Shape::rect_filled(r, 6., Metal::new(p.light).bottom),
+    });
     if press == Press::Chosen {
-        let bar = Rect::from_min_max(
-            pos2(r.left() + 7., r.bottom() - 6.),
-            pos2(r.right() - 7., r.bottom() - 3.5),
-        );
-        parts.push(
-            RectShape::filled(bar.expand(2.), 3., design::alpha(ORANGE, 90))
-                .with_blur_width(4.)
-                .into(),
-        );
-        parts.push(Shape::rect_filled(bar, 1.5, ORANGE));
+        lamp_parts(parts, r.right_top() + vec2(-8., 8.), 3., GREEN, true);
     }
-}
-fn nine_slice(tex: TextureId, r: Rect, tint: C) -> Shape {
-    let edge = KEY_CORNER.min(r.height() / 2.).min(r.width() / 2.);
-    let xs = [r.left(), r.left() + edge, r.right() - edge, r.right()];
-    let ys = [r.top(), r.top() + edge, r.bottom() - edge, r.bottom()];
-    let uv = [
-        KEY_RIM_UV,
-        KEY_CORNER_UV,
-        1. - KEY_CORNER_UV,
-        1. - KEY_RIM_UV,
-    ];
-    let mut mesh = Mesh::with_texture(tex);
-    for y in 0..4 {
-        for x in 0..4 {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(xs[x], ys[y]),
-                uv: pos2(uv[x], uv[y]),
-                color: tint,
-            });
-        }
-    }
-    for y in 0..3u32 {
-        for x in 0..3u32 {
-            let a = y * 4 + x;
-            mesh.add_triangle(a, a + 1, a + 5);
-            mesh.add_triangle(a, a + 5, a + 4);
-        }
-    }
-    mesh.into()
 }
 /// Draws a key cap for a page that lays out its own buttons.
 pub fn cap(g: &Painter, r: Rect, press: Press, p: Paint) {
     let mut parts = Vec::with_capacity(4);
-    key(&mut parts, r, press, p.light, p.kit.map(|k| k.key));
+    key(&mut parts, r, press, p);
     g.extend(parts);
 }
 
 /// A status lamp with its glow.
 pub fn lamp(g: &Painter, at: Pos2, size: f32, c: C, on: bool) {
+    let mut parts = Vec::with_capacity(2);
+    lamp_parts(&mut parts, at, size, c, on);
+    g.extend(parts);
+}
+/// Colour of a lamp that is off.
+const LAMP_OFF: C = C::from_rgb(0x4c, 0x4f, 0x55);
+fn lamp_parts(parts: &mut Vec<Shape>, at: Pos2, size: f32, c: C, on: bool) {
     if on {
-        design::glow(g, at, size * 2.4, c, 110);
+        parts.push(design::halo(at, size * 2.8, c, 150));
     }
-    g.circle(
-        at,
-        size,
-        if on { c } else { mix(c, C::BLACK, 0.78) },
-        (1., C::from_black_alpha(170)),
-    );
-    g.circle_filled(
-        at - Vec2::splat(size * 0.3),
-        size * 0.28,
-        C::from_white_alpha(if on { 190 } else { 45 }),
-    );
+    let c = if on { c } else { LAMP_OFF };
+    parts.push(Shape::circle_filled(at, size, c));
 }
 
 /// Segment bars A to G in a 46 by 72 cell: x, y, width, height.
@@ -499,145 +451,27 @@ pub fn digits(g: &Painter, at: Pos2, height: f32, text: &str, c: C) -> f32 {
                     (a.x, a.y + t),
                 ]
             };
-            g.add(Shape::convex_polygon(
-                points.into_iter().map(|(x, y)| place(x, y)).collect(),
-                if on { c } else { UNLIT },
-                Stroke::NONE,
-            ));
+            let points: Vec<Pos2> = points.into_iter().map(|(x, y)| place(x, y)).collect();
+            if on {
+                for (wide, strength) in [(9., 16), (5., 30)] {
+                    let halo = Stroke::new(wide * k, design::alpha(c, strength));
+                    g.add(Shape::closed_line(points.clone(), halo));
+                }
+            }
+            let fill = if on { c } else { UNLIT };
+            g.add(Shape::convex_polygon(points, fill, Stroke::NONE));
         }
         x += CELL.x;
     }
     x * k
 }
 
-/// Columns of a 5 by 7 dot character, lowest bit at the top.
-fn dots(ch: char) -> [u8; 5] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x7e, 0x11, 0x11, 0x11, 0x7e],
-        'B' => [0x7f, 0x49, 0x49, 0x49, 0x36],
-        'C' => [0x3e, 0x41, 0x41, 0x41, 0x22],
-        'D' => [0x7f, 0x41, 0x41, 0x22, 0x1c],
-        'E' => [0x7f, 0x49, 0x49, 0x49, 0x41],
-        'F' => [0x7f, 0x09, 0x09, 0x09, 0x01],
-        'G' => [0x3e, 0x41, 0x49, 0x49, 0x7a],
-        'H' => [0x7f, 0x08, 0x08, 0x08, 0x7f],
-        'I' => [0x00, 0x41, 0x7f, 0x41, 0x00],
-        'J' => [0x20, 0x40, 0x41, 0x3f, 0x01],
-        'K' => [0x7f, 0x08, 0x14, 0x22, 0x41],
-        'L' => [0x7f, 0x40, 0x40, 0x40, 0x40],
-        'M' => [0x7f, 0x02, 0x0c, 0x02, 0x7f],
-        'N' => [0x7f, 0x04, 0x08, 0x10, 0x7f],
-        'O' => [0x3e, 0x41, 0x41, 0x41, 0x3e],
-        'P' => [0x7f, 0x09, 0x09, 0x09, 0x06],
-        'Q' => [0x3e, 0x41, 0x51, 0x21, 0x5e],
-        'R' => [0x7f, 0x09, 0x19, 0x29, 0x46],
-        'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
-        'T' => [0x01, 0x01, 0x7f, 0x01, 0x01],
-        'U' => [0x3f, 0x40, 0x40, 0x40, 0x3f],
-        'V' => [0x1f, 0x20, 0x40, 0x20, 0x1f],
-        'W' => [0x3f, 0x40, 0x38, 0x40, 0x3f],
-        'X' => [0x63, 0x14, 0x08, 0x14, 0x63],
-        'Y' => [0x07, 0x08, 0x70, 0x08, 0x07],
-        'Z' => [0x61, 0x51, 0x49, 0x45, 0x43],
-        '0' => [0x3e, 0x51, 0x49, 0x45, 0x3e],
-        '1' => [0x00, 0x42, 0x7f, 0x40, 0x00],
-        '2' => [0x42, 0x61, 0x51, 0x49, 0x46],
-        '3' => [0x21, 0x41, 0x45, 0x4b, 0x31],
-        '4' => [0x18, 0x14, 0x12, 0x7f, 0x10],
-        '5' => [0x27, 0x45, 0x45, 0x45, 0x39],
-        '6' => [0x3c, 0x4a, 0x49, 0x49, 0x30],
-        '7' => [0x01, 0x71, 0x09, 0x05, 0x03],
-        '8' => [0x36, 0x49, 0x49, 0x49, 0x36],
-        '9' => [0x06, 0x49, 0x49, 0x29, 0x1e],
-        '.' | '…' => [0x00, 0x60, 0x60, 0x00, 0x00],
-        ',' => [0x00, 0x50, 0x30, 0x00, 0x00],
-        ':' => [0x00, 0x36, 0x36, 0x00, 0x00],
-        '-' | '–' => [0x08, 0x08, 0x08, 0x08, 0x08],
-        '_' => [0x40, 0x40, 0x40, 0x40, 0x40],
-        '/' => [0x20, 0x10, 0x08, 0x04, 0x02],
-        '+' => [0x08, 0x08, 0x3e, 0x08, 0x08],
-        '%' => [0x23, 0x13, 0x08, 0x64, 0x62],
-        '!' => [0x00, 0x00, 0x5f, 0x00, 0x00],
-        '?' => [0x02, 0x01, 0x51, 0x09, 0x06],
-        '\'' | '’' => [0x00, 0x05, 0x03, 0x00, 0x00],
-        '"' => [0x00, 0x07, 0x00, 0x07, 0x00],
-        '(' => [0x00, 0x1c, 0x22, 0x41, 0x00],
-        ')' => [0x00, 0x41, 0x22, 0x1c, 0x00],
-        '@' => [0x32, 0x49, 0x79, 0x41, 0x3e],
-        '#' => [0x14, 0x7f, 0x14, 0x7f, 0x14],
-        '&' => [0x36, 0x49, 0x55, 0x22, 0x50],
-        '>' | '→' => [0x08, 0x1c, 0x2a, 0x08, 0x08],
-        '=' => [0x14, 0x14, 0x14, 0x14, 0x14],
-        '·' => [0x00, 0x18, 0x18, 0x00, 0x00],
-        ' ' => [0; 5],
-        _ => [0x7f, 0x41, 0x41, 0x41, 0x7f],
-    }
-}
-/// Width of dot-matrix text whose dots are `dot` points apart.
-pub fn matrix_width(text: &str, dot: f32) -> f32 {
-    text.chars().count() as f32 * 6. * dot
-}
-/// Dot spacing that lands on whole pixels, so every dot is the same size.
-fn on_pixels(g: &Painter, dot: f32) -> f32 {
-    let density = g.ctx().pixels_per_point();
-    (dot * density).round().max(1.) / density
-}
-/// Dots closer than this, in pixels, are drawn touching.
-const SOLID_DOTS: f32 = 3.;
-/// One line of dot-matrix text, cut to `width`. Seven dots tall.
-pub fn matrix(g: &Painter, at: Pos2, width: f32, dot: f32, text: &str, c: C) {
-    let dot = on_pixels(g, dot);
-    let density = g.ctx().pixels_per_point();
-    let at = (at.to_vec2() * density).round().to_pos2() / density;
-    let fits = (width / (6. * dot)) as usize;
-    let mut mesh = Mesh::default();
-    let gap = if dot * density < SOLID_DOTS {
-        0.
-    } else {
-        1. / density
-    };
-    let size = Vec2::splat(dot - gap);
-    for (i, ch) in text.chars().take(fits).enumerate() {
-        for (col, bits) in dots(ch).into_iter().enumerate() {
-            for row in 0..7 {
-                if bits >> row & 1 == 1 {
-                    let min = at + vec2((i * 6 + col) as f32, row as f32) * dot;
-                    mesh.add_colored_rect(Rect::from_min_size(min, size), c);
-                }
-            }
-        }
-    }
-    g.add(mesh);
-}
-
-/// Steps in a level meter, and where it turns red.
-const METER_STEPS: usize = 16;
-const METER_RED: usize = 15;
-/// A level meter from 0 to 1, upright when `r` is taller than wide. Its top
-/// steps turn red.
-pub fn meter(g: &Painter, r: Rect, level: f32, c: C) {
-    let upright = r.height() > r.width();
-    let step = if upright { r.height() } else { r.width() } / METER_STEPS as f32;
-    let lit = (level.clamp(0., 1.) * METER_STEPS as f32).round() as usize;
-    for i in 0..METER_STEPS {
-        let c = if i >= lit {
-            UNLIT
-        } else if i >= METER_RED {
-            RED
-        } else {
-            c
-        };
-        let along = i as f32 * step;
-        let bar = if upright {
-            Rect::from_min_size(
-                pos2(r.left(), r.bottom() - along - step),
-                vec2(r.width(), step - 2.),
-            )
-        } else {
-            Rect::from_min_size(pos2(r.left() + along, r.top()), vec2(step - 2., r.height()))
-        };
-        g.rect_filled(bar, 1., c);
-    }
+/// One line of dot-matrix lettering, cut to `width`.
+pub fn matrix(g: &Painter, at: Pos2, width: f32, size: f32, text: &str, c: C) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), design::dots(size), c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    let words = g.layout_job(job);
+    g.galley(at - vec2(0., words.size().y / 2.), words, c);
 }
 
 /// Turn of a knob from its lowest to its highest setting, radians.
@@ -654,74 +488,33 @@ pub fn knob(g: &Painter, at: Pos2, size: f32, value: f32, stops: usize, p: Paint
             (2., if on { ORANGE } else { p.line }),
         );
     }
-    g.add(
-        RectShape::filled(
-            Rect::from_center_size(at + vec2(0., size * 0.07), Vec2::splat(size)),
-            size / 2.,
-            C::from_black_alpha(100),
-        )
-        .with_blur_width(size * 0.12),
-    );
     if let Some(kit) = p.kit {
-        image(
-            g,
-            kit.knob,
-            Rect::from_center_size(at, Vec2::splat(size)),
-            0.,
-        );
-    } else {
-        g.circle_filled(at, size / 2., rgb(0x26272a));
+        g.add(kit.place(&sheet::KNOB, Rect::from_center_size(at, Vec2::splat(size))));
     }
     g.line_segment(
-        [at + dir(value) * size * 0.18, at + dir(value) * size * 0.37],
-        (size * 0.055, C::WHITE),
+        [at + dir(value) * size * 0.16, at + dir(value) * size * 0.4],
+        (size * 0.048, rgb(0xf4f4f4)),
     );
 }
-/// A fader at `value` from 0 to 1 in an upright slot.
-pub fn fader(g: &Painter, r: Rect, value: f32, p: Paint) {
-    let slot = Rect::from_center_size(r.center(), vec2(5., r.height()));
-    let mut parts = Vec::new();
-    well(&mut parts, slot, 2.5);
-    g.extend(parts);
-    for i in 0..=8 {
-        let y = r.top() + r.height() * i as f32 / 8.;
-        let long = if i % 4 == 0 { 9. } else { 5. };
-        for side in [-1., 1.] {
-            let x = r.center().x + side * 9.;
-            g.line_segment([pos2(x, y), pos2(x + side * long, y)], (1., p.line));
-        }
-    }
-    let y = r.bottom() - value.clamp(0., 1.) * r.height();
-    let cap = Rect::from_center_size(pos2(r.center().x, y), vec2(34., 23.));
-    g.add(
-        RectShape::filled(cap.translate(vec2(0., 3.)), 3., C::from_black_alpha(120))
-            .with_blur_width(6.),
+/// A slide switch, up when on. `up` moves from 0 to 1 as it is flicked.
+pub fn lever(g: &Painter, at: Pos2, height: f32, up: f32, p: Paint) {
+    let Some(kit) = p.kit else { return };
+    let slot = Rect::from_center_size(at, vec2(height / 2., height));
+    let k = height / 48.;
+    let travel = (slot.height() - 28. * k) * (1. - up);
+    let thumb = Rect::from_min_size(
+        slot.min + Vec2::splat(2.) * k + vec2(0., travel),
+        vec2(20., 24.) * k,
     );
-    if let Some(kit) = p.kit {
-        image(g, kit.fader, cap, 0.);
-    }
+    g.add(kit.place(&sheet::LEVER, slot));
+    g.add(kit.place(&sheet::THUMB, thumb));
 }
-/// A bat switch, up when on.
-pub fn lever(g: &Painter, at: Pos2, height: f32, on: bool, p: Paint) {
-    if let Some(kit) = p.kit {
-        let size = vec2(height * 88. / 152., height);
-        image(
-            g,
-            kit.lever[usize::from(on)],
-            Rect::from_center_size(at, size),
-            0.,
-        );
-    }
-}
-/// The steel ring around an agent's display.
-pub fn lens(g: &Painter, at: Pos2, size: f32, p: Paint) {
-    if let Some(kit) = p.kit {
-        image(
-            g,
-            kit.lens,
-            Rect::from_center_size(at, Vec2::splat(size)),
-            0.,
-        );
+/// The round display an agent looks out of, lit in its colour.
+pub fn eye(g: &Painter, at: Pos2, size: f32, hue: C, on: bool, p: Paint) {
+    let Some(kit) = p.kit else { return };
+    g.add(kit.place(&sheet::EYE, Rect::from_center_size(at, Vec2::splat(size))));
+    if on {
+        design::glow(g, at, size * 0.42, hue, 72);
     }
 }
 /// The jog wheel, turned by `angle`.
@@ -737,7 +530,7 @@ pub fn jog(g: &Painter, at: Pos2, size: f32, angle: f32, p: Paint) {
     if let Some(kit) = p.kit {
         image(
             g,
-            kit.jog,
+            kit.jog(),
             Rect::from_center_size(at, Vec2::splat(size)),
             angle,
         );

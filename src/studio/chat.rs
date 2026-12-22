@@ -11,7 +11,7 @@ use egui::{ScrollArea, TextEdit, vec2};
 
 /// Page width at which chats and teammates get a column of their own.
 const LISTED: f32 = 900.;
-const LIST: f32 = 214.;
+const LIST: f32 = 246.;
 /// Height of a chat's key, and of a teammate's.
 const ROOM: f32 = 42.;
 const MATE: f32 = 46.;
@@ -160,6 +160,7 @@ impl Post<'_> {
 impl Studio {
     pub(super) fn chat_view(&mut self, ui: &mut egui::Ui, p: Paint) {
         if !self.native || ui.available_width() < LISTED {
+            let ui = &mut console::inset(ui, p);
             self.conversation(ui, p, false);
             return;
         }
@@ -172,11 +173,13 @@ impl Studio {
             }))
             .show_separator_line(false)
             .show_inside(ui, |ui| {
+                let ui = &mut console::inset(ui, p);
                 ScrollArea::vertical()
                     .id_salt("chat-list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.chat_list(ui, p));
             });
+        let ui = &mut console::inset(ui, p);
         self.conversation(ui, p, true);
     }
     /// Every open chat, then the teammates to ask and what each is doing.
@@ -376,7 +379,10 @@ impl Studio {
                 }
             }
             if ui
-                .selectable_label(self.find_chat || !self.chat_query.is_empty(), "Find")
+                .add(design::toggle(
+                    self.find_chat || !self.chat_query.is_empty(),
+                    "Find",
+                ))
                 .on_hover_text("Ctrl+F")
                 .clicked()
             {
@@ -529,7 +535,15 @@ impl Studio {
     fn write_message(&mut self, ui: &mut egui::Ui, p: Paint, available: bool) {
         egui::TopBottomPanel::bottom("compose-message")
             .resizable(false)
-            .frame(design::boxed(p, 14))
+            .frame(if p.comic() {
+                design::boxed(p, 14)
+            } else {
+                Frame::new().inner_margin(Margin {
+                    top: 12,
+                    ..Default::default()
+                })
+            })
+            .show_separator_line(p.comic())
             .show_inside(ui, |ui| {
                 if self.native {
                     self.routes(ui, p);
@@ -555,7 +569,7 @@ impl Studio {
                 (0, "Just post"),
             ] {
                 let free = id != DECISION || self.settings["panel"].is_null();
-                let key = Button::selectable(self.desk.route == id, label);
+                let key = design::toggle(self.desk.route == id, label);
                 if ui.add_enabled(!self.pending && free, key).clicked() {
                     if id == 0 {
                         self.desk.quote = None;
@@ -576,7 +590,7 @@ impl Studio {
         });
     }
     fn message_field(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let width = (ui.available_width() - if self.native { 226. } else { 168. }).max(150.);
+        let width = (ui.available_width() - if self.native { 184. } else { 110. }).max(150.);
         let hint = if self.native {
             "Message or @mention"
         } else if self.hosted {
@@ -584,7 +598,7 @@ impl Studio {
         } else {
             "Save a local note about this workspace"
         };
-        let caption = ui.small(if self.hosted { "Message" } else { "Note" });
+        let caption = if self.hosted { "Message" } else { "Note" };
         let editor = self.chat_editor_id();
         // The pointer release on Send can surrender editor focus later
         // in that same pass. Restore it before processing the next input.
@@ -599,7 +613,7 @@ impl Studio {
             egui::Modifiers::NONE
         };
         let free = !self.locked && (self.native || !self.pending);
-        ScrollArea::vertical()
+        let field = ScrollArea::vertical()
             .id_salt(("compose", &self.channel))
             .max_width(width)
             .max_height((ui.ctx().content_rect().height() * 0.2).max(FIELD))
@@ -616,8 +630,10 @@ impl Studio {
                     .show(ui, |ui| ui.add_enabled(free, field))
                     .inner
             })
-            .inner
-            .labelled_by(caption.id)
+            .inner;
+        ui.ctx()
+            .accesskit_node_builder(field.id, |node| node.set_label(caption));
+        field
     }
     #[cfg(windows)]
     fn voice_key(&mut self, ui: &mut egui::Ui, edit: &egui::Response) {
@@ -805,9 +821,12 @@ impl Studio {
         let to_end = std::mem::take(&mut self.scroll_to_end);
         let mut tapped = None;
         let area = ui.available_rect_before_wrap();
-        if !p.comic() {
-            console::chat::paper(ui.painter(), area);
-        }
+        let ui = &mut if p.comic() {
+            ui.new_child(egui::UiBuilder::new().max_rect(area))
+        } else {
+            console::chat::paper(ui.painter(), area, p);
+            ui.new_child(egui::UiBuilder::new().max_rect(console::chat::print_area(area)))
+        };
         let first = items(&self.history_page, "messages").first();
         ScrollArea::vertical()
             .id_salt(("chat", &self.channel, first.and_then(|m| m["id"].as_i64())))

@@ -155,10 +155,10 @@ impl Studio {
                 self.resources.mini = true;
             }
             ui.add_space(10.);
-            if ui.selectable_label(!self.transcript, "Stage").clicked() {
+            if ui.add(design::toggle(!self.transcript, "Stage")).clicked() {
                 self.transcript = false;
             }
-            if ui.selectable_label(self.transcript, "Transcript").clicked() {
+            if ui.add(design::toggle(self.transcript, "Transcript")).clicked() {
                 self.transcript = true;
                 self.still = None;
             }
@@ -181,7 +181,7 @@ impl Studio {
             }
             ui.separator();
             if ui
-                .selectable_label(self.focus.is_empty(), "Everyone")
+                .add(design::toggle(self.focus.is_empty(), "Everyone"))
                 .clicked()
             {
                 self.focus.clear();
@@ -197,7 +197,7 @@ impl Studio {
                         continue;
                     }
                     let label = format!("@{name}");
-                    if ui.selectable_label(self.focus == *name, label).clicked() {
+                    if ui.add(design::toggle(self.focus == *name, label)).clicked() {
                         self.focus = name.to_string();
                     }
                 }

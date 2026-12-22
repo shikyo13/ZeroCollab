@@ -16,7 +16,7 @@ impl Studio {
         }
     }
     /// Pages in the order they are listed.
-    fn destinations(&self) -> Vec<(Page, &'static str)> {
+    pub(super) fn destinations(&self) -> Vec<(Page, &'static str)> {
         let native = self.native;
         let mut entries = vec![
             (Page::Board, "Board"),
@@ -35,13 +35,13 @@ impl Studio {
         entries
     }
     /// History and Settings are both sections of the project page.
-    fn showing(&self, page: Page, name: &str) -> bool {
+    pub(super) fn showing(&self, page: Page, name: &str) -> bool {
         self.page == page
             && (!self.native
                 || page != Page::Rooms
                 || (name == "History") == matches!(self.admin.tab, 6..=10))
     }
-    fn go(&mut self, page: Page, name: &str) {
+    pub(super) fn go(&mut self, page: Page, name: &str) {
         self.page = page;
         self.replay = None;
         self.turn = None;
@@ -94,7 +94,7 @@ impl Studio {
             project
         };
         let mut switch = None;
-        ui.menu_button(title(format!("{short}  ˅"), size), |ui| {
+        ui.menu_button(title(format!("{short}  ⏷"), size), |ui| {
             for item in items(&self.admin.value, "projects") {
                 if item["archived"] == true {
                     continue;
@@ -196,11 +196,7 @@ impl Studio {
     }
     /// What the team is doing, in a word or two.
     pub(super) fn team_state(&self, status: &str, paused: bool) -> String {
-        let working = items(&self.runtime, "runs").len();
-        let queued = items(&self.runtime, "jobs")
-            .iter()
-            .filter(|j| j["state"] == "queued")
-            .count();
+        let (working, queued) = self.workload();
         if self.pending {
             "Saving".into()
         } else if !self.connected || self.loading {
@@ -254,7 +250,7 @@ impl Studio {
     }
     /// Buttons for the other look, light or dark, and motion. `words` spells
     /// out the first one, `stack` places them upwards from `at`.
-    fn look_buttons(
+    pub(super) fn look_buttons(
         &mut self,
         ui: &egui::Ui,
         at: egui::Pos2,
@@ -268,13 +264,24 @@ impl Studio {
             if stack {
                 rect(at.x, at.y - 40. * i, w, 32.)
             } else {
-                let past = if i == 0. { 0. } else { first + 7. + (i - 1.) * 41. };
+                let past = if i == 0. {
+                    0.
+                } else {
+                    first + 7. + (i - 1.) * 41.
+                };
                 rect(at.x + past, at.y, w, 32.)
             }
         };
         let other = self.appearance.style.other();
         let name = format!("{} look", other.name());
-        if action(ui, spot(0.), &name, if words { "" } else { "Look" }, p, false) {
+        if action(
+            ui,
+            spot(0.),
+            &name,
+            if words { "" } else { "Look" },
+            p,
+            false,
+        ) {
             self.set_appearance(Appearance {
                 style: other,
                 ..self.appearance
@@ -296,7 +303,8 @@ impl Studio {
         } else {
             "Reduce motion"
         };
-        if action(ui, spot(2.), motion, "Motion", p, !self.reduced) {
+        let on = if self.reduced { Use::Plain } else { Use::On };
+        if button(ui, spot(2.), motion, "Motion", p, on) {
             self.reduced = !self.reduced;
         }
     }
@@ -510,12 +518,7 @@ impl Studio {
                     );
                     text_rect(
                         &g,
-                        rect(
-                            card.left() + 12.,
-                            card.top() + 30.,
-                            card.width() - 22.,
-                            40.,
-                        ),
+                        rect(card.left() + 12., card.top() + 30., card.width() - 22., 40.),
                         &task,
                         comic::hand(14.),
                         c.ink,
@@ -560,11 +563,7 @@ impl Studio {
                             } else {
                                 format!("Queue  ·  {state}")
                             };
-                            if ui
-                                .button(queue)
-                                .on_hover_text("Work queue")
-                                .clicked()
-                            {
+                            if ui.button(queue).on_hover_text("Work queue").clicked() {
                                 self.open_queue();
                             }
                             if size == Room::Medium
@@ -587,198 +586,6 @@ impl Studio {
                         }
                     });
                 });
-            });
-    }
-
-    /// Console frame: a brand plate, the project display and a row of keys.
-    fn console_shell(
-        &mut self,
-        ctx: &egui::Context,
-        p: Paint,
-        status: &str,
-        paused: bool,
-        size: Room,
-    ) {
-        let compact = size == Room::Compact;
-        let m = console::Metal::new(p.light);
-        egui::TopBottomPanel::top("project-head")
-            .show_separator_line(false)
-            .frame(Frame::new().fill(m.bottom))
-            .show(ctx, |ui| {
-                let full = ui.available_rect_before_wrap();
-                let height = if compact { 88. } else { 116. };
-                let r = rect(full.left(), full.top(), full.width(), height);
-                ui.allocate_rect(r, egui::Sense::hover());
-                let g = ui.painter().clone();
-                g.add(console::blend(r, m.top, m.bottom));
-                g.hline(r.x_range(), r.bottom() - 1.5, (1., m.seam));
-                g.hline(r.x_range(), r.bottom() - 0.5, (1., m.shine));
-                let pad = if compact { 8. } else { 16. };
-                let row = if compact { 42. } else { 60. };
-                let deck = rect(r.left() + pad, r.top() + 6., r.width() - pad * 2., row);
-                // Brand plate.
-                let plate = rect(
-                    deck.left(),
-                    deck.top() + 4.,
-                    if size == Room::Wide { 172. } else { 42. },
-                    deck.height() - 8.,
-                );
-                let brand = hit(ui, plate, "Overview", "brand");
-                let mark = if compact { 24. } else { 30. };
-                brand_mark(
-                    &g,
-                    pos2(plate.left() + 4., plate.center().y - mark / 2.),
-                    mark,
-                    [console::ORANGE, rgb(0xc94700), p.ink],
-                );
-                if size == Room::Wide {
-                    label(
-                        &g,
-                        plate.left() + 46.,
-                        plate.center().y,
-                        "ZeroCollab",
-                        bold(24.),
-                        p.ink,
-                    );
-                }
-                if brand
-                    .on_hover_text(if self.native { "Home" } else { "Overview" })
-                    .clicked()
-                {
-                    self.page = Page::Overview;
-                }
-                // Board counts on a display.
-                let mut left = plate.right() + 12.;
-                if size == Room::Wide {
-                    let glass = rect(left, deck.top() + 3., 372., deck.height() - 6.);
-                    console::display(&g, glass);
-                    let cell = glass.width() / 5.;
-                    for (i, name) in crate::board::TITLES.iter().enumerate() {
-                        let x = glass.left() + cell * i as f32 + 11.;
-                        console::matrix(
-                            &g,
-                            pos2(x, glass.top() + 8.),
-                            cell - 12.,
-                            1.45,
-                            name,
-                            console::DISPLAY_DIM,
-                        );
-                        console::digits(
-                            &g,
-                            pos2(x, glass.top() + 23.),
-                            24.,
-                            &format!("{:2}", self.board.lanes[i].len().min(999)),
-                            if i == 3 && !self.board.lanes[3].is_empty() {
-                                console::ORANGE
-                            } else {
-                                console::AMBER
-                            },
-                        );
-                    }
-                    left = glass.right() + 12.;
-                }
-                let controls = rect(left, deck.top(), deck.right() - left, deck.height());
-                ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        self.project_menu(
-                            ui,
-                            if compact { 15. } else { 17. },
-                            if compact { 12 } else { 24 },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.run_button(ui, p, paused);
-                            if self.native {
-                                let state = self.team_state(status, paused);
-                                let queue = if compact {
-                                    state
-                                } else {
-                                    format!("Queue  ·  {state}")
-                                };
-                                if ui.button(queue).on_hover_text("Work queue").clicked() {
-                                    self.open_queue();
-                                }
-                                if !compact && let Some(id) = self.first_review() {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                T::new(format!("Review  {}", self.review_count()))
-                                                    .color(p.on_accent()),
-                                            )
-                                            .fill(p.accent()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.open_task(&id, 4);
-                                    }
-                                }
-                                if !compact && ui.available_width() > 280. {
-                                    self.roster_faces(ui, p, 5);
-                                }
-                            }
-                            if !compact
-                                && ui.available_width() > 120.
-                                && ui.button("Search   Ctrl K").clicked()
-                            {
-                                self.finder.start();
-                            }
-                        });
-                    });
-                });
-                // Page keys.
-                let keys = rect(
-                    deck.left(),
-                    deck.bottom() + if compact { 2. } else { 4. },
-                    deck.width(),
-                    if compact { 32. } else { 36. },
-                );
-                let wide = size == Room::Wide;
-                let tools = if wide { 200. } else { 116. };
-                let entries = self.destinations();
-                let w = ((keys.width() - tools - 14.) / entries.len() as f32).min(132.);
-                for (i, (page, name)) in entries.into_iter().enumerate() {
-                    let b = rect(
-                        keys.left() + w * i as f32,
-                        keys.top(),
-                        w - 5.,
-                        keys.height(),
-                    );
-                    let res = hit(ui, b, name, ("nav", name)).on_hover_text(name);
-                    let on = self.showing(page, name);
-                    let press = if on {
-                        looks::Press::Chosen
-                    } else if res.is_pointer_button_down_on() {
-                        looks::Press::Down
-                    } else if res.hovered() {
-                        looks::Press::Hover
-                    } else {
-                        looks::Press::Up
-                    };
-                    key(&g, b, press, p);
-                    if w > 58. {
-                        center(&g, b.center().x, b.center().y - 2., name, bold(15.), p.ink);
-                    } else {
-                        let sym = if name == "Settings" {
-                            "Project settings"
-                        } else {
-                            name
-                        };
-                        icon(&g, b.center() - vec2(0., 2.), sym, p.ink, 16.);
-                    }
-                    if name == "Live" && !items(&self.runtime, "runs").is_empty() {
-                        console::lamp(
-                            &g,
-                            b.right_top() + vec2(-11., 11.),
-                            3.4,
-                            console::GREEN,
-                            true,
-                        );
-                    }
-                    if res.clicked() {
-                        self.go(page, name);
-                    }
-                }
-                let at = pos2(keys.right() - tools, keys.top() + 1.);
-                self.look_buttons(ui, at, wide, false, p);
             });
     }
 }

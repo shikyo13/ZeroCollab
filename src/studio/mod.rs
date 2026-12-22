@@ -1084,6 +1084,8 @@ impl Studio {
     fn bare(&self) -> bool {
         match self.page {
             Page::Overview => self.native,
+            Page::Board => self.selected.is_empty(),
+            Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
                 self.hosted
                     && !(self.native && !self.team.is_null())
@@ -1097,7 +1099,7 @@ impl Studio {
     fn sheet(&self, p: Paint, wide: bool) -> Frame {
         let inside = Margin::symmetric(if wide { 18 } else { 9 }, if wide { 14 } else { 10 });
         if !p.comic() {
-            let desk = if self.bare() || !wide { 8 } else { 12 };
+            let desk = if wide { 12 } else { 8 };
             let frame = Frame::new().outer_margin(desk);
             return if self.bare() {
                 frame
@@ -1212,7 +1214,7 @@ impl Studio {
         p.face = self.cast.icon();
         match self.appearance.style {
             Style::Comic => self.poses.prepare(ctx),
-            Style::Console => p.kit = self.hardware.kit(ctx),
+            Style::Console => p.kit = self.hardware.kit(ctx, p.light),
         }
         self.theme(ctx, p);
         ctx.style_mut(|s| s.animation_time = if self.reduced { 0. } else { 0.16 });

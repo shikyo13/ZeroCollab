@@ -15,15 +15,33 @@ const MARGIN: f32 = 20.;
 const LINE: f32 = 900.;
 
 /// The sheet the messages are printed on.
-pub fn paper(g: &Painter, r: Rect) {
-    let slot = Rect::from_min_size(r.min, vec2(r.width(), 10.));
-    let mut parts = Vec::with_capacity(4);
-    well(&mut parts, slot, 5.);
-    g.extend(parts);
-    let sheet = Rect::from_min_max(r.min + vec2(9., 5.), r.max - vec2(9., 0.));
-    g.rect_filled(sheet, 0., TAPE);
-    let shade = Rect::from_min_size(sheet.min, vec2(sheet.width(), 12.));
-    g.add(blend(shade, C::from_black_alpha(80), C::TRANSPARENT));
+pub fn paper(g: &Painter, r: Rect, p: Paint) {
+    let slot = Rect::from_min_size(r.min, vec2(r.width(), SLOT));
+    if let Some(kit) = p.kit {
+        g.add(kit.stretch(&sheet::SLOT, slot));
+    }
+    let page = Rect::from_min_max(r.min + vec2(INSET, SLOT / 2.), r.max - vec2(INSET, 0.));
+    g.add(
+        RectShape::filled(page.translate(vec2(0., 5.)), 0., C::from_black_alpha(64))
+            .with_blur_width(10.),
+    );
+    g.rect_filled(page, 0., PAPER);
+    // The sheet curls away at its sides and comes out of the slot's shadow.
+    let curl = page.width() * 0.04;
+    let (dark, clear) = (C::from_black_alpha(16), C::TRANSPARENT);
+    g.add(across(page.with_max_x(page.left() + curl), dark, clear));
+    g.add(across(page.with_min_x(page.right() - curl), clear, dark));
+    let shade = page.with_max_y(page.top() + 10.);
+    g.add(blend(shade, C::from_black_alpha(90), C::TRANSPARENT));
+}
+/// Colour of the printer's paper, height of its slot, and how far the paper
+/// sits in from the slot's ends.
+const PAPER: C = C::from_rgb(0xf7, 0xf4, 0xec);
+const SLOT: f32 = 14.;
+const INSET: f32 = 26.;
+/// Where the messages go: on the paper, below the slot.
+pub fn print_area(r: Rect) -> Rect {
+    Rect::from_min_max(r.min + vec2(INSET, SLOT), r.max - vec2(INSET, 0.))
 }
 /// Quiet print that still reads on the paper.
 const FAINT: C = C::from_rgb(0x65, 0x5f, 0x52);

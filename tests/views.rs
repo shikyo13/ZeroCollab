@@ -1,5 +1,10 @@
 #![cfg(feature = "preview")]
-use egui_kittest::{Harness, kittest::Queryable};
+use eframe::egui_wgpu;
+use egui_kittest::{
+    Harness,
+    kittest::Queryable,
+    wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup},
+};
 use serde_json::json;
 use zerocollab::{
     session::Source,
@@ -208,17 +213,45 @@ fn example() -> Studio {
             .notice(json!({"agent":agent,"label":title,"status":"running","time":now-20.}));
     }
     for (agent, run, length, steps) in [
-        ("codex", "rs", 412., &["Read", "Read", "Grep", "Read", "Edit", "cargo test", "Read", "Edit", "Bash", "cargo test", "Read"][..]),
-        ("gemini", "gm", 95., &["Read", "Glob", "Read", "WebSearch"][..]),
+        (
+            "codex",
+            "rs",
+            412.,
+            &[
+                "Read",
+                "Read",
+                "Grep",
+                "Read",
+                "Edit",
+                "cargo test",
+                "Read",
+                "Edit",
+                "Bash",
+                "cargo test",
+                "Read",
+            ][..],
+        ),
+        (
+            "gemini",
+            "gm",
+            95.,
+            &["Read", "Glob", "Read", "WebSearch"][..],
+        ),
         ("opus", "ov", 1310., &[][..]),
     ] {
-        let run = ui.runtime["runs"].as_array_mut().unwrap().iter_mut().find(|r| r["id"] == run).unwrap();
+        let run = ui.runtime["runs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["id"] == run)
+            .unwrap();
         run["started"] = json!(now - length);
         run["steps"] = json!(steps.len());
         run["step_at"] = json!(now - length * 0.05);
         for (n, label) in steps.iter().enumerate() {
             let at = now - length * (1. - 0.95 * (n as f64 + 0.6) / steps.len() as f64);
-            ui.live.notice(json!({"agent":agent,"label":label,"status":"finished","time":at}));
+            ui.live
+                .notice(json!({"agent":agent,"label":label,"status":"finished","time":at}));
         }
     }
     for (n, id, name, activity, k) in [
@@ -234,11 +267,28 @@ fn example() -> Studio {
     ui
 }
 
+/// Draws pictures with the app's own renderer settings. The harness reads
+/// textures in software by default, which ignores repeating ones such as the
+/// comic's halftone and the console's brushed grain.
+fn as_app() -> WgpuTestRenderer {
+    let state = create_render_state(default_wgpu_setup());
+    *state.renderer.write() = egui_wgpu::Renderer::new(
+        &state.device,
+        state.target_format,
+        egui_wgpu::RendererOptions::default(),
+    );
+    WgpuTestRenderer::from_render_state(state)
+}
+
 #[test]
 fn real_views() {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let build = Harness::builder().with_size(eframe::egui::vec2(1370., 810.));
-    let build = if save.is_some() { build.wgpu() } else { build };
+    let build = if save.is_some() {
+        build.renderer(as_app())
+    } else {
+        build
+    };
     let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), example());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
     while !h.state().art_ready() {
@@ -344,7 +394,7 @@ fn installed_run() {
     app.apply_preview(json!({"type":"project_state","data":state,"run":run}));
     let mut h = Harness::builder()
         .with_size(vec2(1390., 842.))
-        .wgpu()
+        .renderer(as_app())
         .build_state(|ctx, a: &mut Studio| a.draw(ctx), app);
     let save = std::path::PathBuf::from(std::env::var_os("ZC_NATIVE_PICTURES").unwrap());
     let shot = |h: &mut Harness<'_, Studio>, key: &str| {
@@ -433,7 +483,11 @@ fn chat(app: &mut Studio) {
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let build = Harness::builder().with_size(eframe::egui::vec2(1400., 860.));
-    let build = if save.is_some() { build.wgpu() } else { build };
+    let build = if save.is_some() {
+        build.renderer(as_app())
+    } else {
+        build
+    };
     let mut app = example();
     app.set_appearance(look);
     app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",

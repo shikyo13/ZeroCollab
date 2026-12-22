@@ -9,8 +9,8 @@ use super::{
 };
 use design::{hit, rect};
 
-const GAP: f32 = 10.;
-const PAD: f32 = 18.;
+const GAP: f32 = 12.;
+const PAD: f32 = 20.;
 /// Narrowest agent module.
 const SCOPE: f32 = 290.;
 /// Height of an agent's module, and of its timeline.
@@ -21,7 +21,7 @@ const LOG_ROW: f32 = 21.;
 
 pub fn draw(ui: &mut egui::Ui, show: &Show, p: Paint) -> Option<Act> {
     let start = ui.cursor().min;
-    let width = ui.available_width() - 4.;
+    let width = ui.available_width();
     let n = show.seats.len().max(1);
     let columns = (((width + GAP) / (SCOPE + GAP)) as usize).clamp(1, n.min(4));
     let w = (width - GAP * (columns - 1) as f32) / columns as f32;
@@ -70,7 +70,7 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
     s.look.draw(&g, p.face, inner.min + vec2(17., 14.), 36.);
     let head = Rect::from_min_max(inner.min + vec2(42., 4.), inner.right_bottom());
     let lit = if s.running { GREEN } else { AMBER };
-    heading(&g, head, &s.name(), "", Some((lit, s.running)), p);
+    heading(&g, head, ["", &s.name(), ""], Some((lit, s.running)), p);
 
     let mut act = None;
     let task = rect(inner.left(), inner.top() + 38., inner.width(), 24.);
@@ -88,12 +88,12 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
     if let Some(pace) = &s.pace {
         let row = rect(inner.left(), y, inner.width(), READOUT);
         let c = if pace.quiet() { ORANGE } else { AMBER };
-        readouts(&g, row, &pace.facts(), c);
+        readouts(&g, row, &pace.facts(), c, p);
         y = row.bottom() + 8.;
     }
     let screen = rect(inner.left(), y, inner.width(), SCREEN);
     if let Some(picture) = &s.picture {
-        display(&g, screen);
+        display(&g, screen, p);
         let size = picture.size_vec2();
         let area = screen.shrink(6.);
         let fit = (area.width() / size.x).min(area.height() / size.y);
@@ -104,7 +104,7 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
         }
         y = screen.bottom() + 8.;
     } else if let Some(pace) = &s.pace {
-        display(&g, screen);
+        display(&g, screen, p);
         let chart = Chart {
             ink: DISPLAY_INK,
             dim: DISPLAY_DIM,
@@ -118,7 +118,7 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
 
     // What it says, on its own display.
     let words = Rect::from_min_max(pos2(inner.left(), y), inner.max - vec2(0., 4.));
-    display(&g, words);
+    display(&g, words, p);
     let text = words.shrink2(vec2(10., 8.));
     let heads = if s.sealed {
         "Sealed"

@@ -1,26 +1,27 @@
 //! Home as a rack: a strip for each agent beside the owner's module.
 use super::{
     super::{
-        dashboard::sentence,
         home::{Art, Choice, Home, Member},
         story::Event,
     },
     *,
 };
-use design::{hit, passage, rect};
+use design::{hit, rect};
 
 /// Narrowest channel strip, and the widest and narrowest master module.
 const STRIP: f32 = 250.;
 const MASTER: (f32, f32) = (300., 390.);
-const GAP: f32 = 10.;
-const STRIP_HEIGHT: f32 = 412.;
+const GAP: f32 = 12.;
+const STRIP_HEIGHT: f32 = 428.;
 /// Height of the owner's module when it sits above the strips.
-const MASTER_ALONE: f32 = 270.;
-/// Height of the lists under the strips.
-const LISTS: (f32, f32) = (176., 330.);
+const MASTER_ALONE: f32 = 380.;
+/// Height of the list under the strips.
+const LISTS: (f32, f32) = (140., 330.);
 /// Room between a module's edge and its parts.
-const PAD: f32 = 18.;
+const PAD: f32 = 20.;
 const LOG_ROW: f32 = 20.;
+/// Height of one line of small print on a display.
+const LOG_LINE: f32 = 15.5;
 
 pub fn draw(
     ui: &mut egui::Ui,
@@ -29,7 +30,7 @@ pub fn draw(
     art: &Art,
     p: Paint,
 ) -> Option<Choice> {
-    let width = ui.available_width() - 4.;
+    let width = ui.available_width();
     let tall = ui.available_height() - 66.;
     let start = ui.cursor().min;
     let n = home.crew.len().max(1);
@@ -61,20 +62,12 @@ pub fn draw(
     } else {
         rect(start.x, start.y, width, MASTER_ALONE)
     };
-    choice = master_module(ui, board, home, p).or(choice);
+    choice = master_module(ui, board, home, events, p).or(choice);
     let below = top + rows as f32 * (STRIP_HEIGHT + GAP);
     let height = (start.y + tall - below).clamp(LISTS.0, LISTS.1);
-    let halves = if width >= STRIP * 2. + GAP { 2. } else { 1. };
-    let half = (width - GAP * (halves - 1.)) / halves;
-    let next = rect(start.x, below, half, height);
-    let latest = next.translate(if halves > 1. {
-        vec2(half + GAP, 0.)
-    } else {
-        vec2(0., height + GAP)
-    });
+    let next = rect(start.x, below, width, height);
     choice = next_up(ui, next, home, p).or(choice);
-    choice = news(ui, latest, events, p).or(choice);
-    ui.advance_cursor_after_rect(Rect::from_min_max(start, latest.max.max(next.max)));
+    ui.advance_cursor_after_rect(Rect::from_min_max(start, next.max));
     choice
 }
 /// Work nobody is doing yet.
@@ -113,7 +106,7 @@ fn next_up(ui: &egui::Ui, r: Rect, home: &Home, p: Paint) -> Option<Choice> {
             t.owner.to_uppercase()
         };
         let parts = [
-            (format!("{:<8}", t.state), c),
+            (format!("{:<8}", t.state.to_uppercase()), c),
             (format!("{owner:<8} "), AMBER),
             (t.title.clone(), DISPLAY_INK),
             (format!("  {}", t.why), DISPLAY_DIM),
@@ -125,11 +118,6 @@ fn next_up(ui: &egui::Ui, r: Rect, home: &Home, p: Paint) -> Option<Choice> {
     }
     choice
 }
-/// What the team did last.
-fn news(ui: &egui::Ui, r: Rect, events: &[Event], p: Paint) -> Option<Choice> {
-    let list = list_module(ui, r, "Latest", p);
-    event_log(ui, list, events.iter(), LOG_ROW).map(Choice::Task)
-}
 /// A module that holds a list on a display. Returns the room for its rows.
 pub fn list_module(ui: &egui::Ui, r: Rect, name: &str, p: Paint) -> Rect {
     let g = ui
@@ -138,9 +126,9 @@ pub fn list_module(ui: &egui::Ui, r: Rect, name: &str, p: Paint) -> Rect {
     module(&g, r, p);
     screws(&g, r, p);
     let inner = r.shrink2(vec2(PAD, 14.));
-    heading(&g, inner, name, "", None, p);
+    heading(&g, inner, ["", name, ""], None, p);
     let glass = Rect::from_min_max(inner.min + vec2(0., 28.), inner.max);
-    display(&g, glass);
+    display(&g, glass, p);
     glass.shrink2(vec2(10., 7.))
 }
 /// One line of coloured text on a display. Returns whether it was pressed.
@@ -166,6 +154,7 @@ fn display_row(
         job.append(text, 0., format);
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
+    job.wrap.max_rows = ((r.height() / LOG_LINE) as usize).max(1);
     let line = g.layout_job(job);
     g.galley(
         pos2(r.left(), r.center().y - line.size().y / 2.),
@@ -175,87 +164,39 @@ fn display_row(
     res.clicked()
 }
 
-/// One agent's strip: what it works on, how the turn is going, its latest
-/// words, its share of finished tasks, and keys to follow or stop it.
+/// One agent's strip: its number and name, the display it looks out of, its
+/// share of finished tasks, what it works on, and keys to follow or stop it.
 fn channel(ui: &egui::Ui, r: Rect, i: usize, m: &Member, art: &Art, p: Paint) -> Option<Choice> {
     let g = ui
         .painter()
-        .with_clip_rect(r.expand(6.).intersect(ui.clip_rect()));
+        .with_clip_rect(r.expand(20.).intersect(ui.clip_rect()));
     module(&g, r, p);
     screws(&g, r, p);
     let inner = r.shrink2(vec2(PAD, 14.));
     let hue = m.look.hue(false);
-    let face = Rect::from_min_size(inner.min + vec2(0., 2.), Vec2::splat(FACE));
-    let res = hit(ui, face, &format!("Inspect @{}", m.name), ("eye", i));
-    g.circle_filled(face.center(), FACE * 0.46, DISPLAY);
-    if res.hovered() {
-        design::glow(&g, face.center(), FACE * 0.46, hue, 90);
-    }
-    let frame = if m.working && art.moving {
-        32 + (art.clock * 24.) as usize % 32
+    let (lamp, on) = if m.stopped {
+        (RED, true)
     } else {
-        0
+        (GREEN, m.working)
     };
-    m.look
-        .draw(&g, art.cast.frame(frame), face.center(), FACE * 0.8);
-    lens(&g, face.center(), FACE, p);
-    let mut choice = res.clicked().then(|| Choice::Member(m.name.clone()));
+    let number = format!("{:02}", i + 1);
+    heading(&g, inner, [&number, &m.title(), ""], Some((lamp, on)), p);
 
-    let lit = if m.stopped {
-        RED
-    } else if m.working {
-        GREEN
-    } else {
-        AMBER
-    };
-    let head = Rect::from_min_max(pos2(face.right() + 12., inner.top() + 8.), inner.max);
-    heading(
+    let row = rect(inner.left(), inner.top() + 30., inner.width(), EYE);
+    let leds = Rect::from_min_max(pos2(row.right() - LEDS, row.top()), row.max - vec2(0., 18.));
+    let at = pos2((row.left() + leds.left() - 10.) / 2., row.center().y);
+    let mut choice = portrait(ui, &g, at, i, m, art, p);
+    tally(&g, leds, m.done, m.given, hue, p);
+    design::center(
         &g,
-        head,
-        &m.title(),
-        "",
-        Some((lit, m.working || m.stopped)),
-        p,
-    );
-    let status = rect(head.left(), head.top() + 24., head.width(), 20.);
-    design::text_rect(
-        &g,
-        status,
-        &m.now,
-        egui::FontId::proportional(14.5),
+        leds.center().x,
+        row.bottom() - 5.,
+        format!("{} of {}", m.done, m.given),
+        design::caption(12.),
         p.quiet,
-        1,
     );
-
-    let mut y = face.bottom() + 10.;
-    let task = rect(inner.left(), y, inner.width(), 62.);
-    if m.task.is_some() {
-        let name = format!("Open @{}'s task", m.name);
-        if hit(ui, task, &name, ("strip-task", i))
-            .on_hover_text(&m.doing)
-            .clicked()
-        {
-            choice = m.task.clone().map(Choice::Task);
-        }
-    }
-    display(&g, task);
-    design::label(
-        &g,
-        task.left() + 10.,
-        task.top() + 14.,
-        "Task",
-        mono(11.5),
-        DISPLAY_DIM,
-    );
-    let title = Rect::from_min_max(task.min + vec2(10., 23.), task.max - vec2(10., 3.));
-    design::text_rect(&g, title, &m.doing, mono(13.), DISPLAY_INK, 2);
-    y = task.bottom() + 8.;
-    if let Some(pace) = &m.pace {
-        let row = rect(inner.left(), y, inner.width(), READOUT);
-        let c = if pace.quiet() { ORANGE } else { AMBER };
-        readouts(&g, row, &pace.facts(), c);
-        y = row.bottom() + 8.;
-    }
+    ui.interact(leds, ui.id().with(("done", i)), egui::Sense::hover())
+        .on_hover_text(format!("{} of {} tasks finished", m.done, m.given));
 
     let keys = rect(
         inner.left(),
@@ -263,49 +204,11 @@ fn channel(ui: &egui::Ui, r: Rect, i: usize, m: &Member, art: &Art, p: Paint) ->
         inner.width(),
         KEYS,
     );
-    let done = rect(inner.left(), keys.top() - 34., inner.width(), 22.);
-    if m.given > 0 {
-        design::label(
-            &g,
-            done.left(),
-            done.center().y,
-            "Done",
-            design::bold(14.),
-            p.ink,
-        );
-        let count = format!("{} of {}", m.done, m.given);
-        design::right(
-            &g,
-            done.right(),
-            done.center().y,
-            count,
-            design::bold(14.),
-            p.ink,
-        );
-        let bar = Rect::from_min_max(done.min + vec2(40., 0.), done.max - vec2(54., 0.));
-        tally(&g, bar, m.done, m.given, hue);
-    }
-    let words = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), done.top() - 9.));
-    if words.height() > 40. {
-        display(&g, words);
-        let text = words.shrink2(vec2(10., 8.));
-        design::label(
-            &g,
-            text.left(),
-            text.top() + 6.,
-            "Latest",
-            mono(11.5),
-            DISPLAY_DIM,
-        );
-        let body = Rect::from_min_max(text.min + vec2(0., 17.), text.max);
-        let said = if m.says.is_empty() {
-            "No words yet"
-        } else {
-            &m.says
-        };
-        let rows = (body.height() / 17.) as usize;
-        design::text_rect(&g, body, said, mono(12.5), DISPLAY_INK, rows);
-    }
+    let glass = Rect::from_min_max(
+        pos2(inner.left(), row.bottom() + 12.),
+        pos2(inner.right(), keys.top() - 12.),
+    );
+    choice = work(ui, &g, glass, i, m, p).or(choice);
 
     let w = (keys.width() - 8.) / 2.;
     let about = format!("Watch only @{} on Live", m.name);
@@ -336,11 +239,93 @@ fn channel(ui: &egui::Ui, r: Rect, i: usize, m: &Member, art: &Art, p: Paint) ->
     }
     choice
 }
-/// Size of an agent's face, and height of a strip's keys.
-const FACE: f32 = 62.;
-const KEYS: f32 = 36.;
+/// Size of the round display an agent looks out of, width of the segment
+/// column beside it, and height of a strip's keys.
+const EYE: f32 = 124.;
+const LEDS: f32 = 38.;
+const KEYS: f32 = 38.;
 
-fn master_module(ui: &egui::Ui, r: Rect, home: &Home, p: Paint) -> Option<Choice> {
+fn portrait(
+    ui: &egui::Ui,
+    g: &Painter,
+    at: Pos2,
+    i: usize,
+    m: &Member,
+    art: &Art,
+    p: Paint,
+) -> Option<Choice> {
+    let spot = Rect::from_center_size(at, Vec2::splat(EYE));
+    let res = hit(ui, spot, &format!("Inspect @{}", m.name), ("eye", i));
+    eye(g, at, EYE, m.look.hue(false), !m.stopped, p);
+    if res.hovered() {
+        design::glow(g, at, EYE * 0.45, m.look.hue(false), 60);
+    }
+    let awake = m.working && art.moving;
+    let frame = if awake {
+        32 + (art.clock * 24.) as usize % 32
+    } else {
+        0
+    };
+    // A working head nods gently.
+    let nod = if awake {
+        (art.clock * 2. + i as f32).sin() * EYE * 0.015
+    } else {
+        0.
+    };
+    let head = at + vec2(0., nod);
+    m.look.draw(g, art.cast.frame(frame), head, EYE * 0.8);
+    if m.stopped {
+        g.circle_filled(at, EYE * 0.44, C::from_black_alpha(120));
+    }
+    res.clicked().then(|| Choice::Member(m.name.clone()))
+}
+/// The display on a strip: the task, how it goes, the agent's latest words
+/// and the figures of its turn.
+fn work(ui: &egui::Ui, g: &Painter, r: Rect, i: usize, m: &Member, p: Paint) -> Option<Choice> {
+    let mut choice = None;
+    if let Some(id) = &m.task {
+        let name = format!("Open @{}'s task", m.name);
+        let res = hit(ui, r, &name, ("strip-task", i)).on_hover_text(&m.doing);
+        if res.clicked() {
+            choice = Some(Choice::Task(id.clone()));
+        }
+    }
+    display(g, r, p);
+    let text = r.shrink2(vec2(13., 10.));
+    let mut y = text.top();
+    let line = |y: f32, h: f32| rect(text.left(), y, text.width(), h);
+    let title = if m.task.is_some() {
+        "Task:"
+    } else {
+        "No task:"
+    };
+    y += lit_text(g, line(y, 18.), title, 13., DISPLAY_INK, 1);
+    y += lit_text(g, line(y, 40.), &m.doing, 13., AMBER, 2) + 5.;
+    let c = if m.stopped { RED } else { DISPLAY_INK };
+    y += lit_text(g, line(y, 18.), &m.now, 13., c, 1) + 4.;
+    let mut end = text.bottom();
+    if let Some(pace) = &m.pace {
+        let c = if pace.quiet() { ORANGE } else { AMBER };
+        let row = Rect::from_min_max(pos2(r.left() + 3., r.bottom() - READOUT), r.right_bottom());
+        figures(g, row, &pace.facts(), c);
+        end = row.top();
+    }
+    let rows = ((end - y) / 16.) as usize;
+    if rows > 0 && !m.says.is_empty() {
+        design::text_rect(g, line(y, end - y), &m.says, mono(12.), DISPLAY_DIM, rows);
+    }
+    choice
+}
+
+/// What waits for the owner or the goal, the keys that go with it, and what
+/// the team did last.
+fn master_module(
+    ui: &egui::Ui,
+    r: Rect,
+    home: &Home,
+    events: &[Event],
+    p: Paint,
+) -> Option<Choice> {
     let mut choice = None;
     let g = ui
         .painter()
@@ -353,39 +338,33 @@ fn master_module(ui: &egui::Ui, r: Rect, home: &Home, p: Paint) -> Option<Choice
         (Some(_), n) => ("Needs you", format!("1 of {n}")),
         (None, _) => ("Goal", String::new()),
     };
-    heading(&g, inner, name, &count, None, p);
+    heading(&g, inner, ["", name, &count], None, p);
     let glass = Rect::from_min_max(
         inner.min + vec2(0., 28.),
-        inner.max - vec2(0., 6. + MAIN_KEYS + 12.),
+        pos2(inner.right(), inner.top() + 28. + ASK),
     );
-    display(&g, glass);
+    display(&g, glass, p);
     let text = glass.shrink2(vec2(12., 10.));
-    let g2 = g.with_clip_rect(text.intersect(g.clip_rect()));
     let mut y = text.top();
     let mut line = |s: &str, size: f32, c: C, rows: usize| {
-        y += passage(
-            &g2,
-            pos2(text.left(), y),
-            text.width(),
-            s,
-            mono(size),
-            c,
-            rows,
-        ) + 4.;
+        y += lit_text(&g, text.with_min_y(y), s, size, c, rows) + 5.;
     };
     if let Some(w) = &home.waiting {
+        line("Waiting for you:", 15., DISPLAY_INK, 1);
         line(&w.title, 15., AMBER, 3);
         if !w.who.is_empty() {
-            line(&format!("From {}", sentence(&w.who)), 12.5, DISPLAY_DIM, 1);
+            line(&format!("From {}", w.who), 13., DISPLAY_INK, 1);
         }
-        line(&w.said, 12.5, DISPLAY_INK, 12);
+        let rows = ((text.bottom() - y) / 17.) as usize;
+        let rest = text.with_min_y(y);
+        design::text_rect(&g, rest, &w.said, mono(13.), DISPLAY_DIM, rows);
     } else {
-        line(&home.goal, 14., DISPLAY_INK, 9);
+        line(&home.goal, 15., DISPLAY_INK, 9);
         let count = format!(
             "{} working, {} queued, {} of {} done",
             home.working, home.queued, home.done, home.total
         );
-        line(&count, 12.5, AMBER, 2);
+        line(&count, 13., AMBER, 2);
     }
 
     // Keys: the decision when one waits, otherwise the next step.
@@ -423,10 +402,20 @@ fn master_module(ui: &egui::Ui, r: Rect, home: &Home, p: Paint) -> Option<Choice
         }
     }
 
-    choice
+    let below = Rect::from_min_max(pos2(inner.left(), y + h + 16.), inner.max);
+    heading(&g, below, ["", "Latest", ""], None, p);
+    let log = Rect::from_min_max(below.min + vec2(0., 28.), below.max - vec2(0., 6.));
+    display(&g, log, p);
+    let lines = log.shrink2(vec2(10., 7.));
+    event_log(ui, lines, events.iter(), LOG_PAIR)
+        .map(Choice::Task)
+        .or(choice)
 }
+/// Height of the display with what waits, and of an event over two lines.
+const ASK: f32 = 146.;
+const LOG_PAIR: f32 = 33.;
 /// Height of the owner's keys.
-const MAIN_KEYS: f32 = 46.;
+const MAIN_KEYS: f32 = 50.;
 /// Recent events, one line each. Returns the task of the one pressed.
 pub fn event_log<'a>(
     ui: &egui::Ui,
