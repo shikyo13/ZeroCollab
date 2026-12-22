@@ -5,11 +5,12 @@
 #![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
 use super::{design::rgb, looks::Press, *};
 use egui::{
-    Align2, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
-    StrokeKind, TextureHandle, Ui, emath::Rot2, epaint::TextShape, pos2, text::LayoutJob, vec2,
+    Align2, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, Ui, emath::Rot2, epaint::TextShape, pos2, text::LayoutJob, vec2,
 };
 use std::f32::consts::TAU;
 pub mod board;
+pub mod home;
 
 /// Border of a comic panel.
 const PANEL_INK: f32 = 3.5;
@@ -28,9 +29,10 @@ const DOT_RADIUS: f32 = 1.15;
 const DOT_EDGE: f32 = 0.45;
 /// Opacity of halftone ink over a panel (16%).
 pub const TONE: u8 = 41;
-/// Speed lines: one ray this wide every `RAY_STEP`, in degrees.
-const RAY_WIDTH: f32 = 4.;
-const RAY_STEP: f32 = 11.;
+/// Width of a ray and the angle from one to the next, in degrees: ink lines
+/// behind action, and the broad rays of a sunburst.
+const SPEED: (f32, f32) = (4., 11.);
+pub const SUNBURST: (f32, f32) = (7.5, 15.);
 /// Clear space around the point the rays leave from.
 const RAY_START: f32 = 16.;
 /// Corner radius of speech balloons.
@@ -202,24 +204,31 @@ fn dot_tile(ctx: &egui::Context) -> egui::TextureId {
     ctx.data_mut(|d| d.insert_temp(key, (density, tex)));
     id
 }
-/// Halftone dots over `r`, aligned to the screen so neighbouring panels match.
-/// `c` carries the opacity, usually `alpha(ink, TONE)`.
-pub fn halftone(g: &Painter, r: Rect, c: C) {
+/// Halftone dots as a shape, for a place kept earlier in the drawing order.
+fn tone(ctx: &egui::Context, r: Rect, c: C) -> Shape {
     let uv = Rect::from_min_max(
         (r.min.to_vec2() / DOT_PITCH).to_pos2(),
         (r.max.to_vec2() / DOT_PITCH).to_pos2(),
     );
-    g.image(dot_tile(g.ctx()), r, uv, c);
+    Shape::image(dot_tile(ctx), r, uv, c)
+}
+/// Halftone dots over `r`, aligned to the screen so neighbouring panels match.
+/// `c` carries the opacity, usually `alpha(ink, TONE)`.
+pub fn halftone(g: &Painter, r: Rect, c: C) {
+    g.add(tone(g.ctx(), r, c));
 }
 
 /// Rays from the centre of `r`, as behind an action panel.
 pub fn speed_lines(g: &Painter, r: Rect, c: C) {
+    rays(g, r, r.center(), SPEED, c);
+}
+/// Rays over `r` that leave from `at`.
+pub fn rays(g: &Painter, r: Rect, at: Pos2, (width, step): (f32, f32), c: C) {
     let g = g.with_clip_rect(r.intersect(g.clip_rect()));
-    let at = r.center();
     let reach = r.size().length();
     let mut a = 0f32;
     while a < 360. {
-        let [from, to] = [a, a + RAY_WIDTH].map(|d| Vec2::angled(d.to_radians()));
+        let [from, to] = [a, a + width].map(|d| Vec2::angled(d.to_radians()));
         g.add(Shape::convex_polygon(
             vec![
                 at + from * RAY_START,
@@ -230,7 +239,7 @@ pub fn speed_lines(g: &Painter, r: Rect, c: C) {
             c,
             Stroke::NONE,
         ));
-        a += RAY_STEP;
+        a += step;
     }
 }
 
@@ -308,7 +317,12 @@ pub fn balloon_shape(g: &Painter, r: Rect, tail: Tail, p: &Palette) {
 /// Returns the balloon's outline without the tail.
 pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Palette) -> Rect {
     let pad = BALLOON_PAD + Vec2::splat(LINE_INK);
-    let job = LayoutJob::simple(text.into(), hand(16.5), p.words, (width - pad.x * 2.).max(1.));
+    let job = LayoutJob::simple(
+        text.into(),
+        hand(16.5),
+        p.words,
+        (width - pad.x * 2.).max(1.),
+    );
     let words = g.layout_job(job);
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
     balloon_shape(g, r, tail, p);
@@ -341,6 +355,63 @@ pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Pal
     r
 }
 
+/// A box around `at` turned by `tilt`, inked, with a hard shadow.
+fn tilted_box(g: &Painter, at: Pos2, half: Vec2, tilt: f32, fill: C, ink: C) {
+    let turn = Rot2::from_angle(tilt);
+    let quad = |grow: f32, shift: f32| {
+        [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y)| {
+                at + Vec2::splat(shift) + turn * vec2(x * (half.x + grow), y * (half.y + grow))
+            })
+            .to_vec()
+    };
+    for (points, c) in [
+        (quad(0., 3.), ink),
+        (quad(0., 0.), ink),
+        (quad(-2.5, 0.), fill),
+    ] {
+        g.add(Shape::convex_polygon(points, c, Stroke::NONE));
+    }
+}
+/// Tilt of a caption stuck on a cover.
+const CAPTION_TILT: f32 = -0.02;
+/// A caption at a slight tilt, up to three lines. Returns its upright bounds.
+pub fn tilted_caption(g: &Painter, at: Pos2, text: &str, width: f32, p: &Palette) -> Rect {
+    let pad = vec2(15., 9.);
+    let mut job = LayoutJob::simple(text.into(), hand(18.), p.ink, width - pad.x * 2.);
+    job.wrap.max_rows = 3;
+    let words = g.layout_job(job);
+    let r = Rect::from_min_size(at, words.size() + pad * 2.);
+    tilted_box(g, r.center(), r.size() / 2., CAPTION_TILT, p.caption, p.ink);
+    g.add(
+        TextShape::new(r.min + pad, words, p.ink)
+            .with_angle_and_anchor(CAPTION_TILT, Align2::CENTER_CENTER),
+    );
+    r
+}
+/// An agent's face in an inked circle of its own colour.
+pub fn mug(g: &Painter, at: Pos2, size: f32, look: crew::Look, p: Paint, c: &Palette) {
+    let hue = look.hue(false);
+    g.circle(
+        at,
+        size / 2.,
+        c.balloon.lerp_to_gamma(hue, 0.55),
+        (2.5, c.ink),
+    );
+    look.draw(g, p.face, at, size * 0.86);
+}
+/// The badge of someone who has no robot: the owner, or the room itself.
+pub fn you(g: &Painter, at: Pos2, size: f32, who: &str, c: &Palette) {
+    let word = if who == "user" {
+        "You".to_owned()
+    } else {
+        dashboard::sentence(who).chars().take(1).collect()
+    };
+    g.circle(at, size / 2., c.yellow, (2.5, c.ink));
+    let font = lettering(size * if word.len() > 1 { 0.36 } else { 0.5 });
+    design::center(g, at.x, at.y, word, font, c.ink);
+}
+
 /// A filled star-shaped outline: a fan from its centre, edged with a thin
 /// stroke of the same colour so the outline is anti-aliased like other shapes.
 fn star(g: &Painter, centre: Pos2, outline: Vec<Pos2>, c: C) {
@@ -370,6 +441,18 @@ pub fn burst(g: &Painter, r: Rect, fill: C, p: &Palette) {
 /// Outlined sound-effect lettering ("MERGED!", "HANDOFF!") centred on `at`,
 /// tilted, with a hard shadow. Returns the upright bounds.
 pub fn sound_effect(g: &Painter, at: Pos2, text: &str, size: f32, fill: C, p: &Palette) -> Rect {
+    effect(g, at, text, size, fill, SFX_TILT, p)
+}
+/// Sound-effect lettering at a tilt of its own.
+pub fn effect(
+    g: &Painter,
+    at: Pos2,
+    text: &str,
+    size: f32,
+    fill: C,
+    tilt: f32,
+    p: &Palette,
+) -> Rect {
     let words = g.layout_job(lettered(text, size, fill, 0.03));
     let origin = at - words.size() / 2.;
     // Outline and shadow scale with the lettering: 2.5 and 4 points at 64.
@@ -377,7 +460,7 @@ pub fn sound_effect(g: &Painter, at: Pos2, text: &str, size: f32, fill: C, p: &P
     let drop = Vec2::splat(size * 4. / 64.);
     let place = |offset: Vec2, color: Option<C>| {
         let mut s = TextShape::new(origin + offset, words.clone(), fill)
-            .with_angle_and_anchor(SFX_TILT, Align2::CENTER_CENTER);
+            .with_angle_and_anchor(tilt, Align2::CENTER_CENTER);
         if let Some(c) = color {
             s = s.with_override_text_color(c);
         }
@@ -484,9 +567,7 @@ pub fn button(parts: &mut Vec<Shape>, r: Rect, fill: C, press: Press, edge: Stro
         KEY_ROUND,
         edge.color,
     ));
-    parts.push(
-        egui::epaint::RectShape::new(r, KEY_ROUND, fill, edge, StrokeKind::Inside).into(),
-    );
+    parts.push(egui::epaint::RectShape::new(r, KEY_ROUND, fill, edge, StrokeKind::Inside).into());
 }
 /// A button face in a colour of its own.
 pub fn key_face(g: &Painter, r: Rect, fill: C, press: Press, p: &Palette) {

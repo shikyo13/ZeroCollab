@@ -4,7 +4,7 @@ use crate::board::{Card, LANES, TITLES};
 // A deletion has no destination column but shares the same Undo notice.
 const DELETE_CARD: usize = LANES.len();
 
-fn approves_on_move(c: &Card, lane: usize) -> bool {
+pub(super) fn approves_on_move(c: &Card, lane: usize) -> bool {
     lane == 4 && c.lane == 3 && c.data["reviewer"] == "user"
         && c.data["submitted"].is_string() && c.data["approved"] != c.data["submitted"]
 }
@@ -356,7 +356,7 @@ fn glyph(g: &egui::Painter, kind: Glyph, c: egui::Pos2, color: C) {
 }
 
 // Plain words for the running card. Display only: nothing reads this to decide anything.
-fn activity_words(tool: &str, phase: &str) -> &'static str {
+pub(super) fn activity_words(tool: &str, phase: &str) -> &'static str {
     let t = tool.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| t.contains(k));
     if t.is_empty() {
@@ -461,7 +461,7 @@ fn chip_row(g: &egui::Painter, t: &V, x: f32, right: f32, top: f32, p: Paint) ->
     top + CHIP_ROW
 }
 
-fn age(updated: f64) -> String {
+pub(super) fn age(updated: f64) -> String {
     if updated <= 0. {
         return String::new();
     }
@@ -494,6 +494,8 @@ pub(super) fn task_row(
     if !ui.is_rect_visible(b) {
         return false;
     }
+    // Cartridges are dark in either finish.
+    let p = if p.comic() { p } else { p.on_dark() };
     let res = ui.interact(
         b,
         ui.make_persistent_id(("task", item.id())),
@@ -544,7 +546,7 @@ pub(super) fn task_row(
     let done = item.lane == 4 && !list;
     let wide = list && q.width() > 355.;
     let muted = if !p.comic() {
-        console::TAPE_INK
+        console::DISPLAY_INK
     } else if done {
         p.quiet
     } else {
@@ -1269,7 +1271,7 @@ impl Studio {
     /// Moves a card through the room's one move operation and offers Undo
     /// once the room confirms it. Goal moves reach the whole goal tree, so
     /// they are changed back from the goal bar instead.
-    fn move_card(&mut self, c: &Card, lane: usize) {
+    pub(super) fn move_card(&mut self, c: &Card, lane: usize) {
         if lane == DELETE_CARD {
             self.control("delete_card", "", json!({"task_id":c.id()}));
         } else {

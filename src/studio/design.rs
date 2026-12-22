@@ -399,6 +399,23 @@ pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize)
     let galley = g.layout_job(job);
     g.with_clip_rect(r).galley(r.min, galley, c);
 }
+/// Text wrapped to `width`, at most `rows` lines. Returns its height.
+pub fn passage(
+    g: &Painter,
+    at: Pos2,
+    width: f32,
+    s: &str,
+    font: FontId,
+    c: C,
+    rows: usize,
+) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(s.into(), font, c, width.max(1.));
+    job.wrap.max_rows = rows;
+    let galley = g.layout_job(job);
+    let height = galley.size().y;
+    g.galley(at, galley, c);
+    height
+}
 pub fn hit(ui: &Ui, r: Rect, name: &str, key: impl std::hash::Hash) -> Response {
     let response = ui
         .interact(r, ui.make_persistent_id(key), Sense::click())

@@ -72,27 +72,7 @@ pub fn needs_you(g: &Painter, right: f32, y: f32, p: Paint) {
     let words = g.layout_job(lettered("Needs you!", 13.5, C::WHITE, 0.04));
     let half = words.size() / 2. + vec2(7., 2.);
     let at = pos2(right - half.x + 2., y);
-    let turn = Rot2::from_angle(TAG_TILT);
-    let quad = |grow: f32, shift: Vec2| {
-        [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
-            .map(|(x, y)| at + shift + turn * vec2(x * (half.x + grow), y * (half.y + grow)))
-            .to_vec()
-    };
-    g.add(Shape::convex_polygon(
-        quad(2., vec2(2., 2.)),
-        c.ink,
-        Stroke::NONE,
-    ));
-    g.add(Shape::convex_polygon(
-        quad(2., Vec2::ZERO),
-        c.ink,
-        Stroke::NONE,
-    ));
-    g.add(Shape::convex_polygon(
-        quad(0., Vec2::ZERO),
-        c.red,
-        Stroke::NONE,
-    ));
+    tilted_box(g, at, half + Vec2::splat(2.5), TAG_TILT, c.red, c.ink);
     g.add(
         TextShape::new(at - words.size() / 2., words, C::WHITE)
             .with_angle_and_anchor(TAG_TILT, Align2::CENTER_CENTER),

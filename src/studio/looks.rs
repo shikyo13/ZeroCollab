@@ -121,6 +121,18 @@ impl Appearance {
     }
 }
 impl Paint {
+    /// Colours for writing on the console's dark parts, whatever its finish.
+    pub(super) fn on_dark(self) -> Paint {
+        Paint {
+            face: self.face,
+            kit: self.kit,
+            ..Appearance {
+                light: false,
+                ..self.look
+            }
+            .paint()
+        }
+    }
     pub fn comic(self) -> bool {
         self.look.style == Style::Comic
     }
@@ -279,7 +291,9 @@ impl Skin {
                     hover: if light { rgb(0xf3f4f5) } else { rgb(0x414349) },
                     down: if light { rgb(0xd2d3d7) } else { rgb(0x292a2e) },
                     chosen: if light { rgb(0xc9cbcf) } else { rgb(0x303136) },
-                    well: rgb(0x0f1011),
+                    // One step from `console::DISPLAY`, so displays a page draws
+                    // itself are not taken for text fields.
+                    well: rgb(0x0f1012),
                     mark: rgb(0xff6a1a),
                     cursor: rgb(0xffb547),
                     edge: Stroke::new(1_f32, if light { rgb(0x9a9ca1) } else { rgb(0x111214) }),

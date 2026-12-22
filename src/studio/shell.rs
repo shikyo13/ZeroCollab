@@ -53,13 +53,13 @@ impl Studio {
             self.select("");
         }
     }
-    fn first_review(&self) -> Option<String> {
+    pub(super) fn first_review(&self) -> Option<String> {
         items(&self.runtime, "approvals")
             .iter()
             .find_map(V::as_str)
             .map(str::to_owned)
     }
-    fn review_count(&self) -> usize {
+    pub(super) fn review_count(&self) -> usize {
         items(&self.runtime, "approvals").len()
     }
     /// The sidebar or header around every page.
@@ -77,7 +77,7 @@ impl Studio {
             Style::Console => self.console_shell(ctx, p, status, paused, size),
         }
     }
-    fn project_name(&self) -> String {
+    pub(super) fn project_name(&self) -> String {
         let name = field(&self.settings, "project_name");
         if name.is_empty() { "ZeroCollab" } else { name }.to_owned()
     }
@@ -147,8 +147,9 @@ impl Studio {
     fn linked(&self) -> bool {
         self.runtime["link"]["connected"] == true
     }
-    /// The button that pauses, resumes or starts the team.
-    pub(super) fn run_button(&mut self, ui: &mut egui::Ui, p: Paint, paused: bool) {
+    /// The caption of the control that pauses, resumes or starts the team,
+    /// whether the team is running, and whether the control can be used.
+    pub(super) fn run_state(&self, paused: bool) -> (&'static str, bool, bool) {
         let running = !paused && (!self.native || self.linked());
         let caption = if running {
             "Pause"
@@ -161,19 +162,36 @@ impl Studio {
             "Run team"
         };
         let can = self.connected && !self.preview && (running || self.available());
+        (caption, running, can)
+    }
+    pub(super) fn toggle_run(&mut self) {
+        let paused = if self.hosted {
+            self.runtime["paused"] == true
+        } else {
+            self.board.paused
+        };
+        let (_, running, can) = self.run_state(paused);
+        if !can {
+            return;
+        }
+        if running {
+            self.send(json!({"action":"pause","rev":self.board.revision}));
+        } else if self.native {
+            self.control("run", "", json!({}));
+        } else {
+            self.change(json!({"action":"resume"}));
+        }
+    }
+    /// The button that pauses, resumes or starts the team.
+    pub(super) fn run_button(&mut self, ui: &mut egui::Ui, p: Paint, paused: bool) {
+        let (caption, running, can) = self.run_state(paused);
         let button = if running {
             Button::new(caption)
         } else {
             Button::new(T::new(caption).color(p.on_accent())).fill(p.accent())
         };
         if ui.add_enabled(can, button).clicked() {
-            if running {
-                self.send(json!({"action":"pause","rev":self.board.revision}));
-            } else if self.native {
-                self.control("run", "", json!({}));
-            } else {
-                self.change(json!({"action":"resume"}));
-            }
+            self.toggle_run();
         }
     }
     /// What the team is doing, in a word or two.

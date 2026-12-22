@@ -8,6 +8,7 @@ use egui::{
 };
 use std::f32::consts::PI;
 pub mod board;
+pub mod home;
 
 /// Glass, lit text and unlit text of a display.
 pub const DISPLAY: C = C::from_rgb(0x0f, 0x10, 0x11);
@@ -31,8 +32,8 @@ const KEY_CORNER: f32 = 13.;
 /// Transparent rim around the cap in its texture.
 const KEY_RIM_UV: f32 = 0.016;
 /// Screw head size and its distance from a module's corner.
-const SCREW: f32 = 9.;
-const SCREW_INSET: f32 = 10.;
+const SCREW: f32 = 12.;
+const SCREW_INSET: f32 = 11.;
 /// Corner radius of metal modules.
 const MODULE_ROUND: f32 = 8.;
 
@@ -70,9 +71,10 @@ impl Hardware {
                     image::load_from_memory_with_format(part, image::ImageFormat::WebP).ok()?;
                 let size = [im.width() as usize, im.height() as usize];
                 let im = egui::ColorImage::from_rgba_unmultiplied(size, im.into_rgba8().as_raw());
-                let filter =
-                    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-                self.parts.push(ctx.load_texture("Console part", im, filter));
+                let filter = egui::TextureOptions::LINEAR
+                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                self.parts
+                    .push(ctx.load_texture("Console part", im, filter));
             }
         }
         let [knob, fader, screw, lens, off, on, jog, key] =
@@ -141,12 +143,25 @@ impl Metal {
         }
     }
 }
+/// The desk the modules are bolted to.
+pub fn desk(g: &Painter, r: Rect, p: Paint) {
+    let (top, bottom) = if p.light {
+        (rgb(0xaaacb1), rgb(0x7f8186))
+    } else {
+        (rgb(0x17181a), rgb(0x0b0b0d))
+    };
+    g.add(blend(r, top, bottom));
+}
 /// A bolted panel. Small ones go without screws.
 pub fn module(g: &Painter, r: Rect, p: Paint) {
     let m = Metal::new(p.light);
     g.add(
-        RectShape::filled(r.translate(vec2(0., 2.)), MODULE_ROUND, C::from_black_alpha(60))
-            .with_blur_width(5.),
+        RectShape::filled(
+            r.translate(vec2(0., 2.)),
+            MODULE_ROUND,
+            C::from_black_alpha(60),
+        )
+        .with_blur_width(5.),
     );
     g.rect_filled(r, MODULE_ROUND, m.bottom);
     // The rounded rows keep the plain colour, the blend fills between them.
@@ -181,6 +196,60 @@ pub fn screws(g: &Painter, r: Rect, p: Paint) {
         let spot = Rect::from_center_size(at, Vec2::splat(SCREW));
         image(g, kit.screw, spot, i as f32 * 1.3);
     }
+}
+
+/// Text on a display.
+pub fn mono(size: f32) -> egui::FontId {
+    egui::FontId::monospace(size)
+}
+/// A module's printed heading with a rule to its right edge. The lamp shows
+/// its colour and whether it is lit.
+pub fn heading(g: &Painter, r: Rect, first: &str, second: &str, lit: Option<(C, bool)>, p: Paint) {
+    let y = r.top() + 10.;
+    let mut x = r.left();
+    for (text, c) in [(first, p.quiet), (second, p.ink)] {
+        if text.is_empty() {
+            continue;
+        }
+        let c = if second.is_empty() { p.ink } else { c };
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), design::bold(15.), c);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - x - 20.).max(1.));
+        let words = g.layout_job(job);
+        let w = words.size().x;
+        g.galley(pos2(x, y - words.size().y / 2.), words, c);
+        x += w + 8.;
+    }
+    if let Some((c, on)) = lit {
+        lamp(g, pos2(x + 5., y), 4., c, on);
+        x += 18.;
+    }
+    if x < r.right() - 12. {
+        g.hline(x + 2.0..=r.right(), y + 0.5, (1., p.line));
+    }
+}
+/// A key whose cap carries a short word and whose name says what it does.
+pub fn legend(ui: &egui::Ui, r: Rect, word: &str, name: &str, on: bool, p: Paint) -> bool {
+    let res = design::hit(ui, r, name, ("legend", name)).on_hover_text(name);
+    let press = if on {
+        Press::Chosen
+    } else if res.is_pointer_button_down_on() {
+        Press::Down
+    } else if res.hovered() {
+        Press::Hover
+    } else {
+        Press::Up
+    };
+    let g = ui.painter();
+    cap(g, r, press, p);
+    design::center(
+        g,
+        r.center().x,
+        r.center().y - 1.,
+        word,
+        design::bold(14.),
+        p.ink,
+    );
+    res.clicked()
 }
 
 /// A recessed display or text field.
@@ -342,7 +411,13 @@ fn segments(ch: char) -> u8 {
 }
 pub fn segment_width(text: &str, height: f32) -> f32 {
     text.chars()
-        .map(|c| if matches!(c, '.' | ':') { POINT } else { CELL.x })
+        .map(|c| {
+            if matches!(c, '.' | ':') {
+                POINT
+            } else {
+                CELL.x
+            }
+        })
         .sum::<f32>()
         * height
         / CELL.y
@@ -500,12 +575,12 @@ pub fn matrix(g: &Painter, at: Pos2, width: f32, dot: f32, text: &str, c: C) {
     g.add(mesh);
 }
 
-/// Steps in a level meter, and where it turns amber and red.
+/// Steps in a level meter, and where it turns red.
 const METER_STEPS: usize = 16;
-const METER_AMBER: usize = 11;
-const METER_RED: usize = 14;
-/// A level meter from 0 to 1, upright when `r` is taller than wide.
-pub fn meter(g: &Painter, r: Rect, level: f32) {
+const METER_RED: usize = 15;
+/// A level meter from 0 to 1, upright when `r` is taller than wide. Its top
+/// steps turn red.
+pub fn meter(g: &Painter, r: Rect, level: f32, c: C) {
     let upright = r.height() > r.width();
     let step = if upright { r.height() } else { r.width() } / METER_STEPS as f32;
     let lit = (level.clamp(0., 1.) * METER_STEPS as f32).round() as usize;
@@ -514,10 +589,8 @@ pub fn meter(g: &Painter, r: Rect, level: f32) {
             UNLIT
         } else if i >= METER_RED {
             RED
-        } else if i >= METER_AMBER {
-            AMBER
         } else {
-            GREEN
+            c
         };
         let along = i as f32 * step;
         let bar = if upright {
@@ -526,10 +599,7 @@ pub fn meter(g: &Painter, r: Rect, level: f32) {
                 vec2(r.width(), step - 2.),
             )
         } else {
-            Rect::from_min_size(
-                pos2(r.left() + along, r.top()),
-                vec2(step - 2., r.height()),
-            )
+            Rect::from_min_size(pos2(r.left() + along, r.top()), vec2(step - 2., r.height()))
         };
         g.rect_filled(bar, 1., c);
     }
@@ -667,7 +737,10 @@ pub fn trace(g: &Painter, r: Rect, energy: f32, phase: f32, c: C) {
             )
         })
         .collect();
-    g.add(Shape::line(points.clone(), Stroke::new(4_f32, design::alpha(c, 45))));
+    g.add(Shape::line(
+        points.clone(),
+        Stroke::new(4_f32, design::alpha(c, 45)),
+    ));
     g.add(Shape::line(points, Stroke::new(1.6_f32, c)));
 }
 
@@ -677,7 +750,10 @@ pub fn cable(g: &Painter, a: Pos2, b: Pos2, c: C, pulse: Option<f32>) {
     let at = |t: f32| a.lerp(b, t) + vec2(0., sag * 4. * t * (1. - t));
     let run: Vec<Pos2> = (0..=36).map(|i| at(i as f32 / 36.)).collect();
     let lower: Vec<Pos2> = run.iter().map(|q| *q + vec2(0., 5.)).collect();
-    g.add(Shape::line(lower, Stroke::new(8_f32, C::from_black_alpha(70))));
+    g.add(Shape::line(
+        lower,
+        Stroke::new(8_f32, C::from_black_alpha(70)),
+    ));
     g.add(Shape::line(
         run.clone(),
         Stroke::new(7.5_f32, mix(c, C::BLACK, 0.55)),

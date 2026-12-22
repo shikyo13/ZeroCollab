@@ -163,12 +163,11 @@ def fader(scene):
 
 
 def screw(scene):
-    steel = material("Steel", (0.62, 0.62, 0.63), 1.0, 0.26)
-    dark = material("Slot", (0.02, 0.02, 0.02), 0.2, 0.7)
+    steel = material("Steel", (0.80, 0.81, 0.83), 1.0, 0.5)
+    dark = material("Slot", (0.05, 0.05, 0.055), 0.2, 0.7)
     lathe("Head", [(0.46, 0, 0), (0.46, 0.06, 0), (0.42, 0.12, 0), (0.3, 0.16, 0), (0.001, 0.18, 0)], steel)
-    for turn in (0.5, 0.5 + math.pi / 2):
-        slot = box("Slot", (0.44, 0.09, 0.08), (0, 0, 0.17), dark, 0.01, 3)
-        slot.rotation_euler.z = turn
+    slot = box("Slot", (0.66, 0.1, 0.08), (0, 0, 0.17), dark, 0.01, 3)
+    slot.rotation_euler.z = 0.5
     shoot(scene, "screw", 64, 64, 1.0)
 
 

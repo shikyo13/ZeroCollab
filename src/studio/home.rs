@@ -1,0 +1,352 @@
+//! The Home page: the facts it shows and what its controls do. Each look
+//! draws the facts and answers with the control that was used.
+use super::{
+    crew::Look,
+    dashboard::sentence,
+    design::Cast,
+    poses::{Pose, Poses},
+    story::{Event, plain, pose},
+    *,
+};
+use crate::board::Card;
+
+/// One agent on Home.
+pub struct Member {
+    pub name: String,
+    pub look: Look,
+    pub state: String,
+    /// The task in hand, or why there is none.
+    pub doing: String,
+    pub task: Option<String>,
+    /// Tasks this agent finished, and all it was given.
+    pub done: usize,
+    pub given: usize,
+    pub pose: Pose,
+    /// How busy the agent is, from 0 to 1.
+    pub energy: f32,
+    pub working: bool,
+    pub stopped: bool,
+    pub followed: bool,
+}
+impl Member {
+    pub fn title(&self) -> String {
+        sentence(&self.name)
+    }
+    pub fn share(&self) -> f32 {
+        self.done as f32 / self.given.max(1) as f32
+    }
+}
+/// Finished work that waits for the owner.
+pub struct Waiting {
+    card: Arc<Card>,
+    pub title: String,
+    pub who: String,
+    pub said: String,
+    /// The owner may approve it without opening it first.
+    pub quick: bool,
+}
+pub struct Home {
+    pub project: String,
+    /// The team's goal, or the most pressing thing when there is none.
+    pub goal: String,
+    pub state: &'static str,
+    pub next: &'static str,
+    pub done: usize,
+    pub total: usize,
+    pub working: usize,
+    pub queued: usize,
+    pub reviews: usize,
+    pub waiting: Option<Waiting>,
+    pub crew: Vec<Member>,
+    pub run: &'static str,
+    pub can_run: bool,
+}
+/// What the owner pressed.
+pub enum Choice {
+    Next,
+    Approve,
+    LookCloser,
+    Task(String),
+    Member(String),
+    Follow(String),
+    Stop(String),
+    Run,
+    Projects,
+    Personal,
+}
+/// The robots and the clock a page animates with.
+pub struct Art<'a> {
+    pub poses: &'a Poses,
+    pub cast: &'a Cast,
+    pub clock: f32,
+    pub moving: bool,
+}
+
+impl Studio {
+    fn home(&self) -> Home {
+        let jobs = items(&self.runtime, "jobs");
+        let count = |state: &str| jobs.iter().filter(|j| j["state"] == state).count();
+        let first = |state: &str| jobs.iter().find(|j| j["state"] == state);
+        let stuck = jobs
+            .iter()
+            .find(|j| !matches!(field(j, "state"), "queued" | "running"));
+        let waiting = self
+            .first_review()
+            .and_then(|id| self.board.all.get(&id))
+            .map(|card| Waiting::read(card));
+        let done = self.board.all.values().filter(|c| c.lane == 4).count();
+        let total = self.board.all.len();
+        // Work that waits for the owner has a panel of its own in both looks.
+        let (state, subject, next) = if let Some(job) = stuck {
+            ("Needs attention", field(job, "title").into(), "Open queue")
+        } else if let Some(job) = first("running") {
+            ("In progress", field(job, "title").into(), "Watch progress")
+        } else if let Some(job) = first("queued") {
+            let state = if self.runtime["paused"] == true {
+                "Paused"
+            } else {
+                "Queued"
+            };
+            (state, field(job, "title").into(), "Open queue")
+        } else if total == 0 {
+            ("Board", "No tasks yet".to_owned(), "Create a task")
+        } else {
+            ("Board", format!("{done} of {total} done"), "View tasks")
+        };
+        let goal = &self.runtime["goal"];
+        let active = matches!(field(goal, "status"), "active" | "paused" | "blocked");
+        let (run, _, can_run) = self.run_state(self.runtime["paused"] == true);
+        Home {
+            project: self.project_name(),
+            goal: if active && !field(goal, "text").is_empty() {
+                plain(field(goal, "text"))
+            } else {
+                format!("{state}: {subject}")
+            },
+            state,
+            next,
+            done,
+            total,
+            working: count("running"),
+            queued: count("queued"),
+            reviews: self.review_count(),
+            waiting,
+            crew: self.members(),
+            run,
+            can_run,
+        }
+    }
+    /// The team, busiest first, then by name.
+    pub(super) fn members(&self) -> Vec<Member> {
+        let mut crew: Vec<Member> = self.runtime["agents"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, info)| info["archived"] != true)
+            .map(|(name, info)| self.member(name, info))
+            .collect();
+        crew.sort_by(|a, b| b.working.cmp(&a.working).then(a.name.cmp(&b.name)));
+        crew
+    }
+    fn member(&self, name: &str, info: &V) -> Member {
+        let find = |list: &str| {
+            items(&self.runtime, list)
+                .iter()
+                .find(|r| r["agent"] == *name)
+        };
+        let run = find("runs");
+        let job = find("jobs");
+        let mine = || self.board.all.values().filter(|c| c.owner() == name);
+        let task = run.or(job).map(|r| field(r, "task_id").to_owned());
+        let sealed = job.is_some_and(|j| j["sealed"] == true || j["sealed"] == 1);
+        let title = task
+            .as_ref()
+            .and_then(|id| self.board.all.get(id))
+            .map(|c| field(&c.data, "title").to_owned())
+            .or_else(|| job.map(|j| field(j, "title").to_owned()))
+            .filter(|t| !t.is_empty());
+        let working = run.is_some();
+        let state = if working {
+            "working"
+        } else {
+            field(info, "state")
+        };
+        Member {
+            look: self.crew.look(name),
+            doing: title.unwrap_or_else(|| {
+                let detail = field(info, "detail");
+                if detail.is_empty() {
+                    "Ready for work".into()
+                } else {
+                    detail.into()
+                }
+            }),
+            pose: pose(
+                state,
+                if sealed {
+                    ""
+                } else {
+                    job.map_or("", |j| field(j, "tool"))
+                },
+                job.map_or("", |j| field(j, "phase")),
+            ),
+            state: state.into(),
+            task: task.filter(|id| self.board.all.contains_key(id)),
+            done: mine().filter(|c| c.lane == 4).count(),
+            given: mine().count(),
+            energy: if working {
+                self.story.energy(name, self.clock)
+            } else {
+                0.
+            },
+            working,
+            stopped: info["paused"] == true,
+            followed: self.focus == name,
+            name: name.to_owned(),
+        }
+    }
+    pub(super) fn moving(&self) -> bool {
+        !self.reduced && !self.preview
+    }
+    pub(super) fn art(&self) -> Art<'_> {
+        Art {
+            poses: &self.poses,
+            cast: &self.cast,
+            clock: if self.moving() { self.clock as f32 } else { 0. },
+            moving: self.moving(),
+        }
+    }
+    pub(super) fn team_home(&mut self, ui: &mut egui::Ui, p: Paint) {
+        let home = self.home();
+        let mut choice = None;
+        egui::ScrollArea::vertical()
+            .id_salt("team-home")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let art = self.art();
+                let events = &self.story.events;
+                choice = match p.look.style {
+                    Style::Comic => comic::home::draw(ui, &home, events, &art, p),
+                    Style::Console => console::home::draw(ui, &home, events, &art, p),
+                };
+                ui.add_space(14.);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Switch project").clicked() {
+                        choice = Some(Choice::Projects);
+                    }
+                    if ui
+                        .button("Personal workspace")
+                        .on_hover_text(
+                            "Open your earlier local board, journal and lab in a separate window",
+                        )
+                        .clicked()
+                    {
+                        choice = Some(Choice::Personal);
+                    }
+                });
+                ui.collapsing("Open another team folder", |ui| self.saved_room(ui, p));
+            });
+        if art_moves(&home, self.moving()) {
+            ui.ctx().request_repaint_after(FRAME);
+        }
+        if let Some(choice) = choice {
+            self.choose(choice, &home);
+        }
+    }
+    fn choose(&mut self, choice: Choice, home: &Home) {
+        match choice {
+            Choice::Next => match home.next {
+                "Create a task" => self.new_task(),
+                "Watch progress" => self.page = Page::Live,
+                "View tasks" => self.page = Page::Board,
+                _ => self.open_queue(),
+            },
+            Choice::Approve => {
+                if let Some(w) = &home.waiting
+                    && self.available()
+                {
+                    let card = w.card.clone();
+                    self.move_card(&card, 4);
+                }
+            }
+            Choice::LookCloser => self.look_closer(home),
+            Choice::Task(id) => self.open_task(&id, 4),
+            Choice::Member(name) => {
+                self.crew.selected = name;
+                self.page = Page::Crew;
+            }
+            Choice::Follow(name) => {
+                if self.focus == name {
+                    self.focus.clear();
+                } else {
+                    self.focus = name;
+                    self.page = Page::Live;
+                }
+            }
+            Choice::Stop(name) => {
+                let stopped = self.runtime["agents"][&name]["paused"] == true;
+                self.control(if stopped { "resume" } else { "stop" }, &name, json!({}));
+            }
+            Choice::Run => self.toggle_run(),
+            Choice::Projects => {
+                self.page = Page::Rooms;
+                self.admin.tab = 5;
+            }
+            Choice::Personal => self.open_personal(),
+        }
+    }
+    fn look_closer(&mut self, home: &Home) {
+        let Some(w) = &home.waiting else { return };
+        let id = w.card.id().to_owned();
+        if w.card.data["edit"].is_object() && !self.files.dirty() {
+            self.change(json!({"action":"files","op":"review","task_id":id}));
+        } else {
+            self.open_task(&id, 6);
+        }
+    }
+    fn open_personal(&mut self) {
+        if self.preview {
+            return;
+        }
+        match std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg("--personal").spawn())
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => self.error = format!("Could not open your personal workspace. {e}"),
+        }
+    }
+}
+/// Time between frames while something on a page moves.
+pub const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+fn art_moves(home: &Home, moving: bool) -> bool {
+    moving && home.crew.iter().any(|m| m.working)
+}
+impl Waiting {
+    fn read(card: &Arc<Card>) -> Self {
+        let t = &card.data;
+        let said = [
+            field(t, "evidence"),
+            field(t, "review_summary"),
+            field(t, "next_action"),
+        ]
+        .into_iter()
+        .map(plain)
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "Ready for your review".into());
+        Self {
+            title: field(t, "title").into(),
+            who: card.owner().into(),
+            said,
+            quick: board_view::approves_on_move(card, 4),
+            card: card.clone(),
+        }
+    }
+}
+/// Recent events worth a line on Home.
+pub fn latest(events: &[Event], n: usize) -> impl Iterator<Item = &Event> {
+    events.iter().take(n)
+}

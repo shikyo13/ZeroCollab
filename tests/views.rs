@@ -6,7 +6,66 @@ use zerocollab::{
     studio::{Appearance, Studio, Style},
 };
 
+/// Task, agent, kind and text of the sample events, newest first.
+const HISTORY: [(usize, &str, &str, &str); 11] = [
+    (
+        3,
+        "gemini",
+        "progress",
+        "The second blind trial is running. Both arms have the same budget.",
+    ),
+    (
+        5,
+        "codex",
+        "handoff",
+        "@opus The cold trace is ready. A second pass reads the same records.",
+    ),
+    (
+        7,
+        "codex",
+        "submit",
+        "Forty paired runs agree. The compact layout reads 31% fewer records.",
+    ),
+    (
+        4,
+        "opus",
+        "review",
+        "Titles stay readable at 640 points. One label is cut off in the list.",
+    ),
+    (
+        6,
+        "gemini",
+        "blocker",
+        "Two sources have no licence on file.",
+    ),
+    (
+        5,
+        "codex",
+        "finding",
+        "Most of the start-up time is one file read twice.",
+    ),
+    (
+        8,
+        "opus",
+        "submit",
+        "The narrow layout keeps the poster's three sizes of type.",
+    ),
+    (9, "user", "approve", "approve"),
+    (
+        9,
+        "gemini",
+        "submit",
+        "The control sample matches its checksum.",
+    ),
+    (10, "codex", "progress", "Raw logs are copied and hashed."),
+    (0, "user", "create", "create"),
+];
+
 fn example() -> Studio {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
     let mut ui = Studio::new(Source::Room {
         path: Default::default(),
         create: false,
@@ -95,12 +154,16 @@ fn example() -> Studio {
         "id":format!("{:08x}",i+22),"status":status,"title":title,"owner":owner,"next_action":next,
         "job":if *status=="working"{json!({"id":format!("run-{i}"),"state":"running","sealed":*owner=="opus","tool":if *owner=="codex"{"lw lines"}else{"Read manifest"},"draft":if *owner=="codex"{"A second pass reads the same records."}else{"Comparing the trial and control."}})}else{serde_json::Value::Null},
         "priority":priority,"details":"Preserve the same inputs and compare each run with its paired control.",
-        "paths":["study/measure.rs"],"updated":1024-i
+        "paths":["study/measure.rs"],"updated":now-240.*(i as f64+1.),
+        "reviewer":if *status=="review"{json!("user")}else{serde_json::Value::Null},
+        "submitted":if *status=="review"{json!("5f1c")}else{serde_json::Value::Null},
+        "evidence":if *status=="review"{json!("Forty paired runs agree. The compact layout reads 31% fewer records.")}else{serde_json::Value::Null},
+        "updates":HISTORY.iter().enumerate().filter(|(_,e)|e.0==i).map(|(n,(_,by,kind,text))|json!({"id":HISTORY.len()-n,"by":by,"kind":kind,"text":text,"time":now-300.*(n as f64+0.4)})).collect::<Vec<_>>()
     })).collect();
     ui.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":76,"tasks":tasks}}));
     ui.settings = json!({"project_id":"lab","project_name":"Studio trials","repository":"D:/Dev/Projects/Studio","sessions":[{"id":"team","title":"General"}]});
-    ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"running"}},
-        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":[]});
+    ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"working"}},
+        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":["0000001d","0000001e"]});
     ui.runtime["link"] = json!({"connected":true});
     ui.runtime["jobs"] = json!(
         ui.board.lanes[1]
@@ -325,6 +388,8 @@ fn every_page(name: &str, look: Appearance) {
     let build = if save.is_some() { build.wgpu() } else { build };
     let mut app = example();
     app.set_appearance(look);
+    app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",
+        "text":"Show whether memory carries over to a new kind of task"});
     let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), app);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     while !h.state().art_ready() {
@@ -334,7 +399,7 @@ fn every_page(name: &str, look: Appearance) {
     }
     for (page, control) in [
         ("Home", "Switch project"),
-        ("Board", "Start goal"),
+        ("Board", "List"),
         ("Chat", "Send"),
         ("Live", "Tool activity"),
         ("Files", "Browse files"),

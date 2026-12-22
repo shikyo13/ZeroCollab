@@ -602,7 +602,7 @@ impl Studio {
                 let title = field(&goal, "text");
                 if ui
                     .add(
-                        egui::Label::new(title)
+                        egui::Label::new(T::new(title).color(p.ink))
                             .truncate()
                             .sense(egui::Sense::click()),
                     )

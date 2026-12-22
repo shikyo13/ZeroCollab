@@ -2,9 +2,9 @@ mod activity;
 mod board_motion;
 mod board_view;
 mod comic;
-mod console;
 #[cfg(all(test, feature = "preview"))]
 mod comic_specimen;
+mod console;
 mod crew;
 mod dashboard;
 mod design;
@@ -13,6 +13,7 @@ mod feed;
 mod files;
 mod finder;
 mod handoff;
+mod home;
 #[cfg(test)]
 mod interaction_tests;
 mod looks;
@@ -22,6 +23,7 @@ mod resources;
 mod rooms;
 mod shell;
 mod stage;
+mod story;
 mod tools;
 pub(crate) use tools::saved_plugin;
 mod views;
@@ -157,6 +159,7 @@ pub struct Studio {
     configured: Option<Appearance>,
     hardware: console::Hardware,
     poses: poses::Poses,
+    story: story::Story,
     connected: bool,
     locked: bool,
     loading: bool,
@@ -255,6 +258,7 @@ impl Studio {
             configured: None,
             hardware: Default::default(),
             poses: poses::Poses::new(),
+            story: story::Story::default(),
             connected: false,
             locked: false,
             loading: true,
@@ -1071,11 +1075,24 @@ impl Studio {
         }
     }
 
+    /// Pages that lay out modules of their own on the console's desk.
+    fn bare(&self) -> bool {
+        self.native && self.page == Page::Overview
+    }
     /// What a page lies on: a printed sheet, or the console's desk.
     fn sheet(&self, p: Paint, wide: bool) -> Frame {
         let inside = Margin::symmetric(if wide { 18 } else { 9 }, if wide { 14 } else { 10 });
+        if !p.comic() {
+            let desk = if self.bare() || !wide { 8 } else { 12 };
+            let frame = Frame::new().outer_margin(desk);
+            return if self.bare() {
+                frame
+            } else {
+                frame.inner_margin(inside)
+            };
+        }
         let frame = Frame::new().fill(p.base).inner_margin(inside);
-        if !p.comic() || !wide {
+        if !wide {
             return frame;
         }
         frame
@@ -1237,14 +1254,15 @@ impl Studio {
             });
             return;
         }
+        // The ground around the printed sheet, or the desk under the modules.
+        let under = ctx.layer_painter(egui::LayerId::background());
         if p.comic() {
-            // The ground shows around the printed sheet.
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                ctx.content_rect(),
-                0.,
-                comic::Palette::new(self.appearance).ground,
-            );
+            let ground = comic::Palette::new(self.appearance).ground;
+            under.rect_filled(ctx.content_rect(), 0., ground);
+        } else {
+            console::desk(&under, ctx.content_rect(), p);
         }
+        self.story.refresh(&self.board, &self.runtime, self.clock);
         self.navigation(ctx, p, status, paused);
         if !self.receipt.is_empty()
             && !matches!(
@@ -1283,39 +1301,48 @@ impl Studio {
         }
         egui::CentralPanel::default()
             .frame(self.sheet(p, wide))
-            .show(ctx, |ui| match self.page {
-                Page::Rooms => self.rooms(ui, p),
-                Page::Crew => self.crew_page(ui, p),
-                Page::Overview => self.overview(ui, p),
-                Page::Board
-                    if wide
-                        && self.tab == 4
-                        && self
-                            .board
-                            .all
-                            .get(&self.selected)
-                            .is_some_and(|c| c.lane != 3) =>
-                {
-                    self.board_view(ui, p)
+            .show(ctx, |ui| {
+                if !p.comic() && !self.bare() {
+                    let edge = self.sheet(p, wide).inner_margin;
+                    let r = ui.max_rect() + edge;
+                    console::module(ui.painter(), r, p);
+                    console::screws(ui.painter(), r, p);
                 }
-                Page::Board
-                    if !wide
-                        && !self.selected.is_empty()
-                        && (items(&self.inspected, "turns").is_empty() || self.tab == 4) =>
-                {
-                    self.details(ui, p)
+                match self.page {
+                    Page::Rooms => self.rooms(ui, p),
+                    Page::Crew => self.crew_page(ui, p),
+                    Page::Overview => self.overview(ui, p),
+                    Page::Board
+                        if wide
+                            && self.tab == 4
+                            && self
+                                .board
+                                .all
+                                .get(&self.selected)
+                                .is_some_and(|c| c.lane != 3) =>
+                    {
+                        self.board_view(ui, p)
+                    }
+                    Page::Board
+                        if !wide
+                            && !self.selected.is_empty()
+                            && (items(&self.inspected, "turns").is_empty() || self.tab == 4) =>
+                    {
+                        self.details(ui, p)
+                    }
+                    Page::Board
+                        if !self.selected.is_empty()
+                            && !items(&self.inspected, "turns").is_empty() =>
+                    {
+                        self.insights(ui, p, !wide)
+                    }
+                    Page::Board if !self.selected.is_empty() => self.story(ui, p),
+                    Page::Board => self.board_view(ui, p),
+                    Page::Live => self.live_view(ui, p),
+                    Page::Chat if self.show_history && !self.hosted => self.journal_feed(ui, p),
+                    Page::Chat => self.chat_view(ui, p),
+                    Page::Files => self.files_view(ui, p),
                 }
-                Page::Board
-                    if !self.selected.is_empty() && !items(&self.inspected, "turns").is_empty() =>
-                {
-                    self.insights(ui, p, !wide)
-                }
-                Page::Board if !self.selected.is_empty() => self.story(ui, p),
-                Page::Board => self.board_view(ui, p),
-                Page::Live => self.live_view(ui, p),
-                Page::Chat if self.show_history && !self.hosted => self.journal_feed(ui, p),
-                Page::Chat => self.chat_view(ui, p),
-                Page::Files => self.files_view(ui, p),
             });
         if self.native {
             self.tools.poll();

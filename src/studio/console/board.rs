@@ -1,5 +1,5 @@
 //! Board drawing for the console look: a rack of bins with display headers,
-//! holding cartridges with label tape.
+//! holding dark cartridges with a display each.
 use super::{super::board_view::CardFace, *};
 use design::rect;
 
@@ -96,10 +96,11 @@ pub fn card(g: &Painter, r: Rect, face: &CardFace, p: Paint) {
     };
     g.rect_stroke(body, 5., (width, edge), StrokeKind::Inside);
 }
-/// The label strip a card's title is printed on.
+/// The display a card's title is shown on.
 pub fn label_strip(g: &Painter, r: Rect) {
-    g.rect_filled(r.translate(vec2(0., 1.)), 2., C::from_black_alpha(60));
-    g.rect_filled(r, 2., TAPE);
+    let mut parts = Vec::with_capacity(4);
+    well(&mut parts, r, 3.);
+    g.extend(parts);
 }
 /// Priority as lamps: three lit for the most urgent.
 pub fn pips(g: &Painter, right: f32, y: f32, priority: u64) {
