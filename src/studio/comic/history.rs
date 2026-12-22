@@ -93,14 +93,17 @@ fn chart(ui: &mut Ui, r: Rect, past: &Past, c: &Palette) -> Option<Act> {
         // One stroke in ink under a thinner one in red, like an inked line.
         g.add(Shape::line(plot.line.clone(), Stroke::new(8_f32, c.ink)));
         g.add(Shape::line(plot.line.clone(), Stroke::new(4_f32, c.red)));
-        let mut free = f32::NEG_INFINITY;
-        for &(at, n) in &plot.dots {
+        for &(at, _) in &plot.dots {
             g.circle(at, 7., c.yellow, (3., c.ink));
-            if at.x > free {
+        }
+        // Where points crowd, the newest keeps its words.
+        let mut free = f32::INFINITY;
+        for &(at, n) in plot.dots.iter().rev() {
+            if at.x < free {
                 let done = format!("{n} done");
                 let words = g.layout_job(lettered(&done, 19., c.words, 0.03));
                 let x = (at.x - words.size().x - 6.).max(inner.left() + 10.);
-                free = at.x + words.size().x;
+                free = x;
                 g.galley(pos2(x, at.y - words.size().y - 5.), words, c.words);
             }
         }

@@ -824,15 +824,21 @@ impl Studio {
         });
     }
     fn board_tool_keys(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
-        /// Room the keys beside the filter take, and the filter's widths.
-        const KEYS: f32 = 335.;
+        /// Room the keys beside the filter take in each kind of window, and
+        /// the filter's widths.
+        const KEYS: f32 = 500.;
         const COMPACT_KEYS: f32 = 465.;
+        const NARROW_KEYS: f32 = 335.;
         const FILTER: (f32, f32) = (90., 300.);
         if !compact {
             ui.label(design::page_title(p, "Board", 23.));
             ui.add_space(10.);
         }
-        let keys = if compact && !narrow { COMPACT_KEYS } else { KEYS };
+        let keys = match (narrow, compact) {
+            (true, _) => NARROW_KEYS,
+            (_, true) => COMPACT_KEYS,
+            _ => KEYS,
+        };
         let width = (ui.available_width() - keys).clamp(FILTER.0, FILTER.1);
         let field = TextEdit::singleline(&mut self.filter).hint_text("Filter tasks");
         let edit = design::row_field(ui, width, field)
@@ -888,8 +894,12 @@ impl Studio {
         });
     }
     pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        // Five columns stay down to about 760 px of window; lane tabs only below that.
-        let compact = ui.available_width() < 700.;
+        /// Narrowest page with a column for every lane; below it lanes are
+        /// tabs. The console's lettering is wider than the comic's.
+        const COLUMNS: f32 = 700.;
+        const CONSOLE_COLUMNS: f32 = 940.;
+        let columns = if p.comic() { COLUMNS } else { CONSOLE_COLUMNS };
+        let compact = ui.available_width() < columns;
         let narrow = ui.available_width() < 535.;
         let window = ui.ctx().content_rect().size();
         if self.task_place(window) == Some(task::Place::Below) {

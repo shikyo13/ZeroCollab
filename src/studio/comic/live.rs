@@ -730,7 +730,15 @@ fn speak(
         };
         let tall = if beside { 0.6 } else { 0.44 };
         let area = Rect::from_min_max(
-            pos2(left, r.bottom() - 42. - (r.height() * tall).min(150.)),
+            pos2(
+                left,
+                (r.bottom() - 42. - (r.height() * tall).min(150.)).max(if beside {
+                    r.top()
+                } else {
+                    // Below a balloon of one line.
+                    top + BALLOON_LINE + 30.
+                }),
+            ),
             r.max - vec2(12., 42.),
         );
         figures(g, area, pace, m.look.map_or(c.blue, |l| l.hue(c.day())), c);

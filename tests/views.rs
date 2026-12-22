@@ -885,6 +885,8 @@ fn look(style: Style, light: bool, night: bool) -> Appearance {
 /// The usual window, and the smallest the app allows.
 const WIDE: eframe::egui::Vec2 = eframe::egui::vec2(1400., 860.);
 const SMALL: eframe::egui::Vec2 = eframe::egui::vec2(620., 440.);
+/// A window between the two, where the frame leaves out some of its parts.
+const MEDIUM: eframe::egui::Vec2 = eframe::egui::vec2(800., 760.);
 #[test]
 fn comic_small_pages() {
     every_page("comic-small", look(Style::Comic, false, false), SMALL);
@@ -892,6 +894,14 @@ fn comic_small_pages() {
 #[test]
 fn console_small_pages() {
     every_page("console-small", look(Style::Console, true, false), SMALL);
+}
+#[test]
+fn comic_medium_pages() {
+    every_page("comic-medium", look(Style::Comic, false, false), MEDIUM);
+}
+#[test]
+fn console_medium_pages() {
+    every_page("console-medium", look(Style::Console, false, false), MEDIUM);
 }
 #[test]
 fn comic_pages() {

@@ -127,14 +127,17 @@ fn chart(ui: &Ui, r: Rect, past: &Past, p: Paint) -> Option<Act> {
         let beam = Stroke::new(width, design::alpha(DISPLAY_INK, strength));
         g.add(Shape::line(plot.line.clone(), beam));
     }
-    let mut free = f32::NEG_INFINITY;
-    for &(at, n) in &plot.dots {
+    for &(at, _) in &plot.dots {
         g.circle_filled(at, 4.5, AMBER);
-        if at.x > free {
+    }
+    // Where points crowd, the newest keeps its words.
+    let mut free = f32::INFINITY;
+    for &(at, n) in plot.dots.iter().rev() {
+        if at.x < free {
             let words = format!("{n} DONE");
             let x = (at.x - 6.).max(inner.left() + 44.);
             lit(g, pos2(x, at.y - 13.), right, &words, 13., DISPLAY_INK);
-            free = at.x + 58.;
+            free = x - 58.;
         }
     }
     let y = r.bottom() - 17.;

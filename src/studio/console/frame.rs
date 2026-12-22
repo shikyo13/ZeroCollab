@@ -22,6 +22,11 @@ const TOOLS: f32 = 252.;
 const TOOLS_SMALL: f32 = 157.;
 /// Width of the key that switches the look, when it is lettered.
 const LOOK_KEY: f32 = 118.;
+/// Width of the Team module's Run key alone, and with the Queue key beside it.
+const RUN_KEY: f32 = 100.;
+const RUN_AND_QUEUE: f32 = 174.;
+/// Room the two counts need on the display to stand clear of each other.
+const COUNTS: f32 = 224.;
 /// The maker's mark on its dark plate.
 const MARK: [C; 3] = [
     C::from_rgb(0xb0, 0x9c, 0xff),
@@ -218,12 +223,25 @@ impl Studio {
                 });
             });
         }
-        let keys = if self.native { 174. } else { 100. };
+        // Where the counts would run together, their display is the Queue key.
+        let lean = self.native && inner.width() - RUN_AND_QUEUE - 12. < COUNTS;
+        let keys = if self.native && !lean {
+            RUN_AND_QUEUE
+        } else {
+            RUN_KEY
+        };
         let glass = Rect::from_min_max(
             pos2(inner.left(), inner.top() + 32.),
             pos2(inner.right() - keys - 12., inner.bottom()),
         );
         display(&g, glass, p);
+        if lean
+            && hit(ui, glass, "Queue", "counts")
+                .on_hover_text("Work queue")
+                .clicked()
+        {
+            self.open_queue();
+        }
         let half = glass.width() / 2.;
         for (i, (n, name, c)) in [(working, "Working", GREEN), (queued, "Queued", AMBER)]
             .into_iter()
@@ -252,7 +270,8 @@ impl Studio {
             ui.spacing_mut().interact_size.y = row.height();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.run_button(ui, p, paused);
-                if self.native && ui.button("Queue").on_hover_text("Work queue").clicked() {
+                if self.native && !lean && ui.button("Queue").on_hover_text("Work queue").clicked()
+                {
                     self.open_queue();
                 }
             });
