@@ -81,3 +81,7 @@ debug = 0
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# The tests unpack the app's artwork, which takes too long unoptimized.
+[profile.test]
+opt-level = 1

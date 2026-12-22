@@ -5,6 +5,9 @@ use rusqlite::Connection;
 use std::time::{Duration, Instant};
 use zerocollab::{session::Source, studio::Studio, workspace::room::Room};
 
+/// How long a room may take to open or save on a busy machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 fn temp_dir() -> tempfile::TempDir {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
@@ -35,7 +38,7 @@ fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height
         .with_size(vec2(1280., 800.))
         .build_state(|ctx, s: &mut Studio| s.draw(ctx), app);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     while h.query_by_label("Chat").is_none()
         || h.query_all_by_label_contains("Verify five Kanban columns").next().is_none()
     {
@@ -75,7 +78,7 @@ fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height
     // Wait until the first post lands in SQLite while stepping UI frames cleanly.
     let db_path = room_root.join("project-home.zcwork");
     let wait_post = |expected: &str, h: &mut Harness<'_, Studio>| {
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + PATIENCE;
         loop {
             h.step();
             if let Ok(db) = Connection::open(&db_path) {

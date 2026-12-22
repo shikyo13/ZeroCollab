@@ -130,6 +130,9 @@ fn home_and_project_settings_open_from_the_sidebar() {
     assert_eq!(app.admin.tab, rooms::Tab::General as u8);
 }
 
+/// How long a room may take to open or save on a busy machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 #[test]
 fn mouse_click_send_restores_chat_composer_focus() {
     let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
@@ -144,7 +147,7 @@ fn mouse_click_send_restores_chat_composer_focus() {
     ctx.enable_accesskit();
     let mut t = 0.0;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     while !app.connected
         || app.channel.is_empty()
         || app.settings["project_id"] != app.board.project
@@ -175,7 +178,7 @@ fn mouse_click_send_restores_chat_composer_focus() {
     click_at(&ctx, &mut app, send_center, &mut t);
 
     // Confirm Send was actually submitted (either pending or already acknowledged).
-    let ack_deadline = Instant::now() + Duration::from_secs(10);
+    let ack_deadline = Instant::now() + PATIENCE;
     while app.pending || app.message == "First message" {
         assert!(
             Instant::now() < ack_deadline,
