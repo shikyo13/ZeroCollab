@@ -166,7 +166,8 @@ impl Studio {
         {
             rows.clear();
         }
-        if !rows.is_empty() {
+        // One turn needs no picture of who passed it to whom.
+        if rows.len() > 1 {
             let area = block(ui, 106.);
             let g = ui.painter().with_clip_rect(area);
             let n = rows.len().min(5);
@@ -247,6 +248,10 @@ impl Studio {
                             }
                         } else {
                             ui.label(title("Submission", 18.));
+                            if let [r] = rows[..] {
+                                let time = r["reply"]["ms"].as_f64().unwrap_or_default() / 1000.;
+                                ui.small(format!("@{}, {time:.1}s", field(r, "actor")));
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Copy text").clicked() {

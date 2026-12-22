@@ -895,6 +895,34 @@ fn comic_small_pages() {
 fn console_small_pages() {
     every_page("console-small", look(Style::Console, true, false), SMALL);
 }
+/// What came back for review can be read without scrolling, also on a low screen.
+#[test]
+fn a_low_window_shows_the_submission() {
+    const LOW: eframe::egui::Vec2 = eframe::egui::vec2(1264., 650.);
+    /// Room for the start of a longer submission.
+    const LINES: f32 = 200.;
+    const SAID: &str = "Forty paired runs agree. The compact layout reads 31% fewer records.";
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
+        let mut app = example();
+        app.set_appearance(look(style, false, false));
+        // The turn it came from, which the page tells about too.
+        app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"receipts":[
+            {"id":92,"run":"r92","task":"0000001d","actor":"codex","phase":"work","time":since_epoch(),
+                "reply":{"ms":71_400,"report":{"decision":"note","text":SAID}}}]}}));
+        let mut h = ready(app, save.is_some(), LOW);
+        let mut cards = h.get_all_by_label("Compare memory layouts");
+        cards.next().unwrap().click();
+        drop(cards);
+        h.run_steps(16);
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-low-review.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+        let text = h.get_by_label(SAID).rect();
+        assert!(text.top() + LINES < LOW.y, "{name}: {text:?}");
+    }
+}
 #[test]
 fn comic_medium_pages() {
     every_page("comic-medium", look(Style::Comic, false, false), MEDIUM);

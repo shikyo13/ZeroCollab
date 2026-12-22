@@ -18,6 +18,8 @@ const GAP: f32 = 12.;
 const SHARES: (f32, f32) = (0.42, 0.31);
 /// Height of the summary at the top of a task's own page.
 const HEADER: f32 = 218.;
+/// Least height of that page with room for the summary above what is read.
+const ROOMY: f32 = 560.;
 /// Updates listed in a task's history.
 const UPDATES: usize = 30;
 
@@ -135,14 +137,39 @@ impl Studio {
             Style::Console => console::task::draw(ui, r, &about, p),
         }
     }
-    /// The top of a task's own page, which leads back to the board.
+    /// The top of a task's own page, which leads back to the board. A low
+    /// window gets one line, so that the page's text has room.
     pub(super) fn task_header(&mut self, ui: &mut Ui, c: &Card, p: Paint) {
+        if ui.available_height() < ROOMY {
+            self.task_line(ui, c, p);
+            return;
+        }
         let r = block(ui, HEADER);
         let head = self.introduce(ui, r.with_max_x(r.right() - 4.), c, p);
         if key(&mut keys_at(ui, head), "All tasks", true) {
             self.select("");
         }
         ui.add_space(4.);
+    }
+    fn task_line(&mut self, ui: &mut Ui, c: &Card, p: Paint) {
+        let about = self.summary(c);
+        let name = title(about.title, 19.);
+        let priority = task_form::priority_name(about.priority);
+        let facts = format!("{}, {priority}, {}", about.who(), about.age);
+        let mut back = false;
+        ui.horizontal(|ui| {
+            back = key(ui, "All tasks", true);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.colored_label(p.quiet, facts);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(name).truncate());
+                });
+            });
+        });
+        ui.add_space(4.);
+        if back {
+            self.select("");
+        }
     }
     /// The task under the board: its summary, its controls, and the rest.
     pub(super) fn task_below(&mut self, ui: &mut Ui, p: Paint) {

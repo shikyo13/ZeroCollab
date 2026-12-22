@@ -10,9 +10,9 @@ use super::{
 use design::{alpha, rect};
 
 const GAP: f32 = 14.;
-/// Least width of a panel, and heights they may have.
+/// Least width of a panel, and the height that fits its words at that width.
 const PANEL: f32 = 280.;
-const TALL: (f32, f32) = (226., 250.);
+const TALL: f32 = 250.;
 
 pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let c = Palette::new(p.look);
@@ -20,8 +20,7 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let columns = ((width + GAP) / (PANEL + GAP)).floor().clamp(1., 3.);
     let w = (width - GAP * (columns - 1.)) / columns;
     let rows = (6. / columns).ceil();
-    let h = ((ui.available_height() - GAP * rows) / rows).clamp(TALL.0, TALL.1);
-    let area = design::block(ui, rows * (h + GAP));
+    let area = design::block(ui, rows * (TALL + GAP));
     let mut set = None;
     for (i, name) in [
         "Agents at once",
@@ -37,9 +36,9 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
         let (column, row) = (i as f32 % columns, (i as f32 / columns).floor());
         let r = rect(
             area.left() + column * (w + GAP),
-            area.top() + row * (h + GAP),
+            area.top() + row * (TALL + GAP),
             w,
-            h,
+            TALL,
         );
         let inner = design::captioned(ui, r, name, p);
         let builder = egui::UiBuilder::new().max_rect(inner).id_salt(name);
