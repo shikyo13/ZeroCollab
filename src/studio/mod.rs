@@ -1,6 +1,7 @@
 mod activity;
 mod board_motion;
 mod board_view;
+mod chat;
 mod comic;
 #[cfg(all(test, feature = "preview"))]
 mod comic_specimen;
@@ -17,8 +18,10 @@ mod home;
 #[cfg(test)]
 mod interaction_tests;
 mod looks;
+mod pace;
 pub use looks::{Appearance, Style};
 mod poses;
+mod prose;
 mod resources;
 mod rooms;
 mod shell;
@@ -160,6 +163,7 @@ pub struct Studio {
     hardware: console::Hardware,
     poses: poses::Poses,
     story: story::Story,
+    leaf: comic::live::Leaf,
     connected: bool,
     locked: bool,
     loading: bool,
@@ -259,6 +263,7 @@ impl Studio {
             hardware: Default::default(),
             poses: poses::Poses::new(),
             story: story::Story::default(),
+            leaf: Default::default(),
             connected: false,
             locked: false,
             loading: true,
@@ -1077,7 +1082,16 @@ impl Studio {
 
     /// Pages that lay out modules of their own on the console's desk.
     fn bare(&self) -> bool {
-        self.native && self.page == Page::Overview
+        match self.page {
+            Page::Overview => self.native,
+            Page::Live => {
+                self.hosted
+                    && !(self.native && !self.team.is_null())
+                    && !self.transcript
+                    && !self.live.people.is_empty()
+            }
+            _ => false,
+        }
     }
     /// What a page lies on: a printed sheet, or the console's desk.
     fn sheet(&self, p: Paint, wide: bool) -> Frame {
@@ -1262,7 +1276,7 @@ impl Studio {
         } else {
             console::desk(&under, ctx.content_rect(), p);
         }
-        self.story.refresh(&self.board, &self.runtime, self.clock);
+        self.story.refresh(&self.board);
         self.navigation(ctx, p, status, paused);
         if !self.receipt.is_empty()
             && !matches!(

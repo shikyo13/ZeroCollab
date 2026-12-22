@@ -15,7 +15,9 @@ const SPREAD: f32 = 760.;
 const COVER: f32 = 0.6;
 const GUTTER: f32 = 14.;
 const COVER_LEAST: f32 = 430.;
-const COVER_MOST: f32 = 820.;
+const COVER_MOST: f32 = 600.;
+/// Share of the window's height the cover takes above the work to come.
+const COVER_TALL: f32 = 0.68;
 /// Most robots on the cover, and rows in the news panels.
 const CAST: usize = 5;
 const CREW_ROWS: usize = 6;
@@ -32,25 +34,94 @@ pub fn draw(ui: &mut Ui, home: &Home, events: &[Event], art: &Art, p: Paint) -> 
         let r = design::block(ui, tall.clamp(COVER_LEAST, 520.));
         let cover = cover(ui, r, home, art, &c, p);
         ui.add_space(GUTTER);
-        return news(ui, home, events, &c, p).or(cover);
+        ui.spacing_mut().item_spacing.y = 0.;
+        let next = next_up(ui, home, &c, p);
+        return news(ui, home, events, &c, p).or(next).or(cover);
     }
     let start = ui.cursor().min;
     let left = width * COVER;
-    let height = tall.clamp(COVER_LEAST + 60., COVER_MOST);
+    let height = (tall * COVER_TALL).clamp(COVER_LEAST, COVER_MOST);
     let page = rect(start.x, start.y, left, height);
-    let cover = cover(ui, page, home, art, &c, p);
-    let side = rect(
-        page.right() + GUTTER,
-        start.y,
-        width - left - GUTTER,
-        height,
-    );
-    let column = ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
-        news(ui, home, events, &c, p)
-    });
-    let bottom = column.response.rect.bottom().max(page.bottom());
+    let mut choice = cover(ui, page, home, art, &c, p);
+    let mut bottom = page.bottom();
+    let mut column = |r: Rect, add: &mut dyn FnMut(&mut Ui) -> Option<Choice>| {
+        let shown = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            add(ui)
+        });
+        bottom = bottom.max(shown.response.rect.bottom());
+        shown.inner
+    };
+    let under = rect(start.x, page.bottom() + GUTTER, left, tall);
+    let next = column(under, &mut |ui| next_up(ui, home, &c, p));
+    let side = rect(page.right() + GUTTER, start.y, width - left - GUTTER, tall);
+    let told = column(side, &mut |ui| news(ui, home, events, &c, p));
     ui.advance_cursor_after_rect(Rect::from_min_max(start, pos2(side.right(), bottom)));
-    column.inner.or(cover)
+    choice = next.or(told).or(choice);
+    choice
+}
+/// Work nobody is doing yet.
+fn next_up(ui: &mut Ui, home: &Home, c: &Palette, p: Paint) -> Option<Choice> {
+    if home.next_up.is_empty() {
+        return None;
+    }
+    news_panel(ui, "Up next", c, false, |ui| {
+        let mut choice = None;
+        for (i, t) in home.next_up.iter().enumerate() {
+            if i > 0 {
+                divider(ui, c);
+            }
+            let r = design::block(ui, 26.);
+            let res = hit(ui, r, &format!("Open {}", t.title), ("next", &t.id));
+            let g = ui.painter();
+            if res.hovered() {
+                g.rect_filled(r.expand2(vec2(8., 4.)), 0., alpha(c.yellow, 70));
+            }
+            let blocked = t.state == "Blocked";
+            let tag = g.layout_job(lettered(
+                t.state,
+                13.5,
+                if blocked { C::WHITE } else { c.words },
+                0.03,
+            ));
+            let plate = Rect::from_center_size(
+                pos2(r.left() + 36., r.center().y),
+                vec2(72., tag.size().y + 5.),
+            );
+            let fill = if blocked { c.red } else { c.balloon };
+            g.rect(plate, 0., fill, (2., c.ink), StrokeKind::Inside);
+            g.galley(plate.center() - tag.size() / 2., tag, c.words);
+            let mut job = LayoutJob::default();
+            let mut add = |text: &str, gap: f32, color: C| {
+                job.append(
+                    text,
+                    gap,
+                    egui::TextFormat {
+                        font_id: hand(16.),
+                        color,
+                        ..Default::default()
+                    },
+                );
+            };
+            add(&t.title, 0., c.words);
+            add(&t.why, 12., p.quiet);
+            let room = if t.owner.is_empty() { 0. } else { 34. };
+            job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 86. - room);
+            let words = g.layout_job(job);
+            g.galley(
+                pos2(r.left() + 84., r.center().y - words.size().y / 2.),
+                words,
+                c.words,
+            );
+            if let Some(m) = home.crew.iter().find(|m| m.name == t.owner) {
+                mug(g, pos2(r.right() - 15., r.center().y), 28., m.look, p, c);
+            }
+            if res.on_hover_text(&t.why).clicked() {
+                choice = Some(Choice::Task(t.id.clone()));
+            }
+        }
+        choice
+    })
 }
 
 /// Cover colours: ground and rays, on day paper and in the night edition.
@@ -166,6 +237,7 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
             slot,
             art,
             i,
+            c,
         ) {
             choice = Some(Choice::Member(name));
         }
@@ -257,6 +329,7 @@ fn robot(
     slot: f32,
     art: &Art,
     i: usize,
+    c: &Palette,
 ) -> Option<String> {
     let area = Rect::from_min_max(
         pos2(feet.x - slot * 0.42, feet.y - height),
@@ -277,6 +350,23 @@ fn robot(
     ));
     art.poses
         .draw(g, m.pose, m.look, feet - vec2(0., hop), height, i % 2 == 1);
+    // A plate at its feet says what it is doing.
+    let mut job = lettered(&m.title(), 15., c.words, 0.02);
+    job.append(
+        &m.status(),
+        7.,
+        egui::TextFormat {
+            font_id: hand(14.),
+            color: c.words,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(slot - 26.);
+    let words = g.layout_job(job);
+    let size = words.size() + vec2(16., 7.);
+    let plate = Rect::from_center_size(feet - vec2(0., size.y / 2. + 4.), size);
+    g.rect(plate, 0., c.balloon, (2.5, c.ink), StrokeKind::Inside);
+    g.galley(plate.min + vec2(8., 3.5), words, c.words);
     res.clicked().then(|| m.name.clone())
 }
 

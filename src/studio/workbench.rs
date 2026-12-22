@@ -1,4 +1,4 @@
-use super::{
+use super::{stage::Work, 
     design::*,
     rooms::{card, primary},
     *,
@@ -1074,14 +1074,14 @@ impl Studio {
 }
 
 impl Studio {
-    pub(super) fn session_tape(&mut self, ui: &mut Ui, p: Paint) {
+    pub(super) fn session_tape(&self, ui: &mut Ui, p: Paint) -> Option<Work> {
         let mut target = None;
         let paused = self.still.is_some();
         let latest = items(&self.admin.value, "receipts");
         let jobs = items(&self.runtime, "jobs");
         if paused {
             ui.label("View paused. Catch up to see new turns.");
-            return;
+            return None;
         }
         let width = ui.available_width();
         let mut count = 0;
@@ -1130,10 +1130,9 @@ impl Studio {
             );
             if response.clicked() {
                 if r["chat"] == 1 {
-                    self.page = Page::Rooms;
-                    self.admin.tab = 4;
+                    target = Some(Work::Queue);
                 } else {
-                    target = Some(field(r, "task_id").to_owned());
+                    target = Some(Work::Task(field(r, "task_id").to_owned(), 4));
                 }
             }
             count += 1;
@@ -1151,12 +1150,10 @@ impl Studio {
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open queue").clicked() {
-                self.page = Page::Rooms;
-                self.admin.tab = 4;
+                target = Some(Work::Queue);
             }
             if ui.button("Turn history").clicked() {
-                self.page = Page::Rooms;
-                self.admin.tab = 10;
+                target = Some(Work::Turns);
             }
         });
         ui.add_space(9.);
@@ -1232,19 +1229,13 @@ impl Studio {
                 .clicked()
             {
                 if r["question"].is_string() {
-                    self.page = Page::Rooms;
-                    self.admin.tab = 10;
-                    self.desk.history = V::Null;
-                    self.desk.detail = V::Null;
-                    self.desk.filter = format!("#{}", r["id"]);
+                    target = Some(Work::Turn(format!("#{}", r["id"])));
                 } else {
-                    target = Some(task.to_owned());
+                    target = Some(Work::Task(task.to_owned(), 4));
                 }
             }
         }
-        if let Some(key) = target {
-            self.open_task(&key, 4);
-        }
+        target
     }
     pub(super) fn routing_map(&self, ui: &mut Ui, p: Paint) -> Option<String> {
         let mut pick = None;

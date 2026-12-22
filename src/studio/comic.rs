@@ -10,7 +10,9 @@ use egui::{
 };
 use std::f32::consts::TAU;
 pub mod board;
+pub mod chat;
 pub mod home;
+pub mod live;
 
 /// Border of a comic panel.
 const PANEL_INK: f32 = 3.5;
@@ -39,6 +41,8 @@ const RAY_START: f32 = 16.;
 const BALLOON_ROUND: f32 = 26.;
 /// Room between a balloon's border and its words.
 const BALLOON_PAD: Vec2 = vec2(16., 10.);
+/// Height of one line of a balloon's words.
+const BALLOON_LINE: f32 = 24.;
 /// Room between a caption's border and its words.
 const CAPTION_PAD: Vec2 = vec2(10., 4.);
 /// Offset of the hard drop shadow under buttons and bursts.
@@ -130,6 +134,10 @@ pub struct Palette {
     pub chrome_quiet: C,
 }
 impl Palette {
+    /// Dark lettering on light paper.
+    pub fn day(&self) -> bool {
+        self.balloon.r() > self.words.r()
+    }
     pub fn new(look: Appearance) -> Self {
         let [ground, side, raised, edge, chrome_ink, chrome_quiet] = if look.light {
             [0xd0ccc2, 0xe6e2d8, 0xf4f1e9, 0xa49e90, 0x16130f, 0x504a3e]
@@ -256,14 +264,15 @@ pub enum Tail {
 }
 /// A speech balloon around `r`, which already includes its padding.
 pub fn balloon_shape(g: &Painter, r: Rect, tail: Tail, p: &Palette) {
+    g.add(balloon_parts(r, tail, p));
+}
+/// A balloon's shapes, for a place kept earlier in the drawing order.
+pub fn balloon_parts(r: Rect, tail: Tail, p: &Palette) -> Shape {
     let round = BALLOON_ROUND.min(r.height() / 2.);
-    g.rect(
-        r,
-        round,
-        p.balloon,
-        Stroke::new(LINE_INK, p.ink),
-        StrokeKind::Inside,
-    );
+    let mut parts = vec![
+        Shape::rect_filled(r, round, p.balloon),
+        Shape::rect_stroke(r, round, Stroke::new(LINE_INK, p.ink), StrokeKind::Inside),
+    ];
     // An ink wedge from inside the border outwards, then a balloon-coloured
     // wedge over the border so the tail opens into the balloon.
     let inner = r.shrink(LINE_INK);
@@ -305,24 +314,42 @@ pub fn balloon_shape(g: &Painter, r: Rect, tail: Tail, p: &Palette) {
         }
     };
     if let Some((ink, paper)) = wedges {
-        g.add(Shape::convex_polygon(ink.to_vec(), p.ink, Stroke::NONE));
-        g.add(Shape::convex_polygon(
+        parts.push(Shape::convex_polygon(ink.to_vec(), p.ink, Stroke::NONE));
+        parts.push(Shape::convex_polygon(
             paper.to_vec(),
             p.balloon,
             Stroke::NONE,
         ));
     }
+    Shape::Vec(parts)
 }
 /// A balloon holding `text`, wrapped to `width`, with its top-left at `at`.
 /// Returns the balloon's outline without the tail.
 pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Palette) -> Rect {
+    balloon_rows(g, at, text, width, usize::MAX, tail, p)
+}
+/// Height of a balloon around `rows` lines of words.
+pub fn balloon_height(rows: usize) -> f32 {
+    rows as f32 * BALLOON_LINE + (BALLOON_PAD.y + LINE_INK) * 2.
+}
+/// A speech balloon that keeps its first `rows` lines.
+pub fn balloon_rows(
+    g: &Painter,
+    at: Pos2,
+    text: &str,
+    width: f32,
+    rows: usize,
+    tail: Tail,
+    p: &Palette,
+) -> Rect {
     let pad = BALLOON_PAD + Vec2::splat(LINE_INK);
-    let job = LayoutJob::simple(
+    let mut job = LayoutJob::simple(
         text.into(),
         hand(16.5),
         p.words,
         (width - pad.x * 2.).max(1.),
     );
+    job.wrap.max_rows = rows;
     let words = g.layout_job(job);
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
     balloon_shape(g, r, tail, p);

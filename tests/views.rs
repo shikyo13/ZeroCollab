@@ -205,7 +205,21 @@ fn example() -> Studio {
     ] {
         ui.live.say(&json!({"run":run,"message":"a","agent":agent,"text":body,"end":body.chars().count(),"draft":true,"sealed":agent=="opus"}),true);
         ui.live
-            .notice(json!({"agent":agent,"label":title,"status":"running"}));
+            .notice(json!({"agent":agent,"label":title,"status":"running","time":now-20.}));
+    }
+    for (agent, run, length, steps) in [
+        ("codex", "rs", 412., &["Read", "Read", "Grep", "Read", "Edit", "cargo test", "Read", "Edit", "Bash", "cargo test", "Read"][..]),
+        ("gemini", "gm", 95., &["Read", "Glob", "Read", "WebSearch"][..]),
+        ("opus", "ov", 1310., &[][..]),
+    ] {
+        let run = ui.runtime["runs"].as_array_mut().unwrap().iter_mut().find(|r| r["id"] == run).unwrap();
+        run["started"] = json!(now - length);
+        run["steps"] = json!(steps.len());
+        run["step_at"] = json!(now - length * 0.05);
+        for (n, label) in steps.iter().enumerate() {
+            let at = now - length * (1. - 0.95 * (n as f64 + 0.6) / steps.len() as f64);
+            ui.live.notice(json!({"agent":agent,"label":label,"status":"finished","time":at}));
+        }
     }
     for (n, id, name, activity, k) in [
         (0, "codex", "Codex", "Reading timing log", 5),
@@ -382,6 +396,40 @@ fn installed_run() {
 
 /// Every page opens in a look with its controls in place. Set
 /// ZC_NATIVE_PICTURES to a folder to keep a picture of each.
+/// Two chats, with a conversation in the one on screen.
+fn chat(app: &mut Studio) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let mut settings = app.settings.clone();
+    settings["last_session"] = json!("team");
+    settings["sessions"] =
+        json!([{"id":"team","title":"General"},{"id":"poster","title":"Poster wording"}]);
+    app.apply_preview(json!({"type":"settings","data":settings}));
+    for (n, (who, minutes, text)) in [
+        ("user", 34., "Does the compact layout read fewer records on a cold start too?"),
+        (
+            "codex",
+            31.,
+            "Yes. Forty paired runs agree:\n- Cold start: **31% fewer** records\n- Warm start: 29% fewer\n\nMost of the saving comes from `read_index()`, which no longer runs twice.",
+        ),
+        (
+            "gemini",
+            12.,
+            "I checked the control group. The saving holds when the task family changes.\n```\ntrial    612 records\ncontrol  887 records\n```",
+        ),
+        ("user", 3., "Good. @opus check the wording on the poster before we show this."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.live.chat(json!({"id":n+1,"channel":"team","sender":who,"text":text,"time":now-60.*minutes}));
+    }
+    app.runtime["jobs"].as_array_mut().unwrap().push(json!({
+        "agent":"opus","state":"running","chat":1,"title":"Answer in General","tool":"Read","phase":"project","started":now-48.
+    }));
+}
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let build = Harness::builder().with_size(eframe::egui::vec2(1400., 860.));
@@ -390,6 +438,7 @@ fn every_page(name: &str, look: Appearance) {
     app.set_appearance(look);
     app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",
         "text":"Show whether memory carries over to a new kind of task"});
+    chat(&mut app);
     let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), app);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     while !h.state().art_ready() {
@@ -400,7 +449,7 @@ fn every_page(name: &str, look: Appearance) {
     for (page, control) in [
         ("Home", "Switch project"),
         ("Board", "List"),
-        ("Chat", "Send"),
+        ("Chat", "Ask team"),
         ("Live", "Tool activity"),
         ("Files", "Browse files"),
         ("Team", "Customize codex"),

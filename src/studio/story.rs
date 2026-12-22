@@ -2,7 +2,6 @@
 //! Both looks draw their panels, tapes and logs from this list.
 use super::{board_view::activity_words, dashboard::sentence, poses::Pose, *};
 use crate::board::TITLES;
-use std::collections::HashMap;
 
 /// The kinds of moment a look draws differently.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,7 +104,11 @@ impl Event {
             "delegate" => String::new(),
             "move_card" => moved(raw),
             _ if raw == kind => String::new(),
-            _ => plain(raw),
+            // The look shows who it went to.
+            _ => plain(match &to {
+                Some(to) => raw.trim_start_matches(&format!("@{to}")).trim_start(),
+                None => raw,
+            }),
         };
         Some(Self {
             id: row["id"].as_i64()?,
@@ -196,28 +199,14 @@ pub fn plain(raw: &str) -> String {
 
 /// Most events kept for drawing.
 const KEPT: usize = 256;
-/// How long an agent's meter takes to fall after a new sign of work, seconds.
-const FALL: f64 = 2.5;
 #[derive(Default)]
 pub struct Story {
     made_for: Option<(String, i64)>,
     /// Newest first.
     pub events: Vec<Event>,
-    /// The last sign of work per agent, and when it changed.
-    signs: HashMap<String, (usize, f64)>,
 }
 impl Story {
-    pub fn refresh(&mut self, board: &Board, runtime: &V, clock: f64) {
-        for run in items(runtime, "runs") {
-            let sign = field(run, "draft").len() + field(run, "tool").len() * 7919;
-            let entry = self
-                .signs
-                .entry(field(run, "agent").to_owned())
-                .or_insert((usize::MAX, clock));
-            if entry.0 != sign {
-                *entry = (sign, clock);
-            }
-        }
+    pub fn refresh(&mut self, board: &Board) {
         let key = (board.stream.clone(), board.revision);
         if self.made_for.as_ref() == Some(&key) {
             return;
@@ -243,12 +232,6 @@ impl Story {
             .sort_unstable_by_key(|e| std::cmp::Reverse(e.id));
         self.events.truncate(KEPT);
         self.made_for = Some(key);
-    }
-    /// How busy an agent is, from 0 to 1, by how recently its work moved.
-    pub fn energy(&self, agent: &str, clock: f64) -> f32 {
-        self.signs.get(agent).map_or(0.3, |(_, at)| {
-            0.3 + 0.6 * (-(clock - at).max(0.) / FALL).exp() as f32
-        })
     }
 }
 

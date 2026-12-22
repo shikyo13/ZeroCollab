@@ -8,7 +8,9 @@ use egui::{
 };
 use std::f32::consts::PI;
 pub mod board;
+pub mod chat;
 pub mod home;
+pub mod live;
 
 /// Glass, lit text and unlit text of a display.
 pub const DISPLAY: C = C::from_rgb(0x0f, 0x10, 0x11);
@@ -201,6 +203,39 @@ pub fn screws(g: &Painter, r: Rect, p: Paint) {
 /// Text on a display.
 pub fn mono(size: f32) -> egui::FontId {
     egui::FontId::monospace(size)
+}
+/// A display of figures, each under its name, side by side.
+pub fn readouts(g: &Painter, r: Rect, facts: &[(&str, String)], c: C) {
+    display(g, r);
+    let w = r.width() / facts.len().max(1) as f32;
+    for (i, (name, value)) in facts.iter().enumerate() {
+        let x = r.left() + i as f32 * w + 10.;
+        let g = g
+            .with_clip_rect(design::rect(x, r.top(), w - 12., r.height()).intersect(g.clip_rect()));
+        design::label(&g, x, r.top() + 15., name, mono(11.5), DISPLAY_DIM);
+        design::label(&g, x, r.top() + 34., value, mono(15.), c);
+    }
+}
+/// Height of a row of figures.
+pub const READOUT: f32 = 48.;
+/// One segment for each task, lit when it is done.
+pub fn tally(g: &Painter, r: Rect, done: usize, of: usize, c: C) {
+    /// More tasks than this share the segments between them.
+    const MOST: usize = 24;
+    display(g, r);
+    let inner = r.shrink(5.);
+    let n = of.clamp(1, MOST);
+    let lit = if of > MOST { done * n / of } else { done };
+    let step = inner.width() / n as f32;
+    for i in 0..n {
+        let part = design::rect(
+            inner.left() + i as f32 * step + 1.,
+            inner.top(),
+            step - 2.,
+            inner.height(),
+        );
+        g.rect_filled(part, 1.5, if i < lit { c } else { UNLIT });
+    }
 }
 /// A module's printed heading with a rule to its right edge. The lamp shows
 /// its colour and whether it is lit.
@@ -709,41 +744,6 @@ pub fn jog(g: &Painter, at: Pos2, size: f32, angle: f32, p: Paint) {
     }
 }
 
-/// The grid behind a scope trace.
-pub fn graticule(g: &Painter, r: Rect) {
-    let line = Stroke::new(1_f32, C::from_rgb(0x1d, 0x25, 0x21));
-    for i in 1..10 {
-        let x = r.left() + r.width() * i as f32 / 10.;
-        g.vline(x, r.y_range(), line);
-    }
-    for i in 1..4 {
-        let y = r.top() + r.height() * i as f32 / 4.;
-        g.hline(r.x_range(), y, line);
-    }
-}
-/// A scope trace: `energy` from 0 (flat) to 1, moving with `phase`.
-pub fn trace(g: &Painter, r: Rect, energy: f32, phase: f32, c: C) {
-    const POINTS: usize = 90;
-    let points: Vec<Pos2> = (0..=POINTS)
-        .map(|i| {
-            let t = i as f32 / POINTS as f32;
-            let a = t * 26. + phase * 5.;
-            let wave = a.sin() * (t * 7. - phase * 2.1).sin() * 0.7
-                + (a * 2.7 + 1.3).sin() * (t * 4. + phase).cos() * 0.3;
-            let window = (t * PI).sin().sqrt();
-            pos2(
-                r.left() + r.width() * t,
-                r.center().y - wave * window * energy * r.height() * 0.45,
-            )
-        })
-        .collect();
-    g.add(Shape::line(
-        points.clone(),
-        Stroke::new(4_f32, design::alpha(c, 45)),
-    ));
-    g.add(Shape::line(points, Stroke::new(1.6_f32, c)));
-}
-
 /// A hanging patch cable. `pulse` from 0 to 1 is a signal running along it.
 pub fn cable(g: &Painter, a: Pos2, b: Pos2, c: C, pulse: Option<f32>) {
     let sag = 34. + a.distance(b) * 0.16;
@@ -774,17 +774,4 @@ pub fn cable(g: &Painter, a: Pos2, b: Pos2, c: C, pulse: Option<f32>) {
         design::glow(g, at(t), 17., C::WHITE, 170);
         g.circle_filled(at(t), 4.5, C::WHITE);
     }
-}
-/// A strip of label tape holding one line of text.
-pub fn tape(g: &Painter, r: Rect, text: &str, size: f32) {
-    g.rect_filled(r, 1.5, TAPE);
-    g.rect_stroke(r, 1.5, (1., rgb(0xc9c3b0)), StrokeKind::Inside);
-    design::text_rect(
-        g,
-        Rect::from_center_size(r.center(), vec2(r.width() - 14., size * 1.35)),
-        text,
-        design::bold(size),
-        TAPE_INK,
-        1,
-    );
 }

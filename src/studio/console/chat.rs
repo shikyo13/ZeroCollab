@@ -1,0 +1,97 @@
+//! Chat as a printed log: paper out of a slot, one entry after another.
+use super::{
+    super::{
+        chat::{Post, Tap, Typing},
+        prose::{self, Face},
+    },
+    *,
+};
+use design::alpha;
+
+/// Room for the speaker's face, and around the print.
+const FACE: f32 = 32.;
+const MARGIN: f32 = 20.;
+/// Longest line of print.
+const LINE: f32 = 900.;
+
+/// The sheet the messages are printed on.
+pub fn paper(g: &Painter, r: Rect) {
+    let slot = Rect::from_min_size(r.min, vec2(r.width(), 10.));
+    let mut parts = Vec::with_capacity(4);
+    well(&mut parts, slot, 5.);
+    g.extend(parts);
+    let sheet = Rect::from_min_max(r.min + vec2(9., 5.), r.max - vec2(9., 0.));
+    g.rect_filled(sheet, 0., TAPE);
+    let shade = Rect::from_min_size(sheet.min, vec2(sheet.width(), 12.));
+    g.add(blend(shade, C::from_black_alpha(80), C::TRANSPARENT));
+}
+/// Quiet print that still reads on the paper.
+const FAINT: C = C::from_rgb(0x65, 0x5f, 0x52);
+
+pub fn post(ui: &mut egui::Ui, m: &Post, p: Paint) -> Option<Tap> {
+    let face = Face {
+        body: mono(13.5),
+        bold: egui::FontId::new(16., design::bold(16.).family),
+        code: mono(12.5),
+        ink: TAPE_INK,
+        shade: alpha(TAPE_INK, 20),
+    };
+    let start = ui.cursor().min + vec2(MARGIN, 12.);
+    let width = ui.available_width() - MARGIN * 2. - 8.;
+    let left = start.x + FACE + 12.;
+    let column = (width - FACE - 12.).min(LINE);
+    let inside = Rect::from_min_size(pos2(left, start.y), vec2(column, f32::INFINITY));
+    let shown = ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.horizontal(|ui| {
+            let name = egui::RichText::new(m.name()).font(design::bold(16.));
+            ui.label(name.color(TAPE_INK));
+            ui.label(egui::RichText::new(&m.age).font(mono(12.)).color(FAINT));
+            if m.quoted {
+                let mark = egui::RichText::new("Quoted").font(design::bold(13.));
+                ui.label(mark.color(rgb(0xa33c00)));
+            }
+        });
+        let words = ui
+            .painter()
+            .layout_job(prose::layout(m.text, &face, column));
+        ui.label(words);
+        m.controls(ui, FAINT)
+    });
+    let at = start + Vec2::splat(FACE / 2.);
+    speaker(ui.painter(), at, m.look, &m.name(), p);
+    let bottom = shown.response.rect.bottom().max(at.y + FACE / 2.) + 9.;
+    let right = start.x + width;
+    ui.painter().extend(Shape::dashed_line(
+        &[pos2(start.x, bottom), pos2(right, bottom)],
+        Stroke::new(1_f32, alpha(TAPE_INK, 70)),
+        4.,
+        4.,
+    ));
+    ui.advance_cursor_after_rect(Rect::from_min_max(start, pos2(right, bottom)));
+    shown.inner
+}
+fn speaker(g: &Painter, at: Pos2, look: Option<crew::Look>, name: &str, p: Paint) {
+    if let Some(look) = look {
+        look.draw(g, p.face, at, FACE + 4.);
+        return;
+    }
+    g.circle_filled(at, FACE / 2., TAPE_INK);
+    let word: String = if name == "You" {
+        name.into()
+    } else {
+        name.chars().take(1).collect()
+    };
+    design::center(g, at.x, at.y, word, design::bold(13.), TAPE);
+}
+/// An agent that is answering, and what it is doing.
+pub fn typing(ui: &mut egui::Ui, t: &Typing, p: Paint) {
+    let r = design::block(ui, FACE + 20.);
+    let g = ui.painter();
+    let at = r.left_center() + vec2(MARGIN + FACE / 2., 0.);
+    speaker(g, at, Some(t.look), &t.who, p);
+    let x = at.x + FACE / 2. + 12.;
+    lamp(g, pos2(x + 5., at.y), 4., GREEN, true);
+    let words = format!("{}: {}", t.who, t.status);
+    design::label(g, x + 20., at.y, words, mono(13.), TAPE_INK);
+}

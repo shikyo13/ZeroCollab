@@ -4,6 +4,7 @@ use super::{
     crew::Look,
     dashboard::sentence,
     design::Cast,
+    pace::Pace,
     poses::{Pose, Poses},
     story::{Event, plain, pose},
     *,
@@ -22,8 +23,11 @@ pub struct Member {
     pub done: usize,
     pub given: usize,
     pub pose: Pose,
-    /// How busy the agent is, from 0 to 1.
-    pub energy: f32,
+    /// What it is doing now, in a word or two.
+    pub now: String,
+    /// Its latest words, unless they are sealed.
+    pub says: String,
+    pub pace: Option<Pace>,
     pub working: bool,
     pub stopped: bool,
     pub followed: bool,
@@ -35,6 +39,13 @@ impl Member {
     pub fn share(&self) -> f32 {
         self.done as f32 / self.given.max(1) as f32
     }
+    /// What it is doing and for how long.
+    pub fn status(&self) -> String {
+        match &self.pace {
+            Some(pace) if self.working => format!("{}, {}", self.now, pace.length()),
+            _ => self.now.clone(),
+        }
+    }
 }
 /// Finished work that waits for the owner.
 pub struct Waiting {
@@ -45,6 +56,18 @@ pub struct Waiting {
     /// The owner may approve it without opening it first.
     pub quick: bool,
 }
+/// Work nobody is doing yet, and what holds it.
+pub struct Upcoming {
+    pub id: String,
+    pub title: String,
+    pub owner: String,
+    /// Blocked, Queued or Open.
+    pub state: &'static str,
+    /// What it waits for, or the step it starts with.
+    pub why: String,
+}
+/// Most tasks listed as coming up.
+const UPCOMING: usize = 12;
 pub struct Home {
     pub project: String,
     /// The team's goal, or the most pressing thing when there is none.
@@ -58,6 +81,7 @@ pub struct Home {
     pub reviews: usize,
     pub waiting: Option<Waiting>,
     pub crew: Vec<Member>,
+    pub next_up: Vec<Upcoming>,
     pub run: &'static str,
     pub can_run: bool,
 }
@@ -132,9 +156,51 @@ impl Studio {
             reviews: self.review_count(),
             waiting,
             crew: self.members(),
+            next_up: self.upcoming(),
             run,
             can_run,
         }
+    }
+    /// Blocked work first, then what is queued, then what is open.
+    fn upcoming(&self) -> Vec<Upcoming> {
+        let job = |id: &str| {
+            items(&self.runtime, "jobs")
+                .iter()
+                .find(|j| j["task_id"] == id)
+        };
+        let mut rows: Vec<(u8, Upcoming)> = self
+            .board
+            .lanes
+            .iter()
+            .take(3)
+            .flatten()
+            .filter_map(|card| {
+                let t = &card.data;
+                let job = job(card.id());
+                let (rank, state) = match (card.lane, job.map(|j| field(j, "state"))) {
+                    (_, Some("running")) => return None,
+                    (2, _) => (0, "Blocked"),
+                    (_, Some("queued")) => (1, "Queued"),
+                    (_, Some(_)) => (0, "Blocked"),
+                    _ => (2, "Open"),
+                };
+                let why = job
+                    .map(|j| field(j, "reason"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(field(t, "next_action"));
+                let row = Upcoming {
+                    id: card.id().into(),
+                    title: field(t, "title").into(),
+                    owner: card.owner().into(),
+                    state,
+                    why: plain(why),
+                };
+                Some((rank, row))
+            })
+            .collect();
+        rows.sort_by_key(|r| r.0);
+        rows.truncate(UPCOMING);
+        rows.into_iter().map(|r| r.1).collect()
     }
     /// The team, busiest first, then by name.
     pub(super) fn members(&self) -> Vec<Member> {
@@ -194,11 +260,25 @@ impl Studio {
             task: task.filter(|id| self.board.all.contains_key(id)),
             done: mine().filter(|c| c.lane == 4).count(),
             given: mine().count(),
-            energy: if working {
-                self.story.energy(name, self.clock)
+            now: if sealed {
+                "Working on a team decision".into()
+            } else if working {
+                board_view::activity_words(
+                    job.map_or("", |j| field(j, "tool")),
+                    job.map_or("", |j| field(j, "phase")),
+                )
+                .into()
             } else {
-                0.
+                sentence(&state.replace('_', " "))
             },
+            says: self
+                .live
+                .speech
+                .iter()
+                .find(|s| s.agent == name && !s.sealed && !sealed)
+                .map(|s| plain(stage::tail(&s.text, LATEST_WORDS)))
+                .unwrap_or_default(),
+            pace: self.pace(name),
             working,
             stopped: info["paused"] == true,
             followed: self.focus == name,
@@ -246,8 +326,10 @@ impl Studio {
                 });
                 ui.collapsing("Open another team folder", |ui| self.saved_room(ui, p));
             });
-        if art_moves(&home, self.moving()) {
-            ui.ctx().request_repaint_after(FRAME);
+        if home.crew.iter().any(|m| m.working) {
+            // The clock on each turn moves even when nothing else does.
+            let wait = if self.moving() { FRAME } else { TICK };
+            ui.ctx().request_repaint_after(wait);
         }
         if let Some(choice) = choice {
             self.choose(choice, &home);
@@ -322,9 +404,8 @@ impl Studio {
 }
 /// Time between frames while something on a page moves.
 pub const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
-fn art_moves(home: &Home, moving: bool) -> bool {
-    moving && home.crew.iter().any(|m| m.working)
-}
+/// Time between updates of a running clock.
+pub const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 impl Waiting {
     fn read(card: &Arc<Card>) -> Self {
         let t = &card.data;
@@ -346,6 +427,8 @@ impl Waiting {
         }
     }
 }
+/// Characters of an agent's latest words kept for Home.
+const LATEST_WORDS: usize = 250;
 /// Recent events worth a line on Home.
 pub fn latest(events: &[Event], n: usize) -> impl Iterator<Item = &Event> {
     events.iter().take(n)
