@@ -170,7 +170,7 @@ impl Studio {
             (now - self.link_time).max(0.) as f32
         };
         let moving = if low { 1.0 } else { (since / 1.15).min(1.) };
-        let grid = if self.light {
+        let grid = if p.light {
             C::from_gray(244)
         } else {
             C::from_rgb(10, 16, 21)
@@ -447,7 +447,7 @@ impl Studio {
                         } else {
                             info
                         };
-                        let a = if self.light { p.ink } else { accent };
+                        let a = if p.light { p.ink } else { accent };
                         let label = format!("@{id}    ·    {status}");
                         g.text(
                             pos2(pos.x, slot.y + 8.),

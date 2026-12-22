@@ -1,7 +1,10 @@
 #![cfg(feature = "preview")]
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
-use zerocollab::{session::Source, studio::Studio};
+use zerocollab::{
+    session::Source,
+    studio::{Appearance, Studio, Style},
+};
 
 fn example() -> Studio {
     let mut ui = Studio::new(Source::Room {
@@ -312,4 +315,65 @@ fn installed_run() {
     }
     h.set_size(vec2(640., 540.));
     shot(&mut h, "small");
+}
+
+/// Every page opens in a look with its controls in place. Set
+/// ZC_NATIVE_PICTURES to a folder to keep a picture of each.
+fn every_page(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let build = Harness::builder().with_size(eframe::egui::vec2(1400., 860.));
+    let build = if save.is_some() { build.wgpu() } else { build };
+    let mut app = example();
+    app.set_appearance(look);
+    let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while !h.state().art_ready() {
+        h.step();
+        assert!(std::time::Instant::now() < deadline, "Art did not load");
+        std::thread::park_timeout(std::time::Duration::from_millis(3));
+    }
+    for (page, control) in [
+        ("Home", "Switch project"),
+        ("Board", "Start goal"),
+        ("Chat", "Send"),
+        ("Live", "Tool activity"),
+        ("Files", "Browse files"),
+        ("Team", "Customize codex"),
+        ("History", "Refresh"),
+        ("Settings", "Refresh"),
+    ] {
+        h.get_by_label(page).click();
+        h.run_steps(4);
+        if let Some(dir) = &save {
+            let file = format!("{name}-{}.png", page.to_lowercase());
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+        assert!(
+            h.query_all_by_label(control).next().is_some(),
+            "{control} is missing from {page}"
+        );
+    }
+}
+fn look(style: Style, light: bool, night: bool) -> Appearance {
+    Appearance {
+        style,
+        light,
+        night,
+    }
+}
+#[test]
+fn comic_pages() {
+    every_page("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn comic_night_pages() {
+    every_page("comic-night", look(Style::Comic, false, true));
+}
+#[test]
+fn console_pages() {
+    every_page("console", look(Style::Console, true, false));
+}
+#[test]
+fn console_black_pages() {
+    every_page("console-black", look(Style::Console, false, false));
 }

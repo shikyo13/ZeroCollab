@@ -2,7 +2,7 @@
 use super::{dashboard::sentence, design::*, *};
 use anyhow::{Context, Result};
 use egui::{FontId, StrokeKind, Ui, vec2};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 const FINISH: [(&str, u32, u32, u32); 10] = [
     ("Original", 0, 0, 0),
@@ -59,7 +59,7 @@ pub struct Crew {
 impl Crew {
     fn attach(&mut self, db: Connection) -> Result<()> {
         db.busy_timeout(std::time::Duration::from_millis(75))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS portraits(handle TEXT PRIMARY KEY,shape INTEGER NOT NULL,finish INTEGER NOT NULL) WITHOUT ROWID;")?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS portraits(handle TEXT PRIMARY KEY,shape INTEGER NOT NULL,finish INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY,value INTEGER NOT NULL) WITHOUT ROWID;")?;
         {
             let mut stmt=db.prepare("SELECT handle,shape,finish FROM portraits WHERE shape BETWEEN 0 AND 2 AND finish BETWEEN 0 AND 9 AND length(handle)<=256")?;
             for row in stmt.query_map([], |r| Ok((r.get(0)?, Look(r.get(1)?, r.get(2)?))))? {
@@ -70,7 +70,24 @@ impl Crew {
         self.db = Some(db);
         Ok(())
     }
-    pub fn load(&mut self) -> Result<()> {
+    fn appearance(&self) -> Result<Appearance> {
+        let db = self.db.as_ref().context("Display store unavailable")?;
+        let code: Option<i64> = db
+            .query_row(
+                "SELECT value FROM preferences WHERE name='appearance'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(code.map(Appearance::from_code).unwrap_or_default())
+    }
+    pub fn save_appearance(&self, look: Appearance) -> Result<()> {
+        let db = self.db.as_ref().context("Display store unavailable")?;
+        db.execute("INSERT INTO preferences VALUES('appearance',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [look.code()])?;
+        Ok(())
+    }
+    /// Opens the store and returns how the app was last drawn.
+    pub fn load(&mut self) -> Result<Appearance> {
         let path = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("XDG_DATA_HOME"))
             .map(std::path::PathBuf::from)
@@ -88,7 +105,8 @@ impl Crew {
                 | F::SQLITE_OPEN_NOFOLLOW
                 | F::SQLITE_OPEN_NO_MUTEX,
         )?;
-        self.attach(db)
+        self.attach(db)?;
+        self.appearance()
     }
     pub fn look(&self, k: &str) -> Look {
         self.saved

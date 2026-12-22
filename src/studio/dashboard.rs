@@ -402,7 +402,7 @@ impl Studio {
         let dark = Paint {
             rail: rgb(0x2d2d49),
             line: rgb(0x45435f),
-            ..Paint::new(false)
+            ..p
         };
         if stage && !turns.is_empty() {
             let playing = self.replay.is_some();

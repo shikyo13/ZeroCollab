@@ -2,6 +2,7 @@ mod activity;
 mod board_motion;
 mod board_view;
 mod comic;
+mod console;
 #[cfg(all(test, feature = "preview"))]
 mod comic_specimen;
 mod crew;
@@ -14,6 +15,8 @@ mod finder;
 mod handoff;
 #[cfg(test)]
 mod interaction_tests;
+mod looks;
+pub use looks::{Appearance, Style};
 mod poses;
 mod resources;
 mod rooms;
@@ -36,9 +39,13 @@ use eframe::egui::{self, Align, Button, Color32 as C, Frame, Layout, Margin, Ric
 use serde_json::{Value as V, json};
 
 #[derive(Clone, Copy)]
-struct Paint {
+pub(crate) struct Paint {
+    look: Appearance,
+    /// Dark text on a light page.
     light: bool,
     face: Option<design::Tiles>,
+    /// Console hardware, loaded only while that look is in use.
+    kit: Option<console::Kit>,
     base: C,
     rail: C,
     ink: C,
@@ -46,47 +53,6 @@ struct Paint {
     line: C,
     focus: C,
     stages: [C; 5],
-}
-impl Paint {
-    fn new(light: bool) -> Self {
-        fn rgb(h: u32) -> C {
-            C::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
-        }
-        let [
-            base,
-            rail,
-            ink,
-            quiet,
-            line,
-            focus,
-            blue,
-            amber,
-            purple,
-            green,
-        ] = if light {
-            [
-                0xf4f5fa, 0xffffff, 0x191b2c, 0x5d647f, 0xdce0eb, 0x087c75, 0x245da1, 0x984606,
-                0x693f9e, 0x28704b,
-            ]
-        } else {
-            [
-                0x0e0f17, 0x14151f, 0xf2f3ff, 0xa2a7c0, 0x2a2d40, 0x6deaca, 0x72bbff, 0xffb279,
-                0xba9aff, 0x61e6b0,
-            ]
-        }
-        .map(rgb);
-        Self {
-            light,
-            face: None,
-            base,
-            rail,
-            ink,
-            quiet,
-            line,
-            focus,
-            stages: [quiet, blue, amber, purple, green],
-        }
-    }
 }
 #[derive(PartialEq, Clone, Copy)]
 pub enum Page {
@@ -179,7 +145,7 @@ pub struct Studio {
     tab: usize,
     private_only: bool,
     show_history: bool,
-    fonts_ready: bool,
+    fonts_ready: Option<Style>,
     session: Option<Session>,
     hosted: bool,
     native: bool,
@@ -187,8 +153,10 @@ pub struct Studio {
     views: views::Views,
     motion: board_motion::Motion,
     finder: finder::Finder,
-    light: bool,
-    configured: Option<bool>,
+    appearance: Appearance,
+    configured: Option<Appearance>,
+    hardware: console::Hardware,
+    poses: poses::Poses,
     connected: bool,
     locked: bool,
     loading: bool,
@@ -275,7 +243,7 @@ impl Studio {
             tab: 0,
             private_only: false,
             show_history: false,
-            fonts_ready: false,
+            fonts_ready: None,
             session: None,
             hosted,
             native,
@@ -283,8 +251,10 @@ impl Studio {
             views: views::Views::default(),
             motion: board_motion::Motion::default(),
             finder: finder::Finder::default(),
-            light: false,
+            appearance: Appearance::default(),
             configured: None,
+            hardware: Default::default(),
+            poses: poses::Poses::new(),
             connected: false,
             locked: false,
             loading: true,
@@ -349,6 +319,7 @@ impl Studio {
     #[cfg(feature = "preview")]
     pub fn art_ready(&self) -> bool {
         self.cast.ready()
+            && (self.appearance.style == Style::Console || self.poses.ready() == poses::COUNT)
     }
     fn switch_chat(&mut self, channel: &str) {
         if self.channel == channel {
@@ -1083,52 +1054,21 @@ impl Studio {
                     .iter()
                     .any(|s| s["id"] == v["channel"]))
     }
+    /// Reloads faces and widget colours when the look changes.
     fn theme(&mut self, ctx: &egui::Context, p: Paint) {
-        if self.configured == Some(self.light) {
-            return;
+        if self.configured != Some(self.appearance) {
+            looks::theme(ctx, p);
+            self.configured = Some(self.appearance);
         }
-        let mut visual = if self.light {
-            egui::Visuals::light()
-        } else {
-            egui::Visuals::dark()
-        };
-        visual.override_text_color = Some(p.ink);
-        visual.panel_fill = p.base;
-        visual.window_fill = p.rail;
-        visual.extreme_bg_color = if self.light {
-            C::WHITE
-        } else {
-            C::from_rgb(10, 14, 17)
-        };
-        visual.widgets.noninteractive.bg_stroke.color = p.line;
-        visual.widgets.inactive.bg_fill = p.rail;
-        visual.widgets.inactive.weak_bg_fill = p.layer();
-        for style in [
-            &mut visual.widgets.inactive,
-            &mut visual.widgets.active,
-            &mut visual.widgets.hovered,
-            &mut visual.widgets.open,
-        ] {
-            style.corner_radius = egui::CornerRadius::same(7);
+    }
+    /// Changes how the app is drawn and remembers it for the next launch.
+    pub fn set_appearance(&mut self, look: Appearance) {
+        self.appearance = look;
+        if !self.preview
+            && let Err(e) = self.crew.save_appearance(look)
+        {
+            self.error = format!("Unable to save the look: {e}");
         }
-        visual.widgets.active.weak_bg_fill = p.layer();
-        visual.widgets.inactive.bg_stroke.color = p.line;
-        visual.widgets.hovered.weak_bg_fill = p.line;
-        visual.selection.bg_fill = design::alpha(p.accent(), 38);
-        ctx.set_visuals(visual);
-        ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::new(9., 7.);
-            s.spacing.button_padding = Vec2::new(10., 6.);
-            s.spacing.interact_size.y = 32.;
-            s.spacing.text_edit_width = 210.;
-            s.text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
-            s.text_styles
-                .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
-            s.text_styles
-                .insert(egui::TextStyle::Button, design::bold(14.));
-        });
-        self.configured = Some(self.light);
     }
 
     fn keep_running(&self) -> bool {
@@ -1186,7 +1126,7 @@ impl Studio {
                 ctx.request_repaint();
             }
         }
-        if !self.fonts_ready {
+        if self.fonts_ready.is_none() {
             // On small displays let Windows fit the decorated window to
             // the actual work area, including taskbars and display scale.
             if !self.preview
@@ -1198,20 +1138,29 @@ impl Studio {
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
-            design::fonts(ctx);
-            if !self.preview
-                && let Err(e) = self.crew.load()
-            {
-                self.error = format!("Unable to load portraits: {e}");
+            if !self.preview {
+                match self.crew.load() {
+                    Ok(look) => self.appearance = look,
+                    Err(e) => self.error = format!("Unable to load display settings: {e}"),
+                }
             }
-            self.fonts_ready = true;
+            design::fonts(ctx, self.appearance.style);
+            self.fonts_ready = Some(self.appearance.style);
             ctx.request_repaint();
             return;
         }
         self.cast.looks = design::IDS.map(|key| self.crew.look(key));
         self.cast.prepare(ctx);
-        let mut p = Paint::new(self.light);
+        if self.fonts_ready != Some(self.appearance.style) {
+            design::fonts(ctx, self.appearance.style);
+            self.fonts_ready = Some(self.appearance.style);
+        }
+        let mut p = self.appearance.paint();
         p.face = self.cast.icon();
+        match self.appearance.style {
+            Style::Comic => self.poses.prepare(ctx),
+            Style::Console => p.kit = self.hardware.kit(ctx),
+        }
         self.theme(ctx, p);
         ctx.style_mut(|s| s.animation_time = if self.reduced { 0. } else { 0.16 });
         let wide = ctx.content_rect().width() >= 1030.;

@@ -1,6 +1,6 @@
 //! Shared drawing primitives. One resident texture per actual Blender frame.
 //! Loading and decoding stay off the UI thread. Idle pages need no timer.
-use super::*;
+use super::{looks::Press, *};
 use egui::{
     FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -35,37 +35,6 @@ impl Paint {
         } else {
             [0x61efd1, 0xba99ff, 0xffb066, 0x91abff]
         }[i.min(3)])
-    }
-    pub fn surface(self) -> C {
-        if self.light { C::WHITE } else { rgb(0x181a25) }
-    }
-    pub fn layer(self) -> C {
-        if self.light {
-            rgb(0xeef1f8)
-        } else {
-            rgb(0x202231)
-        }
-    }
-    pub fn accent(self) -> C {
-        if self.light {
-            rgb(0x6145d8)
-        } else {
-            rgb(0xb09cff)
-        }
-    }
-    pub fn brand(self) -> C {
-        if self.light {
-            rgb(0x664cdb)
-        } else {
-            rgb(0x805dea)
-        }
-    }
-    pub fn high(self) -> C {
-        if self.light {
-            rgb(0x0b9367)
-        } else {
-            rgb(0x62e6ad)
-        }
     }
 }
 
@@ -280,40 +249,78 @@ impl Cast {
         self.frames.len() == 96
     }
 }
-pub fn fonts(ctx: &egui::Context) {
+/// Bundled faces, all under the SIL Open Font License 1.1. The licences sit
+/// beside the font files.
+const BANGERS: &[u8] = include_bytes!("fonts/Bangers-Regular.ttf");
+const PATRICK_HAND: &[u8] = include_bytes!("fonts/PatrickHand-Regular.ttf");
+const BARLOW: &[u8] = include_bytes!("fonts/BarlowCondensed-Bold.ttf");
+const PLEX_MONO: &[u8] = include_bytes!("fonts/IBMPlexMono-Medium.ttf");
+/// How much larger each small-bodied face is drawn, so one size reads the
+/// same in every look.
+const BANGERS_SCALE: f32 = 1.14;
+const PATRICK_HAND_SCALE: f32 = 1.2;
+const BARLOW_SCALE: f32 = 1.16;
+/// Largest system font accepted.
+const SYSTEM_FONT_LIMIT: usize = 4 << 20;
+
+/// Draws a TrueType face larger at the same nominal size by lowering the
+/// number of font units per em in its `head` table.
+fn enlarged(face: &[u8], by: f32) -> Vec<u8> {
+    let mut data = face.to_vec();
+    let short = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+    let head = (0..usize::from(short(4)))
+        .map(|i| 12 + 16 * i)
+        .find(|&at| &data[at..at + 4] == b"head")
+        .map(|at| u32::from_be_bytes([data[at + 8], data[at + 9], data[at + 10], data[at + 11]]));
+    if let Some(head) = head {
+        let at = head as usize + 18;
+        let units = (f32::from(short(at)) / by).round() as u16;
+        data[at..at + 2].copy_from_slice(&units.to_be_bytes());
+    }
+    data
+}
+fn system_face(name: &str) -> Option<Vec<u8>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    let data = std::fs::read(dir.join(format!("{name}.ttf"))).ok()?;
+    (data.len() <= SYSTEM_FONT_LIMIT && data.starts_with(&[0, 1, 0, 0])).then_some(data)
+}
+/// Loads the faces of a look: body text, headings and buttons, and code.
+/// Windows' own faces stand behind them for characters they lack.
+pub fn fonts(ctx: &egui::Context, style: super::Style) {
     let mut defs = egui::FontDefinitions::default();
     let body = FontFamily::Proportional;
     let bold = FontFamily::Name("Display".into());
     defs.families
         .insert(bold.clone(), defs.families[&body].clone());
-    #[cfg(windows)]
-    if let Some(win) = std::env::var_os("WINDIR") {
-        let dir = std::path::PathBuf::from(win).join("Fonts");
-        let map = [
-            ("segoeui", body),
-            ("seguisb", bold),
-            ("consola", FontFamily::Monospace),
-        ];
-        let blobs = std::thread::scope(|s| {
-            let threads = map.map(|(name, family)| {
-                let path = dir.join(format!("{name}.ttf"));
-                (name, family, s.spawn(move || std::fs::read(path)))
-            });
-            threads.map(|(name, family, h)| (name, family, h.join()))
-        });
-        for (name, family, value) in blobs {
-            let Ok(Ok(data)) = value else { continue };
-            if data.len() <= 4 << 20 && data.starts_with(&[0, 1, 0, 0]) {
-                defs.font_data
-                    .insert(name.into(), egui::FontData::from_owned(data).into());
-                defs.families
-                    .get_mut(&family)
-                    .unwrap()
-                    .insert(0, name.into());
-            }
+    let mut add = |family: &FontFamily, name: &str, data: Vec<u8>| {
+        defs.font_data
+            .insert(name.into(), egui::FontData::from_owned(data).into());
+        if let Some(list) = defs.families.get_mut(family) {
+            list.insert(0, name.into());
+        }
+    };
+    for (name, family) in [
+        ("segoeui", &body),
+        ("seguisb", &bold),
+        ("consola", &FontFamily::Monospace),
+    ] {
+        if let Some(data) = system_face(name) {
+            add(family, name, data);
         }
     }
-    super::comic::add_fonts(&mut defs);
+    match style {
+        super::Style::Comic => {
+            add(&bold, "bangers", enlarged(BANGERS, BANGERS_SCALE));
+            add(&body, "patrick", enlarged(PATRICK_HAND, PATRICK_HAND_SCALE));
+        }
+        super::Style::Console => {
+            add(&bold, "barlow", enlarged(BARLOW, BARLOW_SCALE));
+            if let Some(data) = system_face("bahnschrift") {
+                add(&body, "bahnschrift", data);
+            }
+            add(&FontFamily::Monospace, "plex", PLEX_MONO.to_vec());
+        }
+    }
     ctx.set_fonts(defs);
 }
 pub fn bold(size: f32) -> FontId {
@@ -330,7 +337,10 @@ pub fn block(ui: &mut Ui, h: f32) -> Rect {
         .0
 }
 pub fn panel(g: &Painter, r: Rect, p: Paint) {
-    g.rect(r, 15., p.surface(), (1., p.line), StrokeKind::Inside);
+    match p.look.style {
+        super::Style::Comic => super::comic::frame(g, r, p.surface(), p),
+        super::Style::Console => super::console::module(g, r, p),
+    }
 }
 pub fn line(g: &Painter, a: Pos2, b: Pos2, c: C, w: f32) {
     g.line_segment([a, b], (w, c));
@@ -574,6 +584,13 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
         }
     }
 }
+/// A button face in the current look.
+pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
+    match p.look.style {
+        super::Style::Comic => super::comic::key(g, r, press, p),
+        super::Style::Console => super::console::cap(g, r, press, p),
+    }
+}
 pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) -> bool {
     let res = hit(
         ui,
@@ -581,26 +598,22 @@ pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) 
         name,
         (name, r.left().round() as i32, r.top().round() as i32),
     );
-    let (fill, c) = if primary {
-        (
-            if res.hovered() {
-                rgb(0x9172ff)
-            } else {
-                p.brand()
-            },
-            C::WHITE,
-        )
+    let press = if res.is_pointer_button_down_on() {
+        Press::Down
+    } else if primary {
+        Press::Main
+    } else if res.hovered() {
+        Press::Hover
     } else {
-        (if res.hovered() { p.line } else { p.layer() }, p.ink)
+        Press::Up
+    };
+    let c = if press == Press::Main {
+        p.on_accent()
+    } else {
+        p.ink
     };
     let g = ui.painter();
-    g.rect(
-        r,
-        9.,
-        fill,
-        (1., if primary { alpha(C::WHITE, 42) } else { p.line }),
-        StrokeKind::Inside,
-    );
+    key(g, r, press, p);
     let icon_only = r.width() < 51.;
     if !sym.is_empty() {
         icon(

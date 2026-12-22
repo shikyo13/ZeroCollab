@@ -79,7 +79,7 @@ const ART: [[&[u8]; 8]; 3] = [
         include_bytes!("poses/sol-puzzled.webp"),
     ],
 ];
-const COUNT: usize = 24;
+pub const COUNT: usize = 24;
 
 fn hue(c: C) -> Option<(f32, f32)> {
     let [r, g, b, _] = c.to_array().map(f32::from);

@@ -14,7 +14,7 @@ struct Sheet {
 
 fn draw(ctx: &egui::Context, sheet: &mut Sheet) {
     if !sheet.fonts {
-        design::fonts(ctx);
+        design::fonts(ctx, Style::Comic);
         sheet.fonts = true;
         // New fonts apply from the next frame on.
         ctx.request_repaint();

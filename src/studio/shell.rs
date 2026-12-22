@@ -134,7 +134,7 @@ impl Studio {
                         }
                     }
                 }
-                let mode = if self.light { "Dark" } else { "Light" };
+                let mode = if self.appearance.light { "Dark" } else { "Light" };
                 if action(
                     ui,
                     rect(x + w / 2. - 16., r.bottom() - 40., 32., 30.),
@@ -143,7 +143,10 @@ impl Studio {
                     p,
                     false,
                 ) {
-                    self.light = !self.light;
+                    self.set_appearance(Appearance {
+                        light: !self.appearance.light,
+                        ..self.appearance
+                    });
                 }
                 if !compact
                     && action(

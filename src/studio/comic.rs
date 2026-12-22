@@ -3,31 +3,12 @@
 //! rubber stamps and hard-shadow buttons. Measurements follow the comic
 //! demo the look was chosen from, in points.
 #![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
-use super::{design::rgb, *};
+use super::{design::rgb, looks::Press, *};
 use egui::{
-    Align2, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    Align2, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
     StrokeKind, TextureHandle, Ui, emath::Rot2, epaint::TextShape, pos2, text::LayoutJob, vec2,
 };
 use std::f32::consts::TAU;
-
-/// Font family for titles, buttons and sound effects (Bangers).
-const LETTERING: &str = "Lettering";
-/// Font family for balloons and captions (Patrick Hand).
-const HAND: &str = "Hand";
-/// Bundled faces, both under the SIL Open Font License 1.1; the licences sit
-/// beside the font files.
-const FACES: [(&str, &str, &[u8]); 2] = [
-    (
-        "bangers",
-        LETTERING,
-        include_bytes!("fonts/Bangers-Regular.ttf"),
-    ),
-    (
-        "patrick-hand",
-        HAND,
-        include_bytes!("fonts/PatrickHand-Regular.ttf"),
-    ),
-];
 
 /// Border of a comic panel.
 const PANEL_INK: f32 = 3.5;
@@ -92,23 +73,11 @@ const BURST: [(f32, f32); 22] = [
     (0.43, 0.19),
 ];
 
-/// Registers the comic families after the body faces, so glyphs the comic
-/// faces lack (the minus sign, symbols) fall back to the body font.
-pub fn add_fonts(defs: &mut egui::FontDefinitions) {
-    let fallback = defs.families[&FontFamily::Proportional].clone();
-    for (name, family, data) in FACES {
-        defs.font_data
-            .insert(name.into(), egui::FontData::from_static(data).into());
-        let mut list = vec![name.to_owned()];
-        list.extend(fallback.iter().cloned());
-        defs.families.insert(FontFamily::Name(family.into()), list);
-    }
-}
 pub fn lettering(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(LETTERING.into()))
+    design::bold(size)
 }
 pub fn hand(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(HAND.into()))
+    FontId::proportional(size)
 }
 /// Lettering with the tracking comic titles use, `spacing` in ems.
 pub fn lettered(text: &str, size: f32, color: C, spacing: f32) -> LayoutJob {
@@ -472,6 +441,50 @@ pub fn pow(ui: &mut Ui, text: &str, kind: Pow, size: f32, p: &Palette) -> Respon
         g.galley(body.center() - words.size() / 2., words, ink);
     }
     res
+}
+
+/// Rounding, border and shadow of ordinary buttons and boxes.
+const KEY_ROUND: f32 = 7.;
+const KEY_INK: f32 = 2.5;
+const KEY_SHADOW: f32 = 3.;
+/// The face of an ordinary button, sitting on a hard shadow.
+pub fn button(parts: &mut Vec<Shape>, r: Rect, fill: C, press: Press, edge: Stroke) {
+    let (lift, drop) = match press {
+        Press::Up | Press::Main => (0., KEY_SHADOW),
+        Press::Hover => (-1., KEY_SHADOW + 1.),
+        Press::Down | Press::Chosen => (1., 1.),
+    };
+    let r = r.translate(Vec2::splat(lift));
+    parts.push(Shape::rect_filled(
+        r.translate(Vec2::splat(drop)),
+        KEY_ROUND,
+        edge.color,
+    ));
+    parts.push(
+        egui::epaint::RectShape::new(r, KEY_ROUND, fill, edge, StrokeKind::Inside).into(),
+    );
+}
+/// Draws a button face for a page that lays out its own buttons.
+pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
+    let night = p.look.night;
+    let fill = match press {
+        Press::Main => p.accent(),
+        Press::Hover | Press::Down | Press::Chosen => p.layer(),
+        Press::Up => p.surface(),
+    };
+    let ink = if night { rgb(0x0c1017) } else { rgb(0x16130f) };
+    let mut parts = Vec::with_capacity(2);
+    button(&mut parts, r, fill, press, Stroke::new(KEY_INK, ink));
+    g.extend(parts);
+}
+/// An inked box for grouped controls and lists.
+pub fn frame(g: &Painter, r: Rect, fill: C, p: Paint) {
+    let ink = if p.look.night {
+        rgb(0x0c1017)
+    } else {
+        rgb(0x16130f)
+    };
+    g.rect(r, 2., fill, (LINE_INK, ink), StrokeKind::Inside);
 }
 
 /// A printed page with a curled bottom-right corner showing the ground.
