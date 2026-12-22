@@ -162,7 +162,8 @@ impl Paint {
     }
     /// Text on top of `accent`.
     pub fn on_accent(self) -> C {
-        C::WHITE
+        // The comic's main keys are yellow, and its lettering is ink.
+        if self.comic() { ON_BRIGHT } else { C::WHITE }
     }
 }
 
@@ -199,6 +200,8 @@ pub fn theme(ctx: &egui::Context, p: Paint) {
         state.fg_stroke = Stroke::new(1.8_f32, skin.mark);
         state.expansion = 0.;
     }
+    // egui prints bold text in this colour.
+    v.widgets.active.fg_stroke.color = p.ink;
     v.disabled_alpha = FADED;
     v.selection = Selection {
         bg_fill: skin.chosen,
@@ -240,7 +243,9 @@ const FIELD_ROW: f32 = 22.;
 const SHORTEST_KEY: f32 = 18.;
 
 /// A chosen key of the night edition, as yellow as by day, and its lettering.
-const CHOSEN_AT_NIGHT: C = C::from_rgb(0xff, 0xd2, 0x3f);
+const CHOSEN_AT_NIGHT: C = MAIN_YELLOW;
+/// The face of the comic's main keys.
+pub const MAIN_YELLOW: C = C::from_rgb(0xff, 0xd2, 0x3f);
 const ON_BRIGHT: C = C::from_rgb(0x16, 0x13, 0x0f);
 
 /// Widgets already redrawn whose text comes next and needs other colours.
@@ -395,6 +400,9 @@ impl Skin {
                 };
                 let mut parts = Vec::new();
                 let mut fill = r.fill;
+                if self.paint.comic() && press == Press::Main {
+                    fill = MAIN_YELLOW;
+                }
                 if self.paint.look.night && press == Press::Chosen {
                     fill = CHOSEN_AT_NIGHT;
                     seen.bright = r.rect;

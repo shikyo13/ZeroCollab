@@ -8,6 +8,7 @@ use egui::{
 use std::f32::consts::PI;
 pub mod board;
 pub mod chat;
+pub mod files;
 pub mod frame;
 pub mod home;
 pub mod live;

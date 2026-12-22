@@ -403,6 +403,23 @@ pub fn page_title(p: Paint, name: &str, size: f32) -> T {
 pub fn title(s: impl Into<String>, size: f32) -> T {
     T::new(s).font(bold(size))
 }
+/// The heading of a part of a page, with a quiet note after it.
+pub fn section(ui: &mut Ui, p: Paint, name: &str, note: &str) {
+    match p.look.style {
+        super::Style::Comic => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(title(name, 21.));
+                if !note.is_empty() {
+                    ui.colored_label(p.quiet, note);
+                }
+            });
+        }
+        super::Style::Console => {
+            let r = block(ui, 26.);
+            super::console::heading(ui.painter(), r, ["", name, note], None, p);
+        }
+    }
+}
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w.max(0.), h.max(0.)))
 }
@@ -746,6 +763,21 @@ pub fn module(ui: &mut Ui, p: Paint) -> Ui {
 /// A button that stays down while it is on, for a row of an egui layout.
 pub fn toggle(on: bool, label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
     egui::Button::new(label.into()).selected(on)
+}
+/// A text field as wide as its place, with room for the edge the look draws
+/// around it.
+pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {
+    let room = egui::Margin::symmetric(4, 6);
+    egui::Frame::new()
+        .inner_margin(room)
+        .show(ui, |ui| ui.add(field.desired_width(ui.available_width())))
+        .inner
+}
+/// The main action of a page or dialog, for a row of an egui layout.
+pub fn main_key(p: Paint, label: &str) -> egui::Button<'static> {
+    egui::Button::new(title(label, 14.).color(p.on_accent()))
+        .min_size(vec2(116., 34.))
+        .fill(p.accent())
 }
 /// What a button drawn by `action` and its kin is for.
 #[derive(Clone, Copy, PartialEq, Eq)]

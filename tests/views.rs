@@ -496,19 +496,45 @@ fn profiles(app: &mut Studio) {
     }
     app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"usage":usage}}));
 }
-fn every_page(name: &str, look: Appearance) {
-    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
-    let build = Harness::builder().with_size(eframe::egui::vec2(1400., 860.));
-    let build = if save.is_some() {
+/// Folders of the project, and changes that some of its tasks made.
+fn folders(app: &mut Studio) {
+    app.settings["folders"] =
+        json!([{"path":"D:/Dev/Projects/Studio"},{"path":"D:/Dev/Projects/study-bench"}]);
+    let mut tasks: Vec<_> = app.board.all.values().map(|c| c.data.clone()).collect();
+    for t in &mut tasks {
+        let path = match t["id"].as_str().unwrap() {
+            "0000001d" => "src/index/read.rs",
+            "0000001e" => "poster/layout.css",
+            "0000001f" => "study/control.py",
+            _ => continue,
+        };
+        t["edit"] = json!({"task":t["id"],"base":"4f1c22d09a77","path":path,"published":null});
+    }
+    app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":77,"tasks":tasks}}));
+}
+/// A review of three files, one of them only for reading.
+fn change_review() -> serde_json::Value {
+    let source = "use std::fs;\n\n/// Records of one study, in the order they were written.\npub fn read_index(path: &Path) -> Result<Index> {\n    let bytes = fs::read(path)?;\n    let first = parse(&bytes)?;\n    let second = parse(&bytes)?;\n    Ok(Index { first, second })\n}\n";
+    let after = "use std::fs;\n\n/// Records of one study, in the order they were written.\npub fn read_index(path: &Path) -> Result<Index> {\n    let bytes = fs::read(path)?;\n    let records = parse(&bytes)?;\n    let count = records.len();\n    let keys = records.iter().map(|r| r.key).collect();\n    Ok(Index { records, keys, count })\n}\n";
+    json!({"kind":"review","task":"0000001d","base":"4f1c22d09a77","fingerprint":"f1","submitted":"5f1c",
+        "approved":null,"root":"D:/Dev/Projects/Studio",
+        "request":"Read the index once on a cold start.","editor":"codex","reviewer":"opus",
+        "proof":"Forty paired runs agree. The compact layout reads 31% fewer records.",
+        "versions":[
+            {"path":"src/index/read.rs","source":source,"candidate":after,"editable":true},
+            {"path":"src/index/cache.rs","source":"const LIMIT: usize = 64;\n","candidate":"const LIMIT: usize = 128;\nconst SHARDS: usize = 4;\n","editable":true},
+            {"path":"tests/read.rs","source":"#[test]\nfn reads() {}\n","candidate":"#[test]\nfn reads() {}\n","editable":false}],
+        "tests":{"suite":"cargo","comparable":true,"before":{"tests":212,"pass":212,"passed":true,"ms":8120},
+            "after":{"tests":212,"pass":212,"passed":true,"ms":7480,"log":"test result: ok. 212 passed"}}})
+}
+/// The app in a window of `size` with its art loaded.
+fn ready(app: Studio, pictures: bool, size: eframe::egui::Vec2) -> Harness<'static, Studio> {
+    let build = Harness::builder().with_size(size);
+    let build = if pictures {
         build.renderer(as_app())
     } else {
         build
     };
-    let mut app = example();
-    app.set_appearance(look);
-    app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",
-        "text":"Show whether memory carries over to a new kind of task"});
-    chat(&mut app);
     let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), app);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
     while !h.state().art_ready() {
@@ -516,6 +542,80 @@ fn every_page(name: &str, look: Appearance) {
         assert!(std::time::Instant::now() < deadline, "Art did not load");
         std::thread::park_timeout(std::time::Duration::from_millis(3));
     }
+    h
+}
+/// Reviews a change, then asks for one, with the controls live.
+fn files_at_work(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    folders(&mut app);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-files-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    let open = |h: &mut Harness<'_, Studio>, data| {
+        h.state_mut().preview = true;
+        h.state_mut()
+            .apply_preview(json!({"type":"files","stream":"preview","data":data}));
+        h.state_mut().detach();
+        h.run_steps(4);
+    };
+    open(&mut h, change_review());
+    h.get_by_label("Inspect  src/index/cache.rs").click();
+    h.run_steps(4);
+    h.get_by_label("Viewed  src/index/cache.rs");
+    h.get_by_label("Viewed  src/index/read.rs").click();
+    h.run_steps(4);
+    let note = h.get_by_label("Review note");
+    note.focus();
+    note.type_text("Counts match the trace.");
+    shot(&mut h, "review");
+    h.get_by_label("Compare tests").click();
+    h.run_steps(4);
+    h.get_by_label("Trust and run once");
+    shot(&mut h, "tests");
+
+    open(
+        &mut h,
+        json!({"kind":"list","base":"4f1c22d09a77","folder":"src","skipped":2,"entries":[
+            {"name":"index","path":"src/index","folder":true},
+            {"name":"lib.rs","path":"src/lib.rs","folder":false},
+            {"name":"study.rs","path":"src/study.rs","folder":false}]}),
+    );
+    open(
+        &mut h,
+        json!({"kind":"preview","path":"src/lib.rs","base":"4f1c22d09a77","blob":"b","mode":"100644",
+            "source":"//! Tools for running a paired study.\n\npub mod index;\npub mod study;\n\npub use study::Study;\n"}),
+    );
+    h.get_by_label("Add for editing").click();
+    h.run_steps(4);
+    let request = h.get_by_label("Change request");
+    request.focus();
+    request.type_text("Export the index too.");
+    shot(&mut h, "request");
+}
+#[test]
+fn comic_files() {
+    files_at_work("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_files() {
+    files_at_work("console", look(Style::Console, true, false));
+}
+fn every_page(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",
+        "text":"Show whether memory carries over to a new kind of task"});
+    folders(&mut app);
+    chat(&mut app);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
     for (page, control) in [
         ("Home", "Switch project"),
         ("Board", "List"),

@@ -52,13 +52,7 @@ fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
     });
 }
 pub(super) fn primary(ui: &mut Ui, p: Paint, s: &str, enabled: bool) -> bool {
-    ui.add_enabled(
-        enabled,
-        Button::new(title(s, 14.).color(p.on_accent()))
-            .min_size(vec2(116., 34.))
-            .fill(p.accent()),
-    )
-    .clicked()
+    ui.add_enabled(enabled, main_key(p, s)).clicked()
 }
 impl Studio {
     pub(super) fn room_sync(&mut self, value: V) {

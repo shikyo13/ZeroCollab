@@ -11,6 +11,7 @@ use egui::{
 use std::f32::consts::TAU;
 pub mod board;
 pub mod chat;
+pub mod files;
 mod frame;
 pub mod home;
 pub mod live;
@@ -698,7 +699,7 @@ pub fn key_face(g: &Painter, r: Rect, fill: C, press: Press, p: &Palette) {
 pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
     let night = p.look.night;
     let fill = match press {
-        Press::Main | Press::MainHover | Press::MainDown => p.accent(),
+        Press::Main | Press::MainHover | Press::MainDown => looks::MAIN_YELLOW,
         Press::Hover | Press::Down | Press::Chosen => p.layer(),
         Press::Up => p.surface(),
     };

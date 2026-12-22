@@ -327,6 +327,12 @@ impl Studio {
         self.live.people.get_mut("codex").unwrap()["artifact"] =
             json!({"url":"/uploads/example.png","at":1});
     }
+    /// Lets the sample's controls work while nothing they send goes anywhere.
+    #[cfg(feature = "preview")]
+    pub fn detach(&mut self) {
+        self.source = None;
+        self.preview = false;
+    }
     #[cfg(feature = "preview")]
     pub fn art_ready(&self) -> bool {
         self.cast.ready()
@@ -1087,7 +1093,7 @@ impl Studio {
         match self.page {
             Page::Overview => self.native,
             Page::Board => self.selected.is_empty(),
-            Page::Crew => true,
+            Page::Crew | Page::Files => true,
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
                 self.hosted

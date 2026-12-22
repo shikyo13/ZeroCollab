@@ -34,12 +34,12 @@ FINISHES = {
         --panel1:#e6e7e9; --panel2:#cdcfd2; --hi:#fff; --keytop:#f7f7f7;
         --keybot:#d6d7da; --keyedge:#9a9ca1; --keyshine:rgb(255 255 255/.7);
         --keyshade:rgb(0 0 0/.28); --ring:#b9bbc0; --ring2:#85878c;
-        --cart1:#5a5c61; --cart2:#3c3e42; --cartedge:#222326""",
+        --cart1:#5a5c61; --cart2:#3c3e42; --cartedge:#222326; --tape:#141416""",
     "black": """
         --panel1:#2a2b2f; --panel2:#1c1d20; --hi:#3c3d42; --keytop:#3a3b40;
         --keybot:#2a2b2f; --keyedge:#111214; --keyshine:rgb(255 255 255/.08);
         --keyshade:rgb(0 0 0/.5); --ring:#4a4b50; --ring2:#1b1c1f;
-        --cart1:#4a4c51; --cart2:#303236; --cartedge:#111214""",
+        --cart1:#4a4c51; --cart2:#303236; --cartedge:#111214; --tape:#e9e9e9""",
 }
 
 KEY = "border-radius:6px; background:linear-gradient(180deg,var(--keytop),var(--keybot));"
@@ -85,7 +85,7 @@ PARTS = [
     ),
     (
         "TAPE", 48, 28, 4,
-        """border-radius:2px; background:#141416;
+        """border-radius:2px; background:var(--tape);
         box-shadow:inset 0 0 0 1px rgb(255 255 255/.06),0 1px 1px rgb(0 0 0/.5)""",
     ),
     (
