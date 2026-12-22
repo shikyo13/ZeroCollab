@@ -357,10 +357,11 @@ fn real_views() {
         );
     }
     h.run_steps(3);
-    for name in ["Team", "Customize curator", "Lynx", "Rose", "Apply style"] {
+    for name in ["Team", "Customize curator", "Sol for curator", "Cobalt for curator"] {
         h.get_by_label(name).click();
         h.run_steps(4);
     }
+    h.get_by_label("Cobalt for curator, chosen");
     h.get_by_label("Customize atlas");
     capture(&mut h, "crew");
     h.get_by_label("Live").click();
@@ -418,8 +419,7 @@ fn installed_run() {
     for name in [
         "Crew",
         "Customize codex",
-        "Cobalt",
-        "Apply style",
+        "Cobalt for codex",
         "Overview",
     ] {
         h.get_by_label(name).click();
@@ -480,6 +480,22 @@ fn chat(app: &mut Studio) {
         "agent":"opus","state":"running","chat":1,"title":"Answer in General","tool":"Read","phase":"project","started":now-48.
     }));
 }
+/// How each agent runs, and what the room recorded about it.
+fn profiles(app: &mut Studio) {
+    let agents = [
+        ("codex", "codex", "high", "Finds where the time goes before anyone touches code. Measures every claim twice.",
+            json!([{"name":"evidence","phase":"review"},{"name":"benchmarks","phase":"project"}]), 42, 7_560_000),
+        ("gemini", "gemini", "medium", "Turns a finding into a tested change the same afternoon.", json!([]), 31, 4_030_000),
+        ("opus", "opus", "xhigh", "Reviews every change against a clean build and says plainly what is missing.",
+            json!([{"name":"code-review","phase":"review"}]), 18, 5_220_000),
+    ];
+    let mut usage = Vec::new();
+    for (name, engine, effort, role, skills, turns, ms) in agents {
+        app.runtime["agents"][name] = json!({"state":"working","engine":engine,"effort":effort,"role":role,"skills":skills});
+        usage.push(json!({"actor":name,"turns":turns,"ms":ms,"bytes":0,"reported":turns}));
+    }
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"usage":usage}}));
+}
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let build = Harness::builder().with_size(eframe::egui::vec2(1400., 860.));
@@ -510,6 +526,10 @@ fn every_page(name: &str, look: Appearance) {
         ("History", "Refresh"),
         ("Settings", "Refresh"),
     ] {
+        if page == "Team" {
+            // The room's own record replaces the sample activity on Live.
+            profiles(h.state_mut());
+        }
         h.get_by_label(page).click();
         h.run_steps(4);
         if let Some(dir) = &save {
@@ -520,6 +540,15 @@ fn every_page(name: &str, look: Appearance) {
             h.query_all_by_label(control).next().is_some(),
             "{control} is missing from {page}"
         );
+        if page == "Team" && look.style == Style::Comic {
+            h.get_by_label("Customize gemini").click();
+            h.run_steps(4);
+            h.get_by_label("High effort for gemini");
+            if let Some(dir) = &save {
+                let file = format!("{name}-team-back.png");
+                h.render().unwrap().save(dir.join(file)).unwrap();
+            }
+        }
     }
 }
 fn look(style: Style, light: bool, night: bool) -> Appearance {

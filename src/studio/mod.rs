@@ -27,7 +27,9 @@ mod rooms;
 mod shell;
 mod stage;
 mod story;
+mod team;
 mod tools;
+mod turning;
 pub(crate) use tools::saved_plugin;
 mod views;
 #[cfg(windows)]
@@ -1085,6 +1087,7 @@ impl Studio {
         match self.page {
             Page::Overview => self.native,
             Page::Board => self.selected.is_empty(),
+            Page::Crew => true,
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
                 self.hosted
@@ -1326,7 +1329,7 @@ impl Studio {
                 }
                 match self.page {
                     Page::Rooms => self.rooms(ui, p),
-                    Page::Crew => self.crew_page(ui, p),
+                    Page::Crew => self.team_page(ui, p),
                     Page::Overview => self.overview(ui, p),
                     Page::Board
                         if wide

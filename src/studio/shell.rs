@@ -49,6 +49,10 @@ impl Studio {
             self.admin.tab = if name == "History" { 10 } else { 0 };
             self.send(json!({"action":"management"}));
         }
+        // Turns taken by each agent.
+        if page == Page::Crew && self.hosted {
+            self.send(json!({"action":"management"}));
+        }
         if page == Page::Board && !self.selected.is_empty() {
             self.select("");
         }
@@ -250,8 +254,7 @@ impl Studio {
                 ))
                 .clicked()
             {
-                self.crew.selected = key.clone();
-                self.page = Page::Crew;
+                self.open_team(key);
             }
         }
     }

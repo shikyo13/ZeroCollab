@@ -224,7 +224,7 @@ impl Studio {
         crew.sort_by(|a, b| b.working.cmp(&a.working).then(a.name.cmp(&b.name)));
         crew
     }
-    fn member(&self, name: &str, info: &V) -> Member {
+    pub(super) fn member(&self, name: &str, info: &V) -> Member {
         let find = |list: &str| {
             items(&self.runtime, list)
                 .iter()
@@ -365,8 +365,7 @@ impl Studio {
             }
             Choice::Task(id) => self.open_task(&id, 4),
             Choice::Member(name) => {
-                self.crew.selected = name;
-                self.page = Page::Crew;
+                self.open_team(&name);
             }
             Choice::Follow(name) => {
                 if self.focus == name {

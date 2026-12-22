@@ -11,6 +11,7 @@ pub mod chat;
 pub mod frame;
 pub mod home;
 pub mod live;
+pub mod team;
 pub mod sheet;
 pub use sheet::{Hardware, Kit};
 

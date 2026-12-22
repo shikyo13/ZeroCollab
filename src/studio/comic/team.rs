@@ -1,0 +1,437 @@
+//! The team as trading cards: the agent on the front, its settings on the back.
+use super::{
+    super::{
+        crew,
+        home::Art,
+        poses::Pose,
+        team::{Act, Grid, Mate, Setup, effort_name},
+        turning::turned,
+    },
+    *,
+};
+use design::{alpha, hit, rect};
+use std::f32::consts::PI;
+
+pub const GRID: Grid = Grid {
+    narrowest: 236.,
+    gap: 18.,
+    shortest: 560.,
+    tallest: 700.,
+};
+/// Seconds a card takes to turn, and how far it swings past the end.
+const TURNING: f32 = 0.7;
+const SWING: f32 = 0.9;
+/// Border in the agent's colour, and rounding of the card and its frame.
+const BORDER: f32 = 14.;
+const ROUND: f32 = 12.;
+const FRAME_ROUND: f32 = 6.;
+const SHADOW: f32 = 5.;
+/// The picture, and the robot in it.
+const PORTRAIT: f32 = 210.;
+const ROBOT: f32 = 196.;
+/// Degrees each ray behind the robot covers, and from one to the next.
+const RAYS: (f32, f32) = (5., 12.);
+const RAY_INK: u8 = 115;
+/// Lettering of the name, a row's label and its value.
+const NAME: f32 = 30.;
+const LABEL: f32 = 16.;
+const VALUE: f32 = 16.5;
+/// Height of a line of either, and room under a row.
+const LINE: f32 = 23.;
+const AFTER: f32 = 5.;
+/// Lettering over a group of settings, and of a setting.
+const GROUP: f32 = 21.;
+const OPTION: f32 = 16.;
+const OPTION_HEIGHT: f32 = 31.;
+/// Room beside the words.
+const PAD: f32 = 13.;
+
+/// Position of a turn at `t` from 0 to 1, swinging past the end and back.
+fn swing(t: f32) -> f32 {
+    let u = t - 1.;
+    1. + (SWING + 1.) * u.powi(3) + SWING * u * u
+}
+
+pub fn card(ui: &mut Ui, r: Rect, mate: &Mate, open: bool, art: &Art, p: Paint) -> Option<Act> {
+    let c = Palette::new(p.look);
+    let time = if art.moving { TURNING } else { 0. };
+    let id = ui.id().with(("card", &mate.name));
+    let t = ui
+        .ctx()
+        .animate_value_with_time(id, f32::from(u8::from(open)), time);
+    // The same swing both ways.
+    let t = if open { swing(t) } else { 1. - swing(1. - t) };
+    let angle = t * PI;
+    let body = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW));
+    if angle.cos() >= 0. {
+        turned(ui, body, angle, |ui| front(ui, body, mate, art, p, &c))
+    } else {
+        turned(ui, body, angle - PI, |ui| back(ui, body, mate, p, &c))
+    }
+}
+/// The board of the card. Returns the white frame inside its border.
+fn board(g: &Painter, r: Rect, mate: &Mate, c: &Palette) -> Rect {
+    g.rect_filled(r.translate(Vec2::splat(SHADOW)), ROUND, c.ink);
+    let hue = mate.look.hue(false);
+    g.rect(r, ROUND, hue, (4., c.ink), StrokeKind::Inside);
+    let frame = r.shrink(BORDER);
+    g.rect_filled(frame, FRAME_ROUND, c.balloon);
+    frame
+}
+/// The key in the corner that turns the card.
+fn turn_key(ui: &Ui, frame: Rect, word: &str, mate: &Mate, c: &Palette) -> bool {
+    const SIZE: Vec2 = vec2(82., 34.);
+    let r = Rect::from_min_size(frame.right_top() + vec2(-SIZE.x - 5., 5.), SIZE);
+    // Turning a card over is how an agent is set up.
+    let name = format!("Customize {}", mate.name);
+    let res = hit(ui, r, &name, ("turn", &mate.name, word)).on_hover_text(word);
+    let fill = if res.hovered() { c.yellow } else { c.balloon };
+    let ink = if res.hovered() { c.ink } else { c.words };
+    let g = ui.painter();
+    g.rect(r, 0., fill, (2.5, c.ink), StrokeKind::Inside);
+    design::center(
+        g,
+        r.center().x,
+        r.center().y,
+        word.to_uppercase(),
+        lettering(16.),
+        ink,
+    );
+    res.clicked()
+}
+
+fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Option<Act> {
+    let g = ui.painter();
+    let frame = board(g, r, mate, c);
+    let hue = mate.look.hue(false);
+    let picture = Rect::from_min_size(frame.min, vec2(frame.width(), PORTRAIT));
+    {
+        let g = g.with_clip_rect(picture.intersect(g.clip_rect()));
+        g.rect_filled(picture, FRAME_ROUND, c.wash(hue));
+        let rays_ink = alpha(C::WHITE, if c.day() { RAY_INK } else { RAY_INK / 4 });
+        rays(&g, picture, picture.center(), RAYS, rays_ink);
+        let pose = [Pose::Idea, Pose::Cheer, Pose::Check][usize::from(mate.look.shape()).min(2)];
+        let feet = pos2(picture.center().x - 8., picture.bottom() + 4.);
+        art.poses.draw(&g, pose, mate.look, feet, ROBOT, false);
+    }
+    g.hline(picture.x_range(), picture.bottom(), (3., c.ink));
+    g.rect_stroke(frame, FRAME_ROUND, (3., c.ink), StrokeKind::Inside);
+    nameplate(
+        g,
+        pos2(frame.center().x, picture.bottom()),
+        frame.width(),
+        &mate.title(),
+        c,
+    );
+
+    let area = Rect::from_min_max(
+        pos2(frame.left() + PAD, picture.bottom() + 28.),
+        frame.max - Vec2::splat(10.),
+    );
+    let mut y = area.top();
+    let mut row = |label: &str, value: &str| {
+        let at = pos2(area.left(), y);
+        y += stat(g, at, area.width(), label, value, 2, p, c) + AFTER;
+        y
+    };
+    row("Now", if mate.stopped { "Stopped" } else { &mate.now });
+    row("Tasks", &mate.tasks);
+    if let Some(turns) = &mate.turns {
+        row("Turns", turns);
+    }
+    if let Some(setup) = &mate.setup {
+        row("Provider", setup.provider());
+        row("Account", &setup.account);
+        row("Skills", &setup.skills());
+        y = row("Model", &setup.model);
+        y += effort(g, pos2(area.left(), y), setup, hue, p, c) + AFTER;
+    }
+    if mate.setup.is_some() {
+        let words = if mate.role.is_empty() {
+            "No role yet. Turn the card over to write one."
+        } else {
+            &mate.role
+        };
+        role(g, area, y + 4., words, c);
+    }
+    turn_key(ui, frame, "Turn over", mate, c).then_some(Act::Turn)
+}
+/// The tilted yellow plate with the agent's name.
+fn nameplate(g: &Painter, at: Pos2, width: f32, name: &str, c: &Palette) {
+    const TILT: f32 = -0.035;
+    let half = vec2(width / 2. - 12., 19.);
+    tilted_box(g, at, half, (0., TILT), c.yellow, c.ink);
+    let mut size = NAME;
+    let mut words = g.layout_job(lettered(name, size, c.ink, 0.06));
+    if words.size().x > half.x * 2. - 16. {
+        size *= (half.x * 2. - 16.) / words.size().x;
+        words = g.layout_job(lettered(name, size, c.ink, 0.06));
+    }
+    let origin = at - words.size() / 2.;
+    g.add(TextShape::new(origin, words, c.ink).with_angle_and_anchor(TILT, Align2::CENTER_CENTER));
+}
+/// A lettered label with its value written after it. Returns its height.
+#[allow(clippy::too_many_arguments)]
+fn stat(
+    g: &Painter,
+    at: Pos2,
+    width: f32,
+    label: &str,
+    value: &str,
+    rows: usize,
+    p: Paint,
+    c: &Palette,
+) -> f32 {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width;
+    job.wrap.max_rows = rows;
+    let word = |font: FontId, color: C, height: Option<f32>| egui::TextFormat {
+        valign: egui::Align::BOTTOM,
+        line_height: height,
+        ..egui::TextFormat::simple(font, color)
+    };
+    job.append(
+        &label.to_uppercase(),
+        0.,
+        word(lettering(LABEL), p.quiet, None),
+    );
+    job.append(value, 7., word(hand(VALUE), c.words, Some(LINE)));
+    let words = g.layout_job(job);
+    let height = words.size().y;
+    g.galley(at, words, c.words);
+    height
+}
+/// Effort as boxes filled up to the chosen level. Returns its height.
+fn effort(g: &Painter, at: Pos2, setup: &Setup, hue: C, p: Paint, c: &Palette) -> f32 {
+    const BOX: Vec2 = vec2(12., 12.);
+    let word = effort_name(&setup.effort);
+    let levels = setup.efforts().len() - 1;
+    let y = at.y + LINE / 2.;
+    let mut x = design::label(g, at.x, y, "EFFORT", lettering(LABEL), p.quiet) + 7.;
+    for i in 0..levels {
+        let r = rect(x, y - BOX.y / 2., BOX.x, BOX.y);
+        let fill = if i < setup.level() { hue } else { c.balloon };
+        g.rect(r, 0., fill, (2., c.ink), StrokeKind::Inside);
+        x += BOX.x + 2.;
+    }
+    let x = if levels == 0 { x } else { x + 5. };
+    design::label(g, x, y, word, hand(VALUE), c.words);
+    LINE
+}
+/// What the agent is for, in a yellow box at the foot of the card.
+fn role(g: &Painter, area: Rect, from: f32, words: &str, c: &Palette) {
+    const LINE: f32 = 20.;
+    const INSIDE: Vec2 = vec2(10., 6.);
+    let rows = ((area.bottom() - from - INSIDE.y * 2.) / LINE).floor();
+    if rows < 1. {
+        return;
+    }
+    let width = area.width() + 4. - INSIDE.x * 2.;
+    let mut job = LayoutJob::simple(words.into(), hand(VALUE - 0.5), c.ink, width);
+    job.wrap.max_rows = rows as usize;
+    let words = g.layout_job(job);
+    let height = words.size().y + INSIDE.y * 2.;
+    let r = rect(
+        area.left() - 2.,
+        area.bottom() - height,
+        area.width() + 4.,
+        height,
+    );
+    g.rect(r, 0., c.caption, (2.5, c.ink), StrokeKind::Inside);
+    g.galley(r.min + INSIDE, words, c.ink);
+}
+
+/// Lays small keys side by side and starts a new line when one does not fit.
+struct Flow {
+    area: Rect,
+    at: Pos2,
+}
+impl Flow {
+    fn new(area: Rect) -> Self {
+        Self { area, at: area.min }
+    }
+    fn next(&mut self, size: Vec2, gap: f32) -> Rect {
+        if self.at.x > self.area.left() && self.at.x + size.x > self.area.right() {
+            self.line(size.y + gap);
+        }
+        let r = Rect::from_min_size(self.at, size);
+        self.at.x += size.x + gap;
+        r
+    }
+    fn line(&mut self, height: f32) {
+        self.at = pos2(self.area.left(), self.at.y + height);
+    }
+    fn heading(&mut self, g: &Painter, text: &str, c: &Palette) {
+        let y = self.at.y + 11.;
+        design::label(
+            g,
+            self.at.x,
+            y,
+            text.to_uppercase(),
+            lettering(GROUP),
+            c.words,
+        );
+        self.line(25.);
+    }
+}
+/// A choice written in a box, black while it is the chosen one.
+fn option(ui: &Ui, flow: &mut Flow, name: &str, word: &str, on: bool, c: &Palette) -> bool {
+    let words = ui
+        .painter()
+        .layout_no_wrap(word.into(), hand(OPTION), C::PLACEHOLDER);
+    let r = flow.next(vec2(words.size().x + 16., OPTION_HEIGHT), 5.);
+    let res = hit(ui, r, name, ("option", name));
+    let (fill, ink) = match (on, res.hovered()) {
+        (true, _) => (c.ink, c.yellow),
+        (_, true) => (c.yellow, c.ink),
+        _ => (c.balloon, c.words),
+    };
+    let g = ui.painter();
+    g.rect(r, 0., fill, (2.5, c.ink), StrokeKind::Inside);
+    g.galley(r.center() - words.size() / 2., words, ink);
+    res.clicked() && !on
+}
+
+fn back(ui: &Ui, r: Rect, mate: &Mate, p: Paint, c: &Palette) -> Option<Act> {
+    let g = ui.painter();
+    let frame = board(g, r, mate, c);
+    g.rect_stroke(frame, FRAME_ROUND, (3., c.ink), StrokeKind::Inside);
+    let who = &mate.name;
+    let mut act = turn_key(ui, frame, "Turn back", mate, c).then_some(Act::Turn);
+    let mut flow = Flow::new(frame.shrink2(vec2(PAD, 13.)));
+    if let Some(setup) = &mate.setup {
+        flow.heading(g, "Provider", c);
+        flow.line(4.);
+        for (i, (_, name)) in super::super::team::ENGINES.iter().enumerate() {
+            let full = format!("{name} for {who}");
+            if option(ui, &mut flow, &full, name, i == setup.engine, c) {
+                act = Some(Act::Provider(i));
+            }
+        }
+        flow.line(OPTION_HEIGHT + 9.);
+        let levels = setup.efforts();
+        if levels.len() > 1 {
+            flow.heading(g, "Effort", c);
+            for (i, level) in levels.iter().enumerate() {
+                let word = effort_name(level);
+                let full = format!("{word} effort for {who}");
+                if option(ui, &mut flow, &full, &word, i == setup.level(), c) {
+                    act = Some(Act::Effort((*level).to_owned()));
+                }
+            }
+            flow.line(OPTION_HEIGHT + 9.);
+        }
+    } else {
+        flow.line(36.);
+    }
+    act = robots(ui, &mut flow, mate, p, c).or(act);
+    act = colours(ui, &mut flow, mate, c).or(act);
+    if let Some(setup) = &mate.setup {
+        flow.line(45.);
+        if flow.area.bottom() - flow.at.y > 170. {
+            let width = flow.area.width();
+            stat(g, flow.at, width, "Skills", &setup.skills(), 3, p, c);
+        }
+        act = keys(ui, frame, mate, c).or(act);
+    }
+    act
+}
+/// The three robots, in the agent's colour.
+fn robots(ui: &Ui, flow: &mut Flow, mate: &Mate, p: Paint, c: &Palette) -> Option<Act> {
+    const SIZE: f32 = 46.;
+    let mut act = None;
+    flow.heading(ui.painter(), "Robot", c);
+    for (i, shell) in crew::SHELLS.iter().enumerate() {
+        let r = flow.next(Vec2::splat(SIZE), 9.);
+        let look = mate.look.on(i);
+        let name = mate.look_key(shell, look);
+        let res = hit(ui, r, &name, ("robot", &name)).on_hover_text(*shell);
+        let g = ui.painter();
+        if look == mate.look || res.hovered() {
+            let ring = if look == mate.look { c.words } else { c.yellow };
+            g.circle_stroke(r.center(), SIZE / 2., (3., ring));
+        }
+        mug(g, r.center(), SIZE - 9., look, p, c);
+        if res.clicked() {
+            act = Some(Act::Look(look));
+        }
+    }
+    flow.line(SIZE + 7.);
+    act
+}
+fn colours(ui: &Ui, flow: &mut Flow, mate: &Mate, c: &Palette) -> Option<Act> {
+    const SIZE: f32 = 32.;
+    let mut act = None;
+    flow.heading(ui.painter(), "Colour", c);
+    for (finish, look) in mate.look.finishes() {
+        let r = flow.next(Vec2::splat(SIZE), 6.);
+        let name = mate.look_key(finish, look);
+        let res = hit(ui, r, &name, ("colour", &name)).on_hover_text(finish);
+        let g = ui.painter();
+        if look == mate.look || res.hovered() {
+            let ring = if look == mate.look { c.words } else { c.yellow };
+            g.circle_stroke(r.center(), SIZE / 2., (3., ring));
+        }
+        g.circle(r.center(), SIZE / 2. - 4., look.hue(false), (2.5, c.ink));
+        if res.clicked() {
+            act = Some(Act::Look(look));
+        }
+    }
+    act
+}
+/// The rest of what can be done with an agent, at the foot of the card.
+fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
+    const HEIGHT: f32 = 34.;
+    let area = frame.shrink2(vec2(PAD, 14.));
+    let half = (area.width() - 10.) / 2.;
+    let top = area.bottom() - HEIGHT - 4.;
+    let left = rect(area.left(), top, half, HEIGHT);
+    let above = rect(area.left(), top - HEIGHT - 9., area.width() - 3., HEIGHT);
+    let who = &mate.name;
+    let key = |r: Rect, word: &str, kind: Pow| {
+        pow_at(ui, r, &format!("{word} for {who}"), word, kind, 16., c).clicked()
+    };
+    if key(above, "Role, model, account", Pow::Yellow) {
+        return Some(Act::Settings);
+    }
+    if key(left, "Skills", Pow::Plain) {
+        return Some(Act::Skills);
+    }
+    let (word, kind) = if mate.stopped {
+        ("Resume", Pow::Blue)
+    } else {
+        ("Stop", Pow::Red)
+    };
+    key(left.translate(vec2(half + 7., 0.)), word, kind).then_some(Act::Halt)
+}
+
+/// The empty place at the end of the team. Returns whether one is to be added.
+pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+    let c = Palette::new(p.look);
+    let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW)).shrink(2.);
+    let edge = Stroke::new(4_f32, alpha(c.words, if c.day() { 90 } else { 64 }));
+    let corners = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    ui.painter()
+        .extend(Shape::dashed_line(&corners, edge, 13., 8.));
+    let middle = r.center();
+    let g = ui.painter();
+    sound_effect(g, middle - vec2(0., 74.), "New", 44., c.yellow, &c);
+    sound_effect(g, middle - vec2(0., 28.), "recruit?", 44., c.yellow, &c);
+    let body = Rect::from_center_size(middle + vec2(0., 48.), vec2(r.width().min(212.) - 24., 48.));
+    pow_at(
+        ui,
+        body,
+        "Add teammate",
+        "Add teammate",
+        Pow::Yellow,
+        22.,
+        &c,
+    )
+    .clicked()
+}

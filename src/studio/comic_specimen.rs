@@ -201,6 +201,18 @@ fn draw(ctx: &egui::Context, sheet: &mut Sheet) {
                     ui.add_enabled_ui(false, |ui| pow(ui, "NOTHING WAITING", Pow::Yellow, 22., &p));
                 },
             );
+            // Cards on their way round, each way.
+            for (x, angle) in [(950., 0.95), (1070., -0.95)] {
+                let card = at(x, rows[2], 110., 96.);
+                turning::turned(ui, card, angle, |ui| {
+                    let g = ui.painter();
+                    panel(g, card, p.caption, &p, |g| {
+                        rays(g, card, card.center(), SUNBURST, design::alpha(p.red, 120));
+                    });
+                    let words = design::rect(card.left() + 8., card.top() + 22., 94., 52.);
+                    design::text_rect(g, words, "Turning over", lettering(20.), p.ink, 2);
+                });
+            }
         });
 }
 

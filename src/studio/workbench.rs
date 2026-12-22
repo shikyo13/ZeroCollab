@@ -22,6 +22,8 @@ pub(super) struct Desk {
     effort: String,
     env_account: bool,
     editing: String,
+    /// The agent form is open on the Team page.
+    pub form: bool,
     role: String,
     drafts: [String; 4],
     pub channel: String,
@@ -49,6 +51,30 @@ impl Desk {
         }
     }
 
+    /// Fills the agent form with what the room holds.
+    pub fn edit(&mut self, name: &str, info: &V) {
+        self.editing = name.to_owned();
+        self.handle = name.to_owned();
+        self.engine = team::ENGINES
+            .iter()
+            .position(|(key, _)| *key == field(info, "engine"))
+            .unwrap_or_default();
+        self.local_model = field(info, "model").to_owned();
+        self.effort = field(info, "effort").to_owned();
+        self.env_account = info["env_account"] == true;
+        self.role = field(info, "role").to_owned();
+        self.port = info["port"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+    }
+    /// The agent in the form, or nothing when one is being added.
+    pub fn edited(&self) -> &str {
+        &self.editing
+    }
+    pub fn skills_of(&mut self, name: &str) {
+        self.skill_user = name.to_owned();
+    }
     pub fn dirty(&self) -> bool {
         !self.archive.is_empty()
             || !self.handle.is_empty()
@@ -72,6 +98,7 @@ impl Desk {
                 self.env_account = false;
                 self.editing.clear();
                 self.engine = 0;
+                self.form = false;
             }
             "channel" | "rename_chat" => {
                 self.channel.clear();
@@ -546,21 +573,20 @@ impl Studio {
     }
     pub(super) fn roster_form(&mut self, ui: &mut Ui, p: Paint) {
         ui.collapsing("Models & roles",|ui|{
-    let providers=["codex","opus","gemini","local"];
     ui.horizontal_wrapped(|ui|{
         if ui.selectable_label(self.desk.editing.is_empty(),"+ New").clicked(){self.desk.saved("role");}
         for (key,row) in self.runtime["agents"].as_object().into_iter().flatten(){
             if ui.selectable_label(self.desk.editing==*key,format!("@{key}")).clicked(){
-                self.desk.editing=key.clone();self.desk.handle=key.clone();
-                self.desk.engine=providers.iter().position(|name|*name==field(row,"engine")).unwrap_or_default();
-                self.desk.local_model=field(row,"model").to_owned();
-                self.desk.effort=field(row,"effort").to_owned();
-                self.desk.env_account=row["env_account"]==true;
-                self.desk.role=field(row,"role").to_owned();
-                self.desk.port=row["port"].as_u64().map(|n|n.to_string()).unwrap_or_default();
+                self.desk.edit(key,row);
             }
         }
     });
+    self.member_form(ui,p);
+});
+        self.skill_manager(ui, p);
+    }
+    /// The settings of one agent, new or known.
+    pub(super) fn member_form(&mut self, ui: &mut Ui, p: Paint) {
     let exists=!self.desk.editing.is_empty();
     if exists {
         let assigned=items(&self.runtime,"jobs").iter().filter(|job|job["agent"]==self.desk.editing).count();
@@ -571,11 +597,11 @@ impl Studio {
         ui.text_edit_singleline(&mut self.desk.handle).labelled_by(name.id);
     }
     ui.horizontal_wrapped(|ui|{
-        for (i,k) in ["Codex","Claude","Gemini","Local"].into_iter().enumerate(){
-            if ui.selectable_value(&mut self.desk.engine,i,k).changed(){self.desk.local_model.clear();self.desk.effort.clear();self.desk.env_account=false;}
+        for (i,(_,k)) in team::ENGINES.into_iter().enumerate(){
+            if ui.add(design::toggle(self.desk.engine==i,k)).clicked()&&self.desk.engine!=i{self.desk.engine=i;self.desk.local_model.clear();self.desk.effort.clear();self.desk.env_account=false;}
         }
     });
-    let engine=providers[self.desk.engine];
+    let engine=team::ENGINES[self.desk.engine].0;
     ui.horizontal_wrapped(|ui|{
         if engine=="local"{
             let port=ui.label("Port");
@@ -592,8 +618,9 @@ impl Studio {
     if engine!="local"{
         ui.horizontal_wrapped(|ui|{
             ui.label("Account on this PC");
-            ui.selectable_value(&mut self.desk.env_account,false,"Signed in");
-            ui.selectable_value(&mut self.desk.env_account,true,"Use CLI environment").on_hover_text("Allows API keys from the environment. API charges may apply.");
+            for (cli,name,note) in [(false,"Signed in","The account the CLI is signed in with"),(true,"Use CLI environment","Allows API keys from the environment. API charges may apply.")]{
+                if ui.add(design::toggle(self.desk.env_account==cli,name)).on_hover_text(note).clicked(){self.desk.env_account=cli;}
+            }
         });
     }
     let role=ui.label("Role");
@@ -609,8 +636,6 @@ impl Studio {
         }
         if ui.button("Cancel").clicked(){self.desk.saved("role");}
     });
-});
-        self.skill_manager(ui, p);
     }
     fn history_search(&mut self, ui: &mut Ui, p: Paint) -> bool {
         let mut action = None;

@@ -14,6 +14,7 @@ pub mod chat;
 mod frame;
 pub mod home;
 pub mod live;
+pub mod team;
 
 /// Border of a comic panel.
 const PANEL_INK: f32 = 3.5;

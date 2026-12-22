@@ -239,6 +239,18 @@ const FIELD_ROW: f32 = 22.;
 /// Shortest filled rectangle that is a button and not a bar or a chip.
 const SHORTEST_KEY: f32 = 18.;
 
+/// A chosen key of the night edition, as yellow as by day, and its lettering.
+const CHOSEN_AT_NIGHT: C = C::from_rgb(0xff, 0xd2, 0x3f);
+const ON_BRIGHT: C = C::from_rgb(0x16, 0x13, 0x0f);
+
+/// Widgets already redrawn whose text comes next and needs other colours.
+struct Seen {
+    /// A field, which is a display on the console.
+    field: Rect,
+    /// A chosen key of the night edition.
+    bright: Rect,
+}
+
 /// Colours that mark a widget, and how each is redrawn.
 #[derive(Clone)]
 pub struct Skin {
@@ -333,13 +345,12 @@ impl Skin {
         .into_iter()
         .find_map(|(fill, press)| Some((press, faded(r.fill, fill)?)))
     }
-    /// Redraws `shape` if a widget drew it. `field` is the last text field
-    /// seen, whose text needs the colours of a display on the console.
-    fn dress(&self, shape: &mut Shape, field: &mut Rect) {
+    /// Redraws `shape` if a widget drew it.
+    fn dress(&self, shape: &mut Shape, seen: &mut Seen) {
         match shape {
             Shape::Vec(list) => {
                 for s in list {
-                    self.dress(s, field);
+                    self.dress(s, seen);
                 }
             }
             Shape::Rect(r) if faded(r.fill, self.well).is_some() && r.brush.is_none() => {
@@ -359,7 +370,7 @@ impl Skin {
                     }
                 } else {
                     if !small {
-                        *field = r.rect;
+                        seen.field = r.rect;
                     }
                     let mut parts = Vec::new();
                     console::well(&mut parts, r.rect, self.paint);
@@ -377,14 +388,19 @@ impl Skin {
             Shape::Rect(r) => {
                 let Some((press, opacity)) = self.button(r) else {
                     // A window or list drawn over the field has its own text.
-                    if r.fill.is_opaque() && r.rect.intersects(*field) {
-                        *field = Rect::NOTHING;
+                    if r.fill.is_opaque() && r.rect.intersects(seen.field) {
+                        seen.field = Rect::NOTHING;
                     }
                     return;
                 };
                 let mut parts = Vec::new();
+                let mut fill = r.fill;
+                if self.paint.look.night && press == Press::Chosen {
+                    fill = CHOSEN_AT_NIGHT;
+                    seen.bright = r.rect;
+                }
                 match self.paint.look.style {
-                    Style::Comic => comic::button(&mut parts, r.rect, r.fill, press, self.edge),
+                    Style::Comic => comic::button(&mut parts, r.rect, fill, press, self.edge),
                     Style::Console => console::key(&mut parts, r.rect, press, self.paint),
                 }
                 if opacity < 1. {
@@ -399,12 +415,16 @@ impl Skin {
             // The theme sets every text in ink, so a hint only keeps its own
             // colour as the one to fall back on.
             Shape::Text(t) if self.paint.comic() => {
-                if faded(t.fallback_color, self.hint).is_some() {
+                let words = t.galley.rect.translate(t.pos.to_vec2());
+                if seen.bright.is_positive() && seen.bright.contains_rect(words) {
+                    t.override_text_color = Some(ON_BRIGHT);
+                } else if faded(t.fallback_color, self.hint).is_some() {
                     t.override_text_color = Some(self.paint.quiet);
                 }
             }
-            Shape::Text(t) if field.is_positive() => {
+            Shape::Text(t) if seen.field.is_positive() => {
                 let words = t.galley.rect.translate(t.pos.to_vec2());
+                let field = seen.field;
                 if field.expand(1.).contains(words.left_top()) && words.top() < field.bottom() {
                     let hint = faded(t.fallback_color, self.hint).is_some();
                     t.override_text_color = Some(if hint {
@@ -449,9 +469,12 @@ impl egui::Plugin for Skin {
         "look"
     }
     fn output_hook(&mut self, output: &mut FullOutput) {
-        let mut field = Rect::NOTHING;
+        let mut seen = Seen {
+            field: Rect::NOTHING,
+            bright: Rect::NOTHING,
+        };
         for clipped in &mut output.shapes {
-            self.dress(&mut clipped.shape, &mut field);
+            self.dress(&mut clipped.shape, &mut seen);
         }
     }
 }
