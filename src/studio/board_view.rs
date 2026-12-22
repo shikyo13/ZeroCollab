@@ -1035,7 +1035,8 @@ impl Studio {
                 .is_some_and(|c| approves_on_move(c, 4));
             if compact {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().button_padding.x = 6.;
+                    // The console's pressed keys have a lamp in the corner.
+                    ui.spacing_mut().button_padding.x = if p.comic() { 6. } else { 16. };
                     for (i, name) in TITLES.iter().enumerate() {
                         let n = self.board.lanes[i]
                             .iter()
@@ -1245,6 +1246,10 @@ impl Studio {
             self.control("restore_card", "", json!({"task_id":id}));
         }
         if let Some(id) = clicked {
+            // With the task beside it the Board may only have room for one lane.
+            if let Some(c) = self.board.all.get(&id) {
+                self.lane = c.lane;
+            }
             self.open_task(&id, 4);
         }
         if !self.creating

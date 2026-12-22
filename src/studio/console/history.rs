@@ -133,9 +133,9 @@ fn chart(ui: &Ui, r: Rect, past: &Past, p: Paint) -> Option<Act> {
     // Where points crowd, the newest keeps its words.
     let mut free = f32::INFINITY;
     for &(at, n) in plot.dots.iter().rev() {
-        if at.x < free {
+        let x = (at.x - 6.).max(inner.left() + 44.);
+        if x <= free {
             let words = format!("{n} DONE");
-            let x = (at.x - 6.).max(inner.left() + 44.);
             lit(g, pos2(x, at.y - 13.), right, &words, 13., DISPLAY_INK);
             free = x - 58.;
         }

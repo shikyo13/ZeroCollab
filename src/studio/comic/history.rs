@@ -99,10 +99,10 @@ fn chart(ui: &mut Ui, r: Rect, past: &Past, c: &Palette) -> Option<Act> {
         // Where points crowd, the newest keeps its words.
         let mut free = f32::INFINITY;
         for &(at, n) in plot.dots.iter().rev() {
-            if at.x < free {
-                let done = format!("{n} done");
-                let words = g.layout_job(lettered(&done, 19., c.words, 0.03));
-                let x = (at.x - words.size().x - 6.).max(inner.left() + 10.);
+            let done = format!("{n} done");
+            let words = g.layout_job(lettered(&done, 19., c.words, 0.03));
+            let x = (at.x - words.size().x - 6.).max(inner.left() + 10.);
+            if x + words.size().x <= free {
                 free = x;
                 g.galley(pos2(x, at.y - words.size().y - 5.), words, c.words);
             }

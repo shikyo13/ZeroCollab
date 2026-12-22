@@ -26,7 +26,7 @@ const LOOK_KEY: f32 = 118.;
 const RUN_KEY: f32 = 100.;
 const RUN_AND_QUEUE: f32 = 174.;
 /// Room the two counts need on the display to stand clear of each other.
-const COUNTS: f32 = 224.;
+const COUNTS: f32 = 205.;
 /// The maker's mark on its dark plate.
 const MARK: [C; 3] = [
     C::from_rgb(0xb0, 0x9c, 0xff),
@@ -212,7 +212,9 @@ impl Studio {
         let state = self.team_state(status, paused);
         let (working, queued) = self.workload();
         let head = inner.with_max_x(inner.right() - faces - 8.);
-        let words = if working > 0 { "" } else { state.as_str() };
+        // The display below already says how many work or wait.
+        let counted = self.connected && !self.pending && !self.loading && working + queued > 0;
+        let words = if counted { "" } else { state.as_str() };
         heading(&g, head, ["", "Team", words], None, p);
         if faces > 0. {
             let row = rect(inner.right() - faces, inner.top() - 6., faces, 32.);

@@ -518,16 +518,20 @@ pub fn mug(g: &Painter, at: Pos2, size: f32, look: crew::Look, p: Paint, c: &Pal
     );
     look.draw(g, p.face, at, size * 0.86);
 }
-/// The badge of someone who has no robot: the owner, or the room itself.
+/// The badge of someone who has no robot: the owner, the room itself, or
+/// nobody yet, as on the cards.
 pub fn you(g: &Painter, at: Pos2, size: f32, who: &str, c: &Palette) {
-    let word = if who == "user" {
-        "You".to_owned()
-    } else {
-        dashboard::sentence(who).chars().take(1).collect()
+    let (word, ground, ink) = match who {
+        "user" => ("You".to_owned(), c.yellow, c.ink),
+        "" => ("+".to_owned(), c.balloon, c.words),
+        _ => {
+            let initial = dashboard::sentence(who).chars().take(1).collect();
+            (initial, c.yellow, c.ink)
+        }
     };
-    g.circle(at, size / 2., c.yellow, (2.5, c.ink));
+    g.circle(at, size / 2., ground, (2.5, c.ink));
     let font = lettering(size * if word.len() > 1 { 0.36 } else { 0.5 });
-    design::center(g, at.x, at.y, word, font, c.ink);
+    design::center(g, at.x, at.y, word, font, ink);
 }
 
 /// Someone who tells something in a panel of their own colour.
