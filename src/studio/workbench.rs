@@ -196,12 +196,12 @@ impl Studio {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.desk.review_tab, 0, "Deliverable");
+            design::pick(ui, &mut self.desk.review_tab, 0, "Deliverable");
             if final_pair.is_some() {
-                ui.selectable_value(&mut self.desk.review_tab, 1, "Peer review");
+                design::pick(ui, &mut self.desk.review_tab, 1, "Peer review");
             }
-            ui.selectable_value(&mut self.desk.review_tab, 2, "Original brief");
-            ui.selectable_value(&mut self.desk.review_tab, 3, "Full history");
+            design::pick(ui, &mut self.desk.review_tab, 2, "Original brief");
+            design::pick(ui, &mut self.desk.review_tab, 3, "Full history");
         });
         ui.add_space(7.);
         match self.desk.review_tab {
@@ -338,7 +338,7 @@ impl Studio {
                 });
             }
             if !waiting {
-                ui.checkbox(&mut self.desk.standby, "Stay available for new work");
+                design::tick(ui, p, &mut self.desk.standby, "Stay available for new work");
                 if paused && primary(ui, p, "Resume project", true) {
                     self.change(json!({"action":"resume"}));
                 }
@@ -408,7 +408,9 @@ impl Studio {
         let mut show = None;
         let jobs = items(&self.runtime, "jobs");
         if jobs.is_empty() {
-            ui.label("Queue empty");
+            card(ui, p, |ui| {
+                ui.label("Queue empty");
+            });
         }
         for j in jobs {
             let state = field(j, "state");
@@ -503,7 +505,7 @@ impl Studio {
             let Some(team)=self.runtime["agents"].as_object() else{return};
             self.desk.select_skill_user(team);
             ui.horizontal_wrapped(|ui|for name in team.keys(){
-                ui.selectable_value(&mut self.desk.skill_user,name.clone(),format!("@{name}"));
+                design::pick(ui, &mut self.desk.skill_user,name.clone(),format!("@{name}"));
             });
             let who=self.desk.skill_user.clone();
             let mut action=None;
@@ -518,11 +520,11 @@ impl Studio {
                 ui.push_id(name,|ui|{
                     ui.horizontal_wrapped(|ui|{
                         ui.colored_label(p.high(),format!("{}  v{}  ·  {}",name,field(pin,"version"),PHASES.iter().find(|(phase,_)|*phase==scope).map_or(scope,|x|x.1)));
-                        if ui.small_button("Inspect").clicked(){
+                        if ui.button("Inspect").clicked(){
                             self.desk.skill_source=field(pin,"source").to_owned();
                             self.desk.skill_scope=PHASES.iter().position(|(k,_)|*k==scope).unwrap_or(0);
                         }
-                        if ui.small_button("Remove skill").clicked(){
+                        if ui.button("Remove skill").clicked(){
                             action=Some(json!({"name":name,"phase":scope,"previous":pin["sha256"],"remove":true}));
                         }
                     });
@@ -545,7 +547,7 @@ impl Studio {
             });
             if !self.desk.skill_source.is_empty(){
                 ui.horizontal_wrapped(|ui|{
-                    for (idx,(_,label)) in PHASES.iter().enumerate(){ui.selectable_value(&mut self.desk.skill_scope,idx,*label);}
+                    for (idx,(_,label)) in PHASES.iter().enumerate(){design::pick(ui, &mut self.desk.skill_scope,idx,*label);}
                 });
                 let phase=PHASES[self.desk.skill_scope].0;
                 let draft=snapshot(&self.desk.skill_source,phase);
@@ -574,9 +576,9 @@ impl Studio {
     pub(super) fn roster_form(&mut self, ui: &mut Ui, p: Paint) {
         ui.collapsing("Models & roles",|ui|{
     ui.horizontal_wrapped(|ui|{
-        if ui.selectable_label(self.desk.editing.is_empty(),"+ New").clicked(){self.desk.saved("role");}
+        if ui.add(design::toggle(self.desk.editing.is_empty(),"+ New")).clicked(){self.desk.saved("role");}
         for (key,row) in self.runtime["agents"].as_object().into_iter().flatten(){
-            if ui.selectable_label(self.desk.editing==*key,format!("@{key}")).clicked(){
+            if ui.add(design::toggle(self.desk.editing==*key,format!("@{key}"))).clicked(){
                 self.desk.edit(key,row);
             }
         }
@@ -652,7 +654,7 @@ impl Studio {
                 } else {
                     self.desk.history["source"] == name
                 };
-                if ui.selectable_label(on, name).clicked() {
+                if ui.add(design::toggle(on, name)).clicked() {
                     if name == "Recent" {
                         recent = true;
                     } else {
@@ -799,16 +801,31 @@ impl Studio {
         }
         self.desk.history.is_object() || self.desk.detail.is_object()
     }
+    fn turn_filter(&mut self, ui: &mut Ui) {
+            ui.horizontal(|ui| {
+                let label = ui.small("Find a turn");
+                ui.add(
+                    TextEdit::singleline(&mut self.desk.filter)
+                        .desired_width((ui.available_width() - 106.).max(100.))
+                        .hint_text("Agent, model, question or result"),
+                )
+                .labelled_by(label.id);
+                if !self.desk.filter.is_empty() && ui.button("All turns").clicked() {
+                    self.desk.filter.clear();
+                }
+            });
+    }
     pub(super) fn notebook(&mut self, ui: &mut Ui, p: Paint) {
         let tab = self.admin.tab;
         if tab == 11 {
             card(ui, p, |ui| {
                 ui.label(title("Room status", 19.));
+                let link = field(&self.runtime["link"], "status");
+                let comma = if link.is_empty() { "" } else { ", " };
                 ui.label(format!(
-                    "ZeroCollab {}   ·   revision {}   ·   {}",
+                    "ZeroCollab {}, revision {}{comma}{link}",
                     env!("CARGO_PKG_VERSION"),
                     self.board.revision,
-                    field(&self.runtime["link"], "status")
                 ));
                 ui.small(format!(
                     "Repository   {}",
@@ -820,7 +837,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     for row in items(&self.settings, "sessions") {
                         if ui
-                            .selectable_label(self.channel == row["id"], field(row, "title"))
+                            .add(design::toggle(self.channel == row["id"], field(row, "title")))
                             .clicked()
                         {
                             pick = Some(row["id"].clone());
@@ -845,25 +862,21 @@ impl Studio {
             return;
         }
         if tab == 10 {
-            if self.history_search(ui, p) {
-                return;
-            }
-            ui.horizontal(|ui| {
-                let label = ui.small("Find a turn");
-                ui.add(
-                    TextEdit::singleline(&mut self.desk.filter)
-                        .desired_width((ui.available_width() - 106.).max(100.))
-                        .hint_text("Agent, model, question or result"),
-                )
-                .labelled_by(label.id);
-                if !self.desk.filter.is_empty() && ui.button("All turns").clicked() {
-                    self.desk.filter.clear();
+            let mut searching = false;
+            card(ui, p, |ui| {
+                searching = self.history_search(ui, p);
+                if !searching {
+                    self.turn_filter(ui);
                 }
             });
+            if searching {
+                return;
+            }
             let q = self.desk.filter.trim().to_lowercase();
             let turn = q.strip_prefix('#').and_then(|i| i.parse::<i64>().ok());
             let mut jump = None;
             let mut inspect = None;
+            let mut any = false;
             for r in items(&self.admin.value, "receipts") {
                 let report = &r["reply"]["report"];
                 let actor = field(r, "actor");
@@ -882,6 +895,7 @@ impl Studio {
                     continue;
                 }
                 let id = field(r, "task");
+                any = true;
                 card(ui, p, |ui| {
                     if !question.is_empty() {
                         ui.colored_label(p.quiet, format!("Chat   ·   {question}"));
@@ -902,26 +916,26 @@ impl Studio {
                             ui.label(format!("→  @{}", field(report, "to")));
                         }
                     });
+                    let reported = field(&r["reply"], "reported_model");
+                    let model = if reported.is_empty() {
+                        format!("{model} (requested only)")
+                    } else if reported == model {
+                        model.to_owned()
+                    } else {
+                        format!("{reported} (asked for {model})")
+                    };
                     ui.small(format!(
-                        "{}   ·   {}   ·   {} input bytes   ·   {} ms",
-                        field(r, "reason"),
-                        if field(&r["reply"], "reported_model").is_empty() {
-                            format!("{model} (requested only)")
-                        } else {
-                            format!(
-                                "{} (reported) • {model} requested",
-                                field(&r["reply"], "reported_model")
-                            )
-                        },
-                        r["bytes"],
-                        r["reply"]["ms"]
+                        "{}, {model}, {}, {} read",
+                        super::dashboard::sentence(field(r, "reason")),
+                        design::duration(r["reply"]["ms"].as_u64().unwrap_or_default()),
+                        design::amount(r["bytes"].as_u64().unwrap_or_default()),
                     ));
                     let tools = items(&r["reply"], "tools")
                         .iter()
                         .filter_map(V::as_str)
                         .collect::<Vec<_>>();
                     if !tools.is_empty() {
-                        ui.small(format!("Tool activity • {}", tools.join(", ")));
+                        ui.small(format!("Tools: {}", tools.join(", ")));
                     }
                     for skill in items(r, "skills") {
                         ui.small(format!(
@@ -932,11 +946,11 @@ impl Studio {
                         ))
                         .on_hover_text(field(skill, "sha256"));
                     }
-                    ui.collapsing("Provider usage", |ui| {
-                        ui.monospace(r["reply"]["usage"].to_string());
-                        ui.small(format!("Pinned entries   {}", r["context_ids"]));
-                    });
                     ui.push_id(r["id"].as_i64(), |ui| {
+                        ui.collapsing("Provider usage", |ui| {
+                            ui.monospace(r["reply"]["usage"].to_string());
+                            ui.small(format!("Pinned entries   {}", r["context_ids"]));
+                        });
                         ui.collapsing(
                             if report["more"] == true {
                                 "Reply preview"
@@ -948,6 +962,15 @@ impl Studio {
                         if r["attempt"].is_number() && ui.link("Full turn and evidence").clicked() {
                             inspect = Some(r["attempt"].clone());
                         }
+                    });
+                });
+            }
+            if !any {
+                card(ui, p, |ui| {
+                    ui.label(if q.is_empty() {
+                        "No turns recorded yet. Each finished turn is kept here with its reply and what it used."
+                    } else {
+                        "No turn matches."
                     });
                 });
             }
@@ -992,6 +1015,7 @@ impl Studio {
         let mut pin = None;
         let mut resolve = None;
         let mut proposal = None;
+        let mut any = false;
         for r in items(&self.admin.value, "records") {
             let k = field(r, "kind");
             if k != kind
@@ -1009,6 +1033,7 @@ impl Studio {
             {
                 continue;
             }
+            any = true;
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
@@ -1079,11 +1104,23 @@ impl Studio {
                             self.desk.saved("resolve");
                         }
                     } else if self.desk.resolution.is_none()
-                        && ui.small_button("Close with a reason").clicked()
+                        && ui.button("Close with a reason").clicked()
                     {
                         self.desk.resolution = Some(id);
                     }
                 }
+            });
+        }
+        if !any {
+            card(ui, p, |ui| {
+                ui.label(
+                    [
+                        "No decisions recorded yet.",
+                        "Nothing to remember yet.",
+                        "The specification is empty.",
+                        "No requests from the team.",
+                    ][index],
+                );
             });
         }
         if let Some((op, agent, body)) = proposal {

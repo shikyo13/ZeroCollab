@@ -404,6 +404,21 @@ fn turned(at: Pos2, half: Vec2, (round, tilt): (f32, f32)) -> Vec<Pos2> {
     }
     points
 }
+/// A hand-inked box, with a red tick that runs over its edge when on.
+pub fn tick_box(g: &Painter, r: Rect, on: bool, hot: bool, p: Paint) {
+    let c = Palette::new(p.look);
+    let ground = if hot {
+        design::alpha(c.yellow, 110)
+    } else {
+        C::TRANSPARENT
+    };
+    g.rect(r, 0., ground, (LINE_INK, c.ink), StrokeKind::Inside);
+    if on {
+        let at = |x: f32, y: f32| r.min + vec2(x, y) * r.size();
+        let stroke = vec![at(0.12, 0.42), at(0.44, 0.9), at(1.12, -0.04)];
+        g.add(Shape::line(stroke, Stroke::new(4.5_f32, c.red)));
+    }
+}
 /// The rest of `ui` inside a framed panel.
 pub fn inset(ui: &mut Ui, p: &Palette) -> Ui {
     /// Room between the frame and its contents.

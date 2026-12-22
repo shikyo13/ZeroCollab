@@ -764,6 +764,60 @@ pub fn module(ui: &mut Ui, p: Paint) -> Ui {
 pub fn toggle(on: bool, label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
     egui::Button::new(label.into()).selected(on)
 }
+/// One of a row of keys that chooses `value`.
+pub fn pick<T: PartialEq>(
+    ui: &mut Ui,
+    chosen: &mut T,
+    value: T,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let mut res = ui.add(toggle(*chosen == value, label));
+    if res.clicked() && *chosen != value {
+        *chosen = value;
+        res.mark_changed();
+    }
+    res
+}
+/// A choice that is on or off, with its name beside it: an inked box in the
+/// comic, a lever on the console.
+pub fn tick(ui: &mut Ui, p: Paint, on: &mut bool, name: impl Into<String>) -> egui::Response {
+    /// Room between the box or lever and its name.
+    const GAP: f32 = 10.;
+    let name = name.into();
+    let (size, font) = match p.look.style {
+        super::Style::Comic => (vec2(28., 28.), super::comic::hand(17.5)),
+        super::Style::Console => (vec2(18., 30.), egui::TextStyle::Body.resolve(ui.style())),
+    };
+    let room = ui.max_rect().width() - size.x - GAP - 4.;
+    let c = ui.visuals().text_color();
+    let words = ui.painter().layout(name.clone(), font, c, room.max(40.));
+    let whole = vec2(
+        size.x + GAP + words.size().x + 4.,
+        words.size().y.max(size.y) + 4.,
+    );
+    let (r, mut res) = ui.allocate_exact_size(whole, Sense::click());
+    if res.clicked() {
+        *on = !*on;
+        res.mark_changed();
+    }
+    let (kind, free) = (egui::WidgetType::Checkbox, ui.is_enabled());
+    res.widget_info(|| egui::WidgetInfo::selected(kind, free, *on, &name));
+    let spot = Rect::from_center_size(pos2(r.left() + size.x / 2. + 1., r.center().y), size);
+    let g = ui.painter();
+    match p.look.style {
+        super::Style::Comic => super::comic::tick_box(g, spot, *on, res.hovered(), p),
+        super::Style::Console => {
+            let up = ui.ctx().animate_bool_with_time(res.id, *on, 0.15);
+            super::console::lever(g, spot.center(), size.y, up, p);
+        }
+    }
+    let at = pos2(spot.right() + GAP, r.center().y - words.size().y / 2.);
+    g.galley(at, words, c);
+    if res.has_focus() {
+        g.rect_stroke(r.expand(2.), 3., (2., p.focus), StrokeKind::Outside);
+    }
+    res
+}
 /// A text field as wide as its place, with room for the edge the look draws
 /// around it.
 pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {
@@ -871,12 +925,22 @@ pub fn portrait(g: &Painter, tex: Option<Tiles>, at: Pos2, size: f32, who: usize
     }
 }
 pub fn duration(ms: u64) -> String {
-    if ms >= 60000 {
+    if ms >= 3_600_000 {
+        format!("{}h {:02}m", ms / 3_600_000, ms / 60000 % 60)
+    } else if ms >= 60000 {
         format!("{}m {:02}s", ms / 60000, ms / 1000 % 60)
     } else if ms >= 1000 {
         format!("{:.1}s", ms as f32 / 1000.)
     } else {
         format!("{ms} ms")
+    }
+}
+/// An amount of data in the unit people read it in.
+pub fn amount(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} bytes"),
+        1000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }
 #[cfg(test)]

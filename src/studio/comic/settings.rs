@@ -56,15 +56,8 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
             2 => alerts(ui, prefs, free, p, &c),
             3 => files(ui, prefs, free, p, &c),
             4 => page(ui, prefs, &c),
-            _ => tick(
-                ui,
-                prefs.motion,
-                "Animated crew and page turns",
-                true,
-                p,
-                &c,
-            )
-            .then_some(Set::Motion(!prefs.motion)),
+            _ => tick(ui, prefs.motion, "Animated crew and page turns", true, p)
+                .then_some(Set::Motion(!prefs.motion)),
         };
         set = answer.or(set);
     }
@@ -112,7 +105,7 @@ fn routine(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint, c: &Palette) -> Opt
     let mut set = None;
     let on = prefs.check_ins == Some(true);
     let name = format!("Automatic check-ins: {}", prefs.rhythm().to_lowercase());
-    if tick(ui, on, &name, free && prefs.check_ins.is_some(), p, c) {
+    if tick(ui, on, &name, free && prefs.check_ins.is_some(), p) {
         set = Some(Set::CheckIns(!on));
     }
     if tick(
@@ -121,7 +114,6 @@ fn routine(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint, c: &Palette) -> Opt
         "Start ready tasks by themselves",
         free,
         p,
-        c,
     ) {
         set = Some(Set::ReadyTasks(!prefs.ready_tasks));
     }
@@ -183,45 +175,11 @@ fn page(ui: &mut Ui, prefs: &Prefs, c: &Palette) -> Option<Set> {
     set
 }
 
-/// A hand-inked box with a red tick that runs over its edge. Returns whether
-/// it was pressed.
-fn tick(ui: &mut Ui, on: bool, name: &str, free: bool, p: Paint, c: &Palette) -> bool {
-    const BOX: f32 = 28.;
-    let mut job = LayoutJob::simple(
-        name.into(),
-        hand(17.5),
-        p.ink,
-        ui.available_width() - BOX - 10.,
-    );
-    job.wrap.max_rows = 2;
-    let words = ui.painter().layout_job(job);
-    let r = design::block(ui, words.size().y.max(BOX + 4.));
-    let res = ui.interact(r, ui.id().with(("tick", name)), Sense::click());
-    let kind = egui::WidgetType::Checkbox;
-    res.widget_info(|| egui::WidgetInfo::selected(kind, free, on, name));
-    let mut g = ui.painter().clone();
-    if !free {
-        g.multiply_opacity(DISABLED);
-    }
-    let b = Rect::from_center_size(
-        pos2(r.left() + BOX / 2. + 1., r.center().y),
-        Vec2::splat(BOX),
-    );
-    let ground = if res.hovered() && free {
-        alpha(c.yellow, 110)
-    } else {
-        C::TRANSPARENT
-    };
-    g.rect(b, 0., ground, (LINE_INK, c.ink), StrokeKind::Inside);
-    if on {
-        let at = |x: f32, y: f32| b.min + vec2(x, y) * BOX;
-        let stroke = vec![at(0.12, 0.42), at(0.44, 0.9), at(1.12, -0.04)];
-        g.add(Shape::line(stroke, Stroke::new(4.5_f32, c.red)));
-    }
-    let at = pos2(b.right() + 10., r.center().y - words.size().y / 2.);
-    g.galley(at, words, p.ink);
-    focus(ui, &res, r, c);
-    res.clicked() && free
+/// A tick box. Returns whether it was pressed.
+fn tick(ui: &mut Ui, on: bool, name: &str, free: bool, p: Paint) -> bool {
+    let mut now = on;
+    ui.add_enabled_ui(free, |ui| design::tick(ui, p, &mut now, name));
+    now != on
 }
 /// Words in boxes, the chosen one printed in reverse. Returns the one pressed.
 fn chip_row(ui: &mut Ui, options: &[(&str, bool)], free: bool, c: &Palette) -> Option<usize> {

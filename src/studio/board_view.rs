@@ -20,6 +20,7 @@ fn split(line: &str) -> Vec<&str> {
 /// the draft's comma-separated id list in step with the ticks.
 fn prerequisites(
     ui: &mut egui::Ui,
+    p: Paint,
     depends: &mut String,
     all: &std::collections::HashMap<String, std::sync::Arc<Card>>,
     own: Option<&str>,
@@ -71,8 +72,7 @@ fn prerequisites(
                 let mut on = chosen.contains(id);
                 let state = TITLES.get(*lane).copied().unwrap_or("Not on this board");
                 let name = if title.is_empty() { id.as_str() } else { title.as_str() };
-                if ui
-                    .checkbox(&mut on, format!("{name}  ·  {state}"))
+                if design::tick(ui, p, &mut on, format!("{name}  ·  {state}"))
                     .on_hover_text(id.as_str())
                     .changed()
                 {
@@ -918,7 +918,7 @@ impl Studio {
             if edit.changed() {
                 self.board.set_filter(&self.filter);
             }
-            if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
+            if !self.filter.is_empty() && ui.button("Clear").clicked() {
                 self.filter.clear();
                 self.board.set_filter("");
             }
@@ -997,7 +997,7 @@ impl Studio {
         }
         self.run_banner(ui, p);
         if self.list {
-            self.views.controls(ui, &self.board, &self.filter);
+            self.views.controls(ui, &self.board, &self.filter, p);
         }
         let mut clicked = None;
         let mut dropped = None;
@@ -1443,7 +1443,7 @@ impl Studio {
                 ui.colored_label(p.stages[c.lane],TITLES[c.lane]);
                 ui.label(if c.owner().is_empty(){"Unassigned"}else{c.owner()});
                 ui.label(T::new(format!("P{}",c.priority)).monospace().color(p.quiet));
-                if self.native && t["job"].is_null() && t["edit"].is_null() && matches!(c.lane,0|1|2) && c.owner()!="team" && self.note.is_empty() && ui.small_button("Edit").clicked(){
+                if self.native && t["job"].is_null() && t["edit"].is_null() && matches!(c.lane,0|1|2) && c.owner()!="team" && self.note.is_empty() && ui.button("Edit").clicked(){
                     let joined=|k:&str|items(t,k).iter().filter_map(V::as_str).collect::<Vec<_>>().join(", ");
                     self.draft=Draft{
                         editing:Some(t.clone()),title:field(t,"title").to_owned(),details:field(t,"details").to_owned(),
@@ -1505,7 +1505,7 @@ egui::CollapsingHeader::new(if active_team{"Team run"}else{"Team options"}).defa
                                 ui.label("Pairing code, valid for 5 minutes");
                                 ui.horizontal(|ui|{
                                     ui.monospace(key);
-                                    if ui.small_button("Copy code").clicked(){ui.ctx().copy_text(key.into());}
+                                    if ui.button("Copy code").clicked(){ui.ctx().copy_text(key.into());}
                                 });
                                 ui.collapsing("How to pair",|ui|{
                                     ui.small("On the signed-in Hyper-V host, open the ZeroCollab installation folder and run the pairing script with a PowerShell Direct session to this VM, then enter the code.");
@@ -1610,7 +1610,7 @@ ui.label("Paired Rust lab");
                 let note=!self.note.trim().is_empty();
 
                 ui.horizontal_wrapped(|ui|{
-                    if note&&ui.small_button("Discard note").clicked(){self.note.clear();return;}
+                    if note&&ui.button("Discard note").clicked(){self.note.clear();return;}
                     if self.native && t["job"].is_object() && text_button(ui,"Steer",true,p,active&&note){
                         self.control("steer_task","",json!({"task_id":c.id(),"text":self.note}));return;
                     }
@@ -1733,7 +1733,7 @@ ui.horizontal_wrapped(|ui|{
                     if self.native{line(ui,"Areas",&mut self.draft.area,"Research, UX, Runtime");}
                     line(ui,"Reserved paths",&mut self.draft.paths,"Comma-separated, relative to the project");
                     let own=self.draft.editing.as_ref().map(|t|field(t,"id").to_owned());
-                    prerequisites(ui,&mut self.draft.depends,&self.board.all,own.as_deref());
+                    prerequisites(ui,p,&mut self.draft.depends,&self.board.all,own.as_deref());
                 });
             });
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}

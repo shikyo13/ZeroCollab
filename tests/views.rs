@@ -614,7 +614,23 @@ fn past_and_settings(name: &str, look: Appearance) {
     app.set_appearance(look);
     app.runtime["limits"]["parallel_agents"] = json!(3);
     app.apply_preview(json!({"type":"management","data":{
-        "audit":{"project_id":"lab","enabled":true,"config":{"interval_minutes":30}}}}));
+        "audit":{"project_id":"lab","enabled":true,"config":{"interval_minutes":30}},
+        "usage":[
+            {"actor":"codex","turns":42,"ms":7_560_000,"bytes":812_400,"reported":42},
+            {"actor":"gemini","turns":31,"ms":4_030_000,"bytes":402_100,"reported":30},
+            {"actor":"opus","turns":18,"ms":5_220_000,"bytes":655_800,"reported":18}],
+        "projects":[{"id":"lab","name":"Studio trials"},{"id":"site","name":"Website"}],
+        "receipts":[
+            {"id":91,"attempt":91,"task":"0000001d","actor":"codex","phase":"work","reason":"assigned","bytes":18_240,
+                "reply":{"model":"gpt-6.3-astra","reported_model":"gpt-6.3-astra","ms":180_400,"tools":["Read","Bash"],
+                    "report":{"decision":"deliver","to":"opus","text":"The cold trace is ready. A second pass reads the same records."}}},
+            {"id":90,"attempt":90,"question":"Which layout reads fewer records?","actor":"opus","phase":"chat","reason":"question","bytes":4_120,
+                "reply":{"model":"claude-opus-5-5","ms":21_300,"report":{"decision":"answer","text":"The compact one, by 31%."}}}],
+        "records":[
+            {"id":1,"kind":"decision","state":"saved","pinned":1,"revision":"r71","text":"Compare layouts on forty paired runs, never on one."},
+            {"id":2,"kind":"memory","state":"saved","pinned":0,"revision":"r64","text":"The corpus must carry a licence on file."},
+            {"id":3,"kind":"spec","state":"saved","pinned":1,"revision":"r12","text":"Both arms of a trial get the same budget."},
+            {"id":4,"kind":"request","state":"open","to":"user","revision":"r75","text":"May the trial use the second corpus?"}]}}));
     let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
     h.state_mut().detach();
     let shot = |h: &mut Harness<'_, Studio>, state: &str| {

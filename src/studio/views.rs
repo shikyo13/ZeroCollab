@@ -157,11 +157,11 @@ impl Views {
             });
         }
     }
-    pub fn controls(&mut self, ui: &mut Ui, b: &Board, filter: &str) {
+    pub fn controls(&mut self, ui: &mut Ui, b: &Board, filter: &str, p: Paint) {
         let mut repaint = self.collect(b, filter);
         ui.horizontal_wrapped(|ui| {
             for (n, k) in ["Status", "Activity", "Owner", "Tag"].iter().enumerate() {
-                repaint |= ui.selectable_value(&mut self.group, n, *k).changed();
+                repaint |= design::pick(ui, &mut self.group, n, *k).changed();
             }
             ui.separator();
             let sorts = ["Priority", "Recent", "Oldest", "Title"];
@@ -173,7 +173,7 @@ impl Views {
                     }
                 });
             repaint |= self.pickers(ui);
-            repaint |= ui.checkbox(&mut self.show_done, "Include done").changed();
+            repaint |= design::tick(ui, p, &mut self.show_done, "Include done").changed();
         });
         if repaint {
             self.rebuild(b);

@@ -384,7 +384,7 @@ impl Studio {
                 (5, "Handoffs"),
             ] {
                 let color = if self.tab == i { p.accent() } else { p.ink };
-                ui.selectable_value(&mut self.tab, i, title(name, 15.).color(color));
+                design::pick(ui, &mut self.tab, i, title(name, 15.).color(color));
             }
         });
         ui.add_space(6.);

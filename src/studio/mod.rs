@@ -1108,7 +1108,7 @@ impl Studio {
             Page::Overview => self.native,
             Page::Board => self.selected.is_empty(),
             Page::Crew | Page::Files => true,
-            Page::Rooms => self.hosted && self.on_desk(),
+            Page::Rooms => self.hosted && self.native,
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
                 self.hosted
@@ -1317,7 +1317,7 @@ impl Studio {
             egui::TopBottomPanel::bottom("receipt").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.colored_label(p.focus, &self.receipt);
-                    if ui.small_button("Dismiss").clicked() {
+                    if ui.button("Dismiss").clicked() {
                         self.receipt.clear();
                     }
                 });
@@ -1328,7 +1328,7 @@ impl Studio {
                 .frame(Frame::new().fill(p.rail).inner_margin(10))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui.button("Dismiss").clicked() {
                             self.error.clear();
                         }
                         ui.colored_label(p.stages[2], &self.error);

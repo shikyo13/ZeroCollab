@@ -260,7 +260,7 @@ impl Studio {
                 let can_share = a["kind"] == "text";
                 ui.add_enabled_ui(!self.pending, |ui| {
                     if can_share {
-                        ui.checkbox(&mut self.resources.share, "Include text in question");
+                        design::tick(ui, p, &mut self.resources.share, "Include text in question");
                     }
                     if !self.resources.share {
                         ui.small("Local only");
@@ -295,10 +295,10 @@ impl Studio {
         egui::Window::new("Project resources").id(egui::Id::new("resources")).default_width(640.).open(&mut open)
         .max_width((ctx.content_rect().width()-50.).clamp(320.,920.)).show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
-                ui.selectable_value(&mut self.resources.tab,0,"Shared files");
-                if !self.resources.viewer.is_null(){ui.selectable_value(&mut self.resources.tab,1,"Annotate");}
-                ui.selectable_value(&mut self.resources.tab,3,"Shared browser");
-                ui.selectable_value(&mut self.resources.tab,2,"Private window");
+                design::pick(ui, &mut self.resources.tab,0,"Shared files");
+                if !self.resources.viewer.is_null(){design::pick(ui, &mut self.resources.tab,1,"Annotate");}
+                design::pick(ui, &mut self.resources.tab,3,"Shared browser");
+                design::pick(ui, &mut self.resources.tab,2,"Private window");
             });
             ui.separator();
             ScrollArea::vertical().id_salt("resource-sheet").max_height(ctx.content_rect().height()*0.70).show(ui,|ui|{
@@ -483,8 +483,7 @@ impl Studio {
             }
             ui.horizontal_wrapped(|ui| {
                 let mut on = self.settings["alerts"] != false;
-                if ui
-                    .checkbox(&mut on, "Flash taskbar for new reviews or stopped jobs")
+                if design::tick(ui, p, &mut on, "Flash taskbar for new reviews or stopped jobs")
                     .changed()
                 {
                     self.control("notifications", "", json!({"enabled":on}));
@@ -510,7 +509,7 @@ impl Studio {
                     if ui
                         .add_enabled(
                             self.runtime["paused"] == true,
-                            Button::selectable(current == mode, label),
+                            design::toggle(current == mode, label),
                         )
                         .clicked()
                         && current != mode

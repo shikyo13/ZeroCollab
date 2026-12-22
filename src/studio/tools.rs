@@ -526,14 +526,14 @@ impl Studio {
                                     .and_then(|v| v.to_str())
                                     .unwrap_or("plugin");
                                 if ui
-                                    .small_button(format!("Load {name}"))
+                                    .button(format!("Load {name}"))
                                     .on_hover_text(format!("{}\n{}\n{}", s.path, s.flags, s.hash))
                                     .clicked()
                                 {
                                     choice = Some(s.clone());
                                 }
                                 if ui
-                                    .small_button("Forget")
+                                    .button("Forget")
                                     .on_hover_text("Remove this saved launch only")
                                     .clicked()
                                 {
@@ -604,7 +604,7 @@ impl Studio {
                             t.expected.get(..12).unwrap_or_default()
                         ))
                         .on_hover_text(&t.expected);
-                        if ui.small_button("Review as new").clicked() {
+                        if ui.button("Review as new").clicked() {
                             t.expected.clear();
                         }
                     });
@@ -660,7 +660,7 @@ impl Studio {
                         if n==PER_PAGE {more=true;break}
                         let name = field(item, "name");
                         if ui
-                            .selectable_label(name == t.selected, name)
+                            .add(design::toggle(name == t.selected, name))
                             .on_hover_ui(|ui|{ui.label(field(item,"description"));})
                             .clicked()
                         {

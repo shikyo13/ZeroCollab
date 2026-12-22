@@ -518,7 +518,7 @@ impl Studio {
                 if search.changed() {
                     self.chat_filter = self.chat_query.trim().to_lowercase();
                 }
-                if ui.small_button("Clear").clicked()
+                if ui.button("Clear").clicked()
                     || search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     self.chat_query.clear();
@@ -576,11 +576,11 @@ impl Studio {
                 }
             }
             if self.desk.route == DECISION {
-                ui.checkbox(&mut self.desk.manual_rounds, "Pause between rounds");
+                design::tick(ui, p, &mut self.desk.manual_rounds, "Pause between rounds");
             }
             if let Some(n) = self.desk.quote {
                 ui.colored_label(p.high(), format!("Context  #{n}"));
-                if ui.small_button("Remove quote").clicked() {
+                if ui.button("Remove quote").clicked() {
                     self.desk.quote = None;
                 }
             }

@@ -110,6 +110,22 @@ pub(super) fn card(ui: &mut Ui, p: Paint, draw: impl FnOnce(&mut Ui)) {
         });
     ui.add_space(8.);
 }
+/// Two parts of a page: side by side where both have room, otherwise one
+/// under the other.
+fn pair(ui: &mut Ui, mut draw: impl FnMut(&mut Ui, usize)) {
+    /// Least width of a page with two columns.
+    const WIDE: f32 = 900.;
+    if ui.available_width() < WIDE {
+        draw(ui, 0);
+        draw(ui, 1);
+        return;
+    }
+    ui.columns(2, |columns| {
+        for (i, ui) in columns.iter_mut().enumerate() {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| draw(ui, i));
+        }
+    });
+}
 fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
     ui.vertical(|ui| {
         ui.small(label);
@@ -217,7 +233,7 @@ impl Studio {
             ScrollArea::vertical().show(ui, |ui| self.room_entry(ui, p));
             return;
         }
-        if self.on_desk() && !p.comic() {
+        if self.native && !p.comic() {
             boxed(p, 12).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 self.section_keys(ui);
@@ -232,23 +248,19 @@ impl Studio {
             self.section_keys(ui);
             ui.add_space(8.);
         }
-        if self.on_desk() {
-            ScrollArea::vertical()
-                .id_salt(("desk", self.admin.tab))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.admin.tab == Tab::Timeline as u8 {
-                        self.past_events(ui, p);
-                    } else {
-                        self.preferences(ui, p);
-                    }
-                });
-            return;
-        }
         ScrollArea::vertical()
             .id_salt(("room", self.admin.tab))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // These two work without the room as far as they can.
+                if self.native && self.admin.tab == Tab::Timeline as u8 {
+                    self.past_events(ui, p);
+                    return;
+                }
+                if self.native && self.admin.tab == Tab::General as u8 {
+                    self.preferences(ui, p);
+                    return;
+                }
                 ui.add_enabled_ui(self.available(), |ui| match self.admin.tab {
                     0 => self.manager_panel(ui, p),
                     1 => self.goals_panel(ui, p),
@@ -263,10 +275,6 @@ impl Studio {
                     _ => self.tools_panel(ui, p),
                 });
             });
-    }
-    /// Whether the open page is drawn as panels or modules of its own.
-    pub(super) fn on_desk(&self) -> bool {
-        self.native && [Tab::General, Tab::Timeline].iter().any(|t| *t as u8 == self.admin.tab)
     }
     /// The pages of History or Settings, whichever is open.
     fn section_keys(&mut self, ui: &mut Ui) {
@@ -290,15 +298,10 @@ impl Studio {
         });
     }
     fn manager_panel(&mut self, ui: &mut Ui, p: Paint) {
-        let mut wake = self.runtime["limits"]["ready_task_wakes"] == 1;
-        if ui
-            .checkbox(&mut wake, "Start ready tasks automatically")
-            .changed()
-        {
-            self.control("limits", "", json!({"ready_task_wakes":u8::from(wake)}));
-        }
         if self.admin.value.is_null() {
-            ui.small("Waiting for the room’s manager settings");
+            card(ui, p, |ui| {
+                ui.label("Waiting for the room’s manager settings");
+            });
             return;
         }
         card(ui, p, |ui| {
@@ -340,7 +343,7 @@ impl Studio {
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.admin.checks, "Automatic check-ins");
+                design::tick(ui, p, &mut self.admin.checks, "Automatic check-ins");
                 ui.add_enabled(
                     self.admin.checks,
                     egui::DragValue::new(&mut self.admin.every)
@@ -365,10 +368,75 @@ impl Studio {
             if let Some(reason) = self.admin.value["audit"]["disabled_reason"].as_str() {
                 ui.small(reason);
             }
+            ui.separator();
+            let mut wake = self.runtime["limits"]["ready_task_wakes"] == 1;
+            if design::tick(ui, p, &mut wake, "Start ready tasks automatically")
+                .changed()
+            {
+                self.control("limits", "", json!({"ready_task_wakes":u8::from(wake)}));
+            }
         });
     }
     fn projects_panel(&mut self, ui: &mut Ui, p: Paint) {
         if self.native {
+            pair(ui, |ui, i| match i {
+                0 => self.current_project(ui, p),
+                _ => {
+                    self.new_project(ui, p);
+                    self.import_project(ui, p);
+                }
+            });
+        } else {
+            self.new_project(ui, p);
+        }
+        let stopped = self.runtime["paused"] == true;
+        let mut toggle = None;
+        let mut target = None;
+        let can = (self.native || stopped) && !self.dirty();
+        for row in items(&self.admin.value, "projects")
+            .iter()
+            .filter(|q| self.native || q["archived"] != true)
+        {
+            let name = field(row, "name");
+            let id = field(row, "id");
+            card(ui, p, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(title(name, 16.));
+                    if id == self.board.project {
+                        ui.colored_label(p.high(), "Active project");
+                    } else if row["archived"] == true {
+                        ui.small("Archived");
+                        if ui.button("Restore project").clicked() {
+                            toggle = Some(id.to_owned());
+                        }
+                    } else if ui
+                        .add_enabled(can, Button::new(format!("Open {name}")))
+                        .on_disabled_hover_text("Save or clear drafts first.")
+                        .clicked()
+                    {
+                        target = Some(id.to_owned());
+                    }
+                    if self.native
+                        && id != self.board.project
+                        && row["archived"] != true
+                        && ui.button("Archive project").clicked()
+                    {
+                        toggle = Some(id.to_owned());
+                    }
+                });
+                if !field(row, "path").is_empty() {
+                    ui.small(field(row, "path"));
+                }
+            });
+        }
+        if let Some(id) = toggle {
+            self.control("project_archive", "", json!({"id":id}));
+        }
+        if let Some(id) = target {
+            self.control("project_switch", "", json!({"id":id}));
+        }
+    }
+    fn current_project(&mut self, ui: &mut Ui, p: Paint) {
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(p.high(), "Current project");
@@ -436,7 +504,7 @@ impl Studio {
                 if linked {
                     let root = field(&self.settings, "repository").to_owned();
                     let mut separate = self.settings["worktree_root"] == root;
-                    if ui.checkbox(&mut separate,"Separate Git worktree per agent").on_hover_text("Starts at HEAD. Agents keep their own files and branches between turns.").changed(){
+                    if design::tick(ui, p, &mut separate,"Separate Git worktree per agent").on_hover_text("Starts at HEAD. Agents keep their own files and branches between turns.").changed(){
                         self.control("worktrees","",json!({"path":if separate{&root}else{""}}));
                     }
                 }
@@ -484,10 +552,11 @@ impl Studio {
                     self.page = Page::Files;
                 }
             });
-        }
+    }
+    fn new_project(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
             ui.label(title("New project", 18.));
-            ui.checkbox(&mut self.admin.include_roles, "Copy team role instructions");
+            design::tick(ui, p, &mut self.admin.include_roles, "Copy team role instructions");
             let cap = ui.label("Project name");
             ui.add(
                 TextEdit::singleline(&mut self.admin.project_name)
@@ -512,8 +581,10 @@ impl Studio {
                 self.admin.include_roles = false;
             }
         });
+    }
+    fn import_project(&mut self, ui: &mut Ui, p: Paint) {
         let stopped = self.runtime["paused"] == true;
-        if self.native {
+        card(ui, p, |ui| {
             ui.collapsing("Import project or chat", |ui| {
                 let label = ui.strong("Folder or file");
                 ui.add(
@@ -546,52 +617,7 @@ impl Studio {
                     self.desk.archive.clear();
                 }
             });
-        }
-        let mut toggle = None;
-        let mut target = None;
-        let can = (self.native || stopped) && !self.dirty();
-        for row in items(&self.admin.value, "projects")
-            .iter()
-            .filter(|q| self.native || q["archived"] != true)
-        {
-            let name = field(row, "name");
-            let id = field(row, "id");
-            card(ui, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(title(name, 16.));
-                    if id == self.board.project {
-                        ui.colored_label(p.high(), "Active project");
-                    } else if row["archived"] == true {
-                        ui.small("Archived");
-                        if ui.button("Restore project").clicked() {
-                            toggle = Some(id.to_owned());
-                        }
-                    } else if ui
-                        .add_enabled(can, Button::new(format!("Open {name}")))
-                        .on_disabled_hover_text("Save or clear drafts first.")
-                        .clicked()
-                    {
-                        target = Some(id.to_owned());
-                    }
-                    if self.native
-                        && id != self.board.project
-                        && row["archived"] != true
-                        && ui.button("Archive project").clicked()
-                    {
-                        toggle = Some(id.to_owned());
-                    }
-                });
-                if !field(row, "path").is_empty() {
-                    ui.small(field(row, "path"));
-                }
-            });
-        }
-        if let Some(id) = toggle {
-            self.control("project_archive", "", json!({"id":id}));
-        }
-        if let Some(id) = target {
-            self.control("project_switch", "", json!({"id":id}));
-        }
+        });
     }
     fn goals_panel(&mut self, ui: &mut Ui, p: Paint) {
         let goal = self.runtime["goal"].clone();
@@ -809,7 +835,7 @@ impl Studio {
                     ui.weak("Unlimited");
                 }
                 if in_folder {
-                    ui.checkbox(&mut self.admin.verify, "Peer review");
+                    design::tick(ui, p, &mut self.admin.verify, "Peer review");
                 }
             });
         }
@@ -901,7 +927,7 @@ impl Studio {
                     ] {
                         ui.horizontal(|ui| {
                             let mut on = draft[key].is_number();
-                            ui.checkbox(&mut on, label);
+                            design::tick(ui, p, &mut on, label);
                             if on {
                                 let mut n = draft[key].as_i64().unwrap_or(0);
                                 ui.add(egui::DragValue::new(&mut n).range(0..=i64::MAX));
@@ -929,29 +955,30 @@ impl Studio {
     }
     fn agents_panel(&mut self, ui: &mut Ui, p: Paint) {
         if self.native {
-            self.roster_form(ui, p);
+            card(ui, p, |ui| self.roster_form(ui, p));
         }
         if !self.native && ui.button("Refresh connections").clicked() {
             self.control("refresh_providers", "", json!({}));
         }
         let mut command = None;
-        for (k, v) in self.runtime["agents"]
+        let agents: Vec<_> = self.runtime["agents"]
             .as_object()
             .into_iter()
             .flatten()
             .filter(|(_, v)| v["archived"] != true)
-        {
+            .collect();
+        for beside in agents.chunks(2) {
+          pair(ui, |ui, i| if let Some(&(k, v)) = beside.get(i) {
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     handoff::emblem(ui, p, &self.crew, k, 56.);
                     ui.vertical(|ui| {
                         ui.label(title(format!("@{k}"), 17.).color(self.crew.look(k).hue(p.light)));
-                        ui.label(format!(
-                            "{}    /    {} queued",
-                            field(v, "state"),
-                            v["queued"]
-                        ));
+                        let queued = v["queued"].as_u64().unwrap_or_default();
+                        ui.label(format!("{}, {queued} queued", field(v, "state")));
                     });
+                });
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(format!("Choose @{k} as lead")).clicked() {
                         if self.admin.backup == *k {
                             self.admin.backup = self.admin.lead.clone();
@@ -963,7 +990,7 @@ impl Studio {
                     if self.native {
                         let assigned = self.runtime["release_manager"] == *k;
                         if ui
-                            .selectable_label(assigned, "Release manager")
+                            .add(toggle(assigned, "Release manager"))
                             .on_hover_text(if assigned {
                                 "Revoke permission to update ZeroCollab"
                             } else {
@@ -999,16 +1026,26 @@ impl Studio {
                     ));
                 } else {
                     let requested = field(selected, "effort");
-                    ui.label(format!("{}   ·   {}", field(selected, "model"),
-                        if requested.is_empty() { "CLI default" } else { requested }));
+                    let or = |s: &str, other: &str| {
+                        if s.trim().is_empty() { other } else { s }.to_owned()
+                    };
+                    let model = or(field(selected, "model"), "CLI default model");
+                    let effort = or(requested, "default");
+                    ui.label(format!("{model}, {effort} effort"));
                     let seen = &v["controls"]["reported"];
-                    let actual = |key: &str| seen[key].as_str().filter(|s| !s.trim().is_empty())
-                        .unwrap_or("Unverified");
-                    ui.small(format!("Last run   {}   ·   {}", actual("model"), actual("effort")));
+                    let (model, effort) = (field(seen, "model"), field(seen, "effort"));
+                    ui.small(if model.is_empty() && effort.is_empty() {
+                        "The last run did not report its model.".into()
+                    } else {
+                        let (m, e) = (or(model, "Unverified model"), or(effort, "unverified"));
+                        format!("Last run: {m}, {e} effort")
+                    });
                 }
                 ui.push_id(k, |ui| {
                     if self.native {
-                        ui.small(field(v, "role"));
+                        if !field(v, "role").is_empty() {
+                            ui.small(field(v, "role"));
+                        }
                         return;
                     }
                     ui.collapsing("Model and effort", |ui| {
@@ -1020,11 +1057,11 @@ impl Studio {
                                     .chain(items(choice, "efforts").iter().filter_map(V::as_str))
                                 {
                                     if ui
-                                        .selectable_label(
+                                        .add(toggle(
                                             selected["model"] == value
                                                 && field(selected, "effort") == effort,
                                             if effort.is_empty() { "Default" } else { effort },
-                                        )
+                                        ))
                                         .clicked()
                                     {
                                         command = Some((
@@ -1039,14 +1076,25 @@ impl Studio {
                     });
                 });
             });
+          });
         }
         if let Some((op, agent, body)) = command {
             self.control(op, &agent, body);
         }
     }
     fn limits_panel(&mut self, ui: &mut Ui, p: Paint) {
-        if self.native {
-            self.exception(ui, p, "");
+        if !self.native {
+            return self.project_limits(ui, p);
+        }
+        pair(ui, |ui, i| match i {
+            0 => self.project_limits(ui, p),
+            _ => {
+                self.recorded_usage(ui, p);
+                card(ui, p, |ui| self.exception(ui, p, ""));
+            }
+        });
+    }
+    fn recorded_usage(&self, ui: &mut Ui, p: Paint) {
             card(ui, p, |ui| {
                 ui.label(title("Recorded room usage", 19.));
 
@@ -1068,12 +1116,12 @@ impl Studio {
                         handoff::emblem(ui, p, &self.crew, actor, 34.);
                         ui.label(title(format!("@{actor}"), 15.).color(tint));
                         ui.label(format!(
-                            "{} turns   ·   {:.1}s   ·   {} bytes   ·   {} model IDs reported",
+                            "{} turns, {}, {} sent",
                             r["turns"],
-                            ms as f32 / 1000.,
-                            r["bytes"],
-                            r["reported"]
-                        ));
+                            duration(ms),
+                            amount(r["bytes"].as_u64().unwrap_or_default()),
+                        ))
+                        .on_hover_text(format!("{} turns reported their model", r["reported"]));
                     });
                     let lane = block(ui, 5.);
                     ui.painter().rect_filled(lane, 3., p.line);
@@ -1084,7 +1132,8 @@ impl Studio {
                     );
                 }
             });
-        }
+    }
+    fn project_limits(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
             ui.label(title("Project limits", 19.));
             ui.small("0 = unlimited");
@@ -1213,7 +1262,7 @@ impl Studio {
                 for (name, row) in roster {
                     if row["archived"] != true
                         && ui
-                            .selectable_label(self.new_owner == *name, format!("To @{name}"))
+                            .add(toggle(self.new_owner == *name, format!("To @{name}")))
                             .clicked()
                     {
                         if self.new_owner == *name {
@@ -1248,7 +1297,7 @@ impl Studio {
 
             if !owner.is_empty()&&!field(t,"next_action").is_empty(){
                 let armed=t["next_action_state"]=="ready";
-                if self.native && !armed {ui.horizontal_wrapped(|ui|{for (s,k) in [(0,"Now"),(30,"In 30s"),(120,"In 2m")]{ui.selectable_value(&mut self.desk.delay,s,k);}});}
+                if self.native && !armed {ui.horizontal_wrapped(|ui|{for (s,k) in [(0,"Now"),(30,"In 30s"),(120,"In 2m")]{pick(ui,&mut self.desk.delay,s,k);}});}
                 if ui.button(if armed{"Clear ready state"}else{"Mark next action ready"}).clicked(){
                     self.change(json!({"action":"update","task_id":id,"delay":self.desk.delay,"next_action_state":if armed{""}else{"ready"}}));
                 }

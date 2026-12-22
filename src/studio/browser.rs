@@ -109,7 +109,7 @@ impl Panel {
                     {
                         out.push(json!({"action":"select_page","page":page["id"]}));
                     }
-                    if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                    if ui.button("×").on_hover_text("Close tab").clicked() {
                         out.push(json!({"action":"close_page","page":page["id"]}));
                     }
                 }
