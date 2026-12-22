@@ -42,8 +42,8 @@ jobs:
         with:
           workspaces: . -> build/cargo
 
-      # One unoptimized build runs every test. The optimized build that ships
-      # is made with the installer.
+      # One lightly optimized build runs every test. The fully optimized build
+      # that ships is made with the installer.
       - name: Test ZeroCollab
         run: cargo test --locked --features preview
 
