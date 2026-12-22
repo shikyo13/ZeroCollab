@@ -50,7 +50,7 @@ jobs:
           # Test rooms save often, and this disk is faster than the system's.
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked --features preview
+        run: cargo test --locked --features preview --tests
 
       - name: Check the app without the test drawing
         run: cargo check --locked
