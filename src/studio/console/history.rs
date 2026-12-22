@@ -356,7 +356,11 @@ fn wheel(ui: &Ui, at: Pos2, size: f32, past: &Past, p: Paint) -> Option<Act> {
         let swept = (b - a + PI).rem_euclid(PI * 2.) - PI;
         travel += swept / NOTCH;
     } else if res.hovered() {
-        travel -= ui.input(|i| i.smooth_scroll_delta.y) / SCROLL;
+        // The page must not scroll as well.
+        let rolled = ui
+            .ctx()
+            .input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+        travel -= rolled / SCROLL;
     } else {
         travel = 0.;
     }

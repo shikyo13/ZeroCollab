@@ -143,7 +143,7 @@ const BLOCK: Vec2 = vec2(9., 16.);
 pub fn row(ui: &mut Ui, row: &Row, free: bool, p: Paint) -> bool {
     let c = Palette::new(p.look);
     let r = design::block(ui, ROW);
-    let res = hit(ui, r, &row.name, ("file-row", &row.name));
+    let res = hit(ui, r, &row.name, ("file-row", &row.key));
     let g = ui.painter();
     if row.chosen || res.hovered() && free {
         g.rect_filled(r, 0., if row.chosen { c.caption } else { p.layer() });

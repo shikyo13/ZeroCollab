@@ -198,7 +198,7 @@ impl Studio {
                 Button::new(T::new(name).font(plain_bold(16.)).color(ink)).frame(false)
             });
         });
-        let (done, total) = (self.board.lanes[4].len(), self.board.all.len());
+        let (done, total) = (self.board.lane(4).len(), self.board.all.len());
         let g = ui.painter();
         label(
             g,
@@ -217,7 +217,8 @@ impl Studio {
         const ROUND: f32 = 5.;
         g.rect_filled(r, ROUND, c.raised);
         let step = r.width() / total.max(1) as f32;
-        let mut owners: Vec<&str> = self.board.lanes[4].iter().map(|t| t.owner()).collect();
+        let done = self.board.lane(4);
+        let mut owners: Vec<&str> = done.iter().map(|t| t.owner()).collect();
         owners.sort_unstable();
         let last = owners.len().saturating_sub(1);
         for (i, owner) in owners.into_iter().enumerate() {

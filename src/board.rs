@@ -2,6 +2,7 @@
 //! Stage order and search text are derived once, outside the paint pass.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value as V;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -79,6 +80,7 @@ pub struct Board {
     pub stream: String,
     pub revision: i64,
     pub all: HashMap<String, Arc<Card>>,
+    /// The cards the Board shows: those that match its filter.
     pub lanes: [Vec<Arc<Card>>; 5],
     pub history: Vec<V>,
     pub paused: bool,
@@ -87,6 +89,20 @@ pub struct Board {
     filter: String,
 }
 impl Board {
+    /// Every card of a lane in the Board's order, whatever its filter hides.
+    pub fn lane(&self, lane: usize) -> Cow<'_, [Arc<Card>]> {
+        if self.filter.is_empty() {
+            return Cow::Borrowed(&self.lanes[lane]);
+        }
+        let mut cards: Vec<_> = self
+            .all
+            .values()
+            .filter(|c| c.lane == lane)
+            .cloned()
+            .collect();
+        cards.sort_unstable_by(|a, b| a.order(b));
+        Cow::Owned(cards)
+    }
     pub fn set_filter(&mut self, value: &str) {
         let query = value.trim().to_lowercase();
         if query != self.filter {
@@ -259,6 +275,7 @@ mod tests {
         board.reset(json!({"stream_id":"s","project_id":"p","rev":4,"tasks":[{"id":"a","status":"open","title":"Théorie"},{"id":"b","status":"working"}]})).unwrap();
         let mut delta = json!({"stream_id":"s","project_id":"p","rev":5,"base":4,"remove":{"tasks":["b"]},"upsert":{"tasks":[{"id":"a","status":"review","title":"Théorie"}]}});
         board.set_filter("THÉ");
+        assert_eq!((board.lanes[1].len(), board.lane(1).len()), (0, 1));
         let mut corrupt = delta.clone();
         corrupt["upsert"]["tasks"]
             .as_array_mut()

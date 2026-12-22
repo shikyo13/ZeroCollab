@@ -77,6 +77,7 @@ impl Studio {
                     _ => "Queued",
                 };
                 let row = Row {
+                    key: format!("change {}", c.id()),
                     who: c.owner().into(),
                     look: self.crew.look(c.owner()),
                     path: path.into(),
@@ -102,7 +103,8 @@ impl Studio {
         /// working, in review, blocked, open.
         const ORDER: [usize; 4] = [1, 3, 2, 0];
         let mut files: BTreeMap<&str, Vec<&Card>> = BTreeMap::new();
-        for c in ORDER.iter().flat_map(|lane| &self.board.lanes[*lane]) {
+        let lanes = ORDER.map(|lane| self.board.lane(lane));
+        for c in lanes.iter().flat_map(|cards| cards.iter()) {
             for path in items(&c.data, "paths").iter().filter_map(V::as_str) {
                 files.entry(path).or_default().push(c);
             }
@@ -116,6 +118,7 @@ impl Studio {
                 n => format!(", and {} more", n - 1),
             };
             let row = Row {
+                key: format!("held {path}"),
                 who: first.owner().into(),
                 look: self.crew.look(first.owner()),
                 path: path.into(),
@@ -183,6 +186,7 @@ impl Studio {
                         let counts = self.files.counts.get(i).copied().unwrap_or_default();
                         let path = field(f, "path");
                         let row = Row {
+                            key: format!("version {i}"),
                             who: editor.into(),
                             look: self.crew.look(editor),
                             path: path.into(),

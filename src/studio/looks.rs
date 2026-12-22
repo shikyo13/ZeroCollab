@@ -226,6 +226,12 @@ pub fn theme(ctx: &egui::Context, p: Paint) {
     *ctx.plugin_or_default::<Skin>().lock() = Skin { hint, ..skin };
 }
 
+/// Redraws the widgets among `shapes` now, for a copy that is drawn as triangles
+/// and so passes the redrawing at the end of the frame by.
+pub fn dress(ctx: &egui::Context, shapes: &mut [egui::epaint::ClippedShape]) {
+    ctx.with_plugin(|skin: &mut Skin| skin.dress_all(shapes));
+}
+
 /// Smallest square treated as a check box rather than a field.
 const CHECK_BOX: f32 = 22.;
 /// Opacity of widgets that cannot be used.
@@ -347,6 +353,15 @@ impl Skin {
         ]
         .into_iter()
         .find_map(|(fill, press)| Some((press, faded(r.fill, fill)?)))
+    }
+    fn dress_all(&self, shapes: &mut [egui::epaint::ClippedShape]) {
+        let mut seen = Seen {
+            field: Rect::NOTHING,
+            bright: Rect::NOTHING,
+        };
+        for clipped in shapes {
+            self.dress(&mut clipped.shape, &mut seen);
+        }
     }
     /// Redraws `shape` if a widget drew it.
     fn dress(&self, shape: &mut Shape, seen: &mut Seen) {
@@ -475,13 +490,7 @@ impl egui::Plugin for Skin {
         "look"
     }
     fn output_hook(&mut self, output: &mut FullOutput) {
-        let mut seen = Seen {
-            field: Rect::NOTHING,
-            bright: Rect::NOTHING,
-        };
-        for clipped in &mut output.shapes {
-            self.dress(&mut clipped.shape, &mut seen);
-        }
+        self.dress_all(&mut output.shapes);
     }
 }
 

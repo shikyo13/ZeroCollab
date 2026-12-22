@@ -170,7 +170,7 @@ impl Studio {
         } else {
             String::new()
         };
-        let done = format!("{} of {}", self.board.lanes[4].len(), self.board.all.len());
+        let done = format!("{} of {}", self.board.lane(4).len(), self.board.all.len());
         let rows = [
             ("Goal", if goal.is_empty() { "None set" } else { &goal }),
             ("Tasks done", done.as_str()),
@@ -272,7 +272,7 @@ impl Studio {
             let at = pos2(glass.left() + 11. + cell * i as f32, glass.center().y);
             let name = format!("{name}: ");
             let end = lit(&g, at, Align2::LEFT_CENTER, &name, 10.8, DISPLAY_INK).right();
-            let n = self.board.lanes[i].len().to_string();
+            let n = self.board.lane(i).len().to_string();
             lit(&g, pos2(end, at.y), Align2::LEFT_CENTER, &n, 10.8, AMBER);
         }
         let n = self.review_count();

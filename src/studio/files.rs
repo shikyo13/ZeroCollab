@@ -115,6 +115,8 @@ pub struct Folder {
 }
 /// A line of a list: a changed file, or one that a task holds.
 pub struct Row {
+    /// Tells this line from others about the same file.
+    pub key: String,
     pub who: String,
     pub look: crew::Look,
     pub path: String,

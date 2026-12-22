@@ -901,6 +901,7 @@ impl Studio {
                     }
                     "undo_move" => self.receipt = "Undone".into(),
                     "skill" => self.desk.skill_source.clear(),
+                    "lead" | "limits" if self.admin.direct => {}
                     "lead" => self.admin.lead_dirty = false,
                     "project_add" => {
                         self.admin.project_name.clear();

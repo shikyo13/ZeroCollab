@@ -65,10 +65,9 @@ impl PageTurn {
             return;
         };
         let now = ctx.input(|i| i.time);
-        if let Some(old) = left
-            && !self.kept.is_empty()
-        {
-            self.turn = Some(Turn {
+        if let Some(old) = left {
+            // A page left without a press has no drawing to turn.
+            self.turn = (!self.kept.is_empty()).then(|| Turn {
                 leaves: strips(flat(ctx, std::mem::take(&mut self.kept), sheet), sheet),
                 comes: None,
                 back: place < old,
@@ -76,9 +75,9 @@ impl PageTurn {
                 since: now,
                 letters: letters(ctx),
             });
-        } else if self.turn.is_none() && ctx.input(|i| i.pointer.any_down()) {
+        } else if ctx.input(|i| i.pointer.any_down()) {
             self.kept = drawn(ctx, from);
-        } else if self.turn.is_none() {
+        } else {
             self.kept.clear();
         }
         let Some(turn) = &mut self.turn else { return };
@@ -121,13 +120,15 @@ impl Turn {
     }
 }
 
-/// Everything on the background since `from`.
+/// Everything on the background since `from`, as the look shows it.
 fn drawn(ctx: &Context, from: ShapeIdx) -> Vec<ClippedShape> {
-    ctx.graphics(|l| {
+    let mut shapes: Vec<_> = ctx.graphics(|l| {
         l.get(egui::LayerId::background())
             .map(|list| list.all_entries().skip(from.0).cloned().collect())
             .unwrap_or_default()
-    })
+    });
+    looks::dress(ctx, &mut shapes);
+    shapes
 }
 /// Cuts triangles that are wider than a strip, so they can bend.
 fn strips(page: Vec<Mesh>, sheet: Rect) -> Vec<Mesh> {

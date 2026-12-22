@@ -124,7 +124,7 @@ pub fn list(ui: &mut Ui, p: Paint, rows: impl FnOnce(&mut Ui)) {
 /// One line of the display that lists changed or held files.
 pub fn row(ui: &mut Ui, row: &Row, free: bool, p: Paint) -> bool {
     let r = design::block(ui, ROW);
-    let res = hit(ui, r, &row.name, ("file-row", &row.name));
+    let res = hit(ui, r, &row.name, ("file-row", &row.key));
     let g = ui.painter();
     if row.chosen || res.hovered() && free {
         g.rect_filled(

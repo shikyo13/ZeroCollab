@@ -181,6 +181,16 @@ const TIMES: f32 = 16.;
 const ROW: f32 = 11.;
 /// Distances between time marks, seconds.
 const TICKS: [f64; 9] = [15., 30., 60., 120., 300., 600., 1800., 3600., 14400.];
+/// A time on the axis: "45s", "1:30", "2m" or "1h 30".
+fn axis_time(s: u64) -> String {
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}:{s:02}"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m:02}"),
+    }
+}
 /// Each step of a turn as a mark in the row of its kind, along a time axis.
 /// Rows for kinds the turn has not used are left out when space is short.
 pub fn timeline(g: &Painter, r: Rect, pace: &Pace, look: &Chart) {
@@ -210,18 +220,11 @@ pub fn timeline(g: &Painter, r: Rect, pace: &Pace, look: &Chart) {
     while back <= length {
         let at = x(pace.to - back);
         g.vline(at, plot.y_range(), (1., look.grid));
-        let label = if back < 60. {
-            format!("{back}s")
-        } else if back < 3600. {
-            format!("{}m", back / 60.)
-        } else {
-            format!("{}h", back / 3600.)
-        };
         design::center(
             g,
             at.max(plot.left() + 10.),
             y,
-            label,
+            axis_time(back as u64),
             look.font.clone(),
             look.dim,
         );

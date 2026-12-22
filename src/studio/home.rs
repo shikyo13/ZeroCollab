@@ -213,12 +213,10 @@ impl Studio {
                 .iter()
                 .find(|j| j["task_id"] == id)
         };
-        let mut rows: Vec<(u8, Upcoming)> = self
-            .board
-            .lanes
+        let lanes = [0, 1, 2].map(|lane| self.board.lane(lane));
+        let mut rows: Vec<(u8, Upcoming)> = lanes
             .iter()
-            .take(3)
-            .flatten()
+            .flat_map(|cards| cards.iter())
             .filter_map(|card| {
                 let t = &card.data;
                 let job = job(card.id());

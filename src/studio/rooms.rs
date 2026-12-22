@@ -26,6 +26,8 @@ pub(super) struct RoomControls {
     pub repo: String,
 
     pub limit: Option<V>,
+    /// A switch outside the forms was pressed, so what they hold is not saved.
+    pub direct: bool,
 }
 /// A page of History or Settings.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,8 +188,28 @@ impl Studio {
         }
     }
     pub(super) fn control(&mut self, kind: &str, agent: &str, body: V) {
-        if self.hosted && self.available() {
+        if !self.hosted || self.preview || self.locked {
+            return;
+        }
+        if self.available() {
+            self.admin.direct = false;
             self.change(json!({"action":"control","op":kind,"body":body,"project":self.board.project,"agent":agent}));
+        } else if self.connected {
+            self.receipt = "The last change is still saving. Try again in a moment.".into();
+        } else {
+            self.error = "The room is not connected, so nothing changed.".into();
+        }
+    }
+    /// Saves one limit from a switch and keeps the unsaved form on Limits.
+    pub(super) fn set_limit(&mut self, key: &str, value: u64) {
+        let ready = self.available();
+        self.control("limits", "", json!({key: value}));
+        if !ready {
+            return;
+        }
+        self.admin.direct = true;
+        if let Some(draft) = &mut self.admin.limit {
+            draft[key] = json!(value);
         }
     }
     pub(super) fn saved_room(&mut self, ui: &mut Ui, p: Paint) {
@@ -393,7 +415,7 @@ impl Studio {
             ui.separator();
             let mut wake = self.runtime["limits"]["ready_task_wakes"] == 1;
             if design::tick(ui, p, &mut wake, "Start ready tasks automatically").changed() {
-                self.control("limits", "", json!({"ready_task_wakes":u8::from(wake)}));
+                self.set_limit("ready_task_wakes", wake.into());
             }
         });
     }

@@ -56,6 +56,7 @@ pub fn draw(
     let clock = ui.input(|i| i.time);
     let earlier = show.events.len().div_ceil(PER_PAGE);
     leaf.back = leaf.back.min(earlier);
+    leaf.from = leaf.from.min(earlier);
     let width = ui.available_width() - 6.;
     // Agents without work wait below the page once it is crowded.
     let (resting, active): (Vec<&Seat>, Vec<&Seat>) = show

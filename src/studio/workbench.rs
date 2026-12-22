@@ -68,6 +68,13 @@ impl Desk {
             .map(|n| n.to_string())
             .unwrap_or_default();
     }
+    /// Another provider starts with its own model, effort and sign-in.
+    pub fn switch(&mut self, engine: usize) {
+        self.engine = engine;
+        self.local_model.clear();
+        self.effort.clear();
+        self.env_account = false;
+    }
     /// The agent in the form, or nothing when one is being added.
     pub fn edited(&self) -> &str {
         &self.editing
@@ -396,9 +403,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             for (i, (_, name)) in team::ENGINES.into_iter().enumerate() {
                 if design::pick(ui, &mut self.desk.engine, i, name).changed() {
-                    self.desk.local_model.clear();
-                    self.desk.effort.clear();
-                    self.desk.env_account = false;
+                    self.desk.switch(i);
                 }
             }
         });

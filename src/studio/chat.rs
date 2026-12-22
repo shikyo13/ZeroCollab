@@ -12,6 +12,8 @@ use egui::{ScrollArea, TextEdit, vec2};
 /// Page width at which chats and teammates get a column of their own.
 const LISTED: f32 = 900.;
 const LIST: f32 = 246.;
+/// Why another chat cannot open while one is being written to or renamed.
+pub const SWITCH_LATER: &str = "Finish the current action before switching chats.";
 /// Height of a chat's key, and of a teammate's.
 const ROOM: f32 = 42.;
 const MATE: f32 = 46.;
@@ -253,7 +255,7 @@ impl Studio {
             } else {
                 console::chat::room(g, r, press, title, note, p);
             }
-            if res.clicked() && ready && !here {
+            if res.clicked() && !here {
                 chosen = Some(id.to_owned());
             }
         }
@@ -291,7 +293,11 @@ impl Studio {
             ui.memory_mut(|m| m.request_focus(editor));
         }
         if let Some(id) = chosen {
-            self.control("use_channel", "", json!({"name":id}));
+            if self.dictating() || self.desk.chat_editor != 0 {
+                self.error = SWITCH_LATER.into();
+            } else {
+                self.control("use_channel", "", json!({"name":id}));
+            }
         }
     }
     fn chat_editor_id(&self) -> egui::Id {

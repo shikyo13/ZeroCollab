@@ -18,7 +18,7 @@ const TALL: f32 = 380.;
 const SCREEN: f32 = 116.;
 const LOG_ROWS: usize = 9;
 const LOG_ROW: f32 = 21.;
-/// Height of the keys above the log.
+/// Height of one row of keys above the log.
 const LOG_KEYS: f32 = 44.;
 /// Size of an agent's face, and of the printed name beside it.
 const FACE: f32 = 42.;
@@ -65,13 +65,23 @@ pub fn draw(
         }
     }
     let rows = show.events.len().clamp(1, LOG_ROWS) as f32;
-    let r = rect(start.x, y, width, 70. + LOG_KEYS + rows * LOG_ROW);
+    // The keys take more rows in a narrow window. Their height is known once
+    // they are laid out, so a new one counts from the next pass on.
+    let id = ui.id().with("log-keys");
+    let tall = ui.data(|d| d.get_temp(id)).unwrap_or(LOG_KEYS);
+    let r = rect(start.x, y, width, 70. + tall + rows * LOG_ROW);
     module(ui.painter(), r, p);
     screws(ui.painter(), r, p);
     let inner = r.shrink2(vec2(PAD, 14.));
     heading(ui.painter(), inner, ["", "Exchange log", ""], None, p);
-    let keys = rect(inner.left(), inner.top() + 26., inner.width(), LOG_KEYS);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(keys), tools);
+    let keys = rect(inner.left(), inner.top() + 26., inner.width(), tall);
+    let laid = ui.scope_builder(egui::UiBuilder::new().max_rect(keys), tools);
+    let needs = laid.response.rect.height().max(LOG_KEYS);
+    if needs != tall {
+        ui.data_mut(|d| d.insert_temp(id, needs));
+        ui.ctx()
+            .request_discard("the keys above the log need other room");
+    }
     let glass = Rect::from_min_max(pos2(inner.left(), keys.bottom() + 4.), inner.max);
     display(ui.painter(), glass, p);
     let lines = glass.shrink2(vec2(10., 7.));

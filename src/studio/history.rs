@@ -156,7 +156,9 @@ impl Studio {
             // The newest approval comes first.
             approved.entry(e.task.as_str()).or_insert(e.time);
         }
-        let mut done: Vec<_> = self.board.lanes[4]
+        let mut done: Vec<_> = self
+            .board
+            .lane(4)
             .iter()
             .map(|c| Finish {
                 at: approved

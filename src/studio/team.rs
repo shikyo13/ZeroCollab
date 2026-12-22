@@ -173,21 +173,30 @@ impl Studio {
                 .collect(),
         })
     }
-    /// Saves an agent with another provider or effort. A new provider starts
-    /// with its own model, effort and sign-in.
-    fn configure(&mut self, name: &str, engine: Option<usize>, effort: Option<String>) {
+    /// Saves an agent with another effort.
+    fn set_effort(&mut self, name: &str, effort: &str) {
         let info = &self.runtime["agents"][name];
-        let key = engine.map_or(field(info, "engine"), |i| ENGINES[i].0);
-        let mut body = json!({"name":name,"text":field(info,"role"),"engine":key});
+        let body = json!({"name":name,"text":field(info,"role"),"engine":field(info,"engine"),
+            "port":info["port"],"model":field(info,"model"),"effort":effort,
+            "env_account":info["env_account"] == true});
+        self.control("edit_member", name, body);
+    }
+    /// Gives an agent another provider, which starts with its own model,
+    /// effort and sign-in. The form opens instead when the agent would lose a
+    /// choice made for it, or when the provider needs more than its name.
+    fn set_provider(&mut self, name: &str, engine: usize) {
+        let info = &self.runtime["agents"][name];
+        let key = ENGINES[engine].0;
         if key == field(info, "engine") {
-            body["port"] = info["port"].clone();
-            body["model"] = json!(field(info, "model"));
-            body["effort"] = json!(effort.unwrap_or_else(|| field(info, "effort").to_owned()));
-            body["env_account"] = json!(info["env_account"] == true);
-        } else {
-            body["model"] = json!("");
-            body["effort"] = json!("");
+            return;
         }
+        if engine == LOCAL || tailored(info) {
+            self.edit_member(name);
+            self.desk.switch(engine);
+            return;
+        }
+        let body =
+            json!({"name":name,"text":field(info,"role"),"engine":key,"model":"","effort":""});
         self.control("edit_member", name, body);
     }
     pub(super) fn team_page(&mut self, ui: &mut Ui, p: Paint) {
@@ -264,9 +273,9 @@ impl Studio {
         match act {
             Act::Turn if self.crew.selected == name => self.crew.selected.clear(),
             Act::Turn => self.crew.selected = name.to_owned(),
-            Act::Provider(LOCAL) | Act::Settings => self.edit_member(name),
-            Act::Provider(engine) => self.configure(name, Some(engine), None),
-            Act::Effort(level) => self.configure(name, None, Some(level)),
+            Act::Settings => self.edit_member(name),
+            Act::Provider(engine) => self.set_provider(name, engine),
+            Act::Effort(level) => self.set_effort(name, &level),
             Act::Look(look) => {
                 if let Err(e) = self.crew.save(name, look, self.preview) {
                     self.error = e.to_string();
@@ -310,6 +319,14 @@ impl Studio {
     }
 }
 
+/// Whether an agent uses more than its provider's own settings.
+fn tailored(info: &V) -> bool {
+    let model = field(info, "model");
+    let standard = crate::providers::model(field(info, "engine")).unwrap_or_default();
+    !(model.is_empty() || model == standard)
+        || !field(info, "effort").trim().is_empty()
+        || info["env_account"] == true
+}
 /// A place for each of `n` agents, left to right and down.
 fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
     // Shadows reach a little past the last column.
@@ -331,4 +348,27 @@ fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
         ui.advance_cursor_after_rect(Rect::from_min_max(start, end));
     }
     cells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn another_provider_asks_before_it_drops_a_choice() {
+        let mut app = Studio::new(Source::Room {
+            path: Default::default(),
+            create: false,
+        });
+        app.runtime = json!({"agents":{
+            "codex":{"engine":"codex","model":"","effort":""},
+            "neon":{"engine":"gemini","model":"","effort":"high"}
+        }});
+        app.set_provider("codex", 1);
+        assert!(!app.desk.form);
+        app.set_provider("codex", LOCAL);
+        assert!(app.desk.form && app.desk.edited() == "codex");
+        app.desk.saved("role");
+        app.set_provider("neon", 0);
+        assert!(app.desk.form && app.desk.edited() == "neon");
+    }
 }

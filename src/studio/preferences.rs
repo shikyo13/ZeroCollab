@@ -74,18 +74,20 @@ impl Studio {
         };
         let Some(set) = set else { return };
         match set {
-            Set::AtOnce(n) => {
-                self.control("limits", "", json!({"parallel_agents":n.unwrap_or(0)}));
-            }
-            Set::ReadyTasks(on) => {
-                self.control("limits", "", json!({"ready_task_wakes":u8::from(on)}));
-            }
+            Set::AtOnce(n) => self.set_limit("parallel_agents", n.unwrap_or(0)),
+            Set::ReadyTasks(on) => self.set_limit("ready_task_wakes", on.into()),
             Set::CheckIns(on) => {
                 // The room saves who leads and how often it checks in one go.
                 let now = &self.runtime["responders"]["configured"];
                 let body = json!({"lead":field(now, "lead"),"backup":field(now, "backup"),
                     "checkins":{"enabled":on,"interval_minutes":prefs.every}});
+                let ready = self.available();
                 self.control("lead", "", body);
+                if ready {
+                    // The form on Manager keeps what it holds.
+                    self.admin.direct = true;
+                    self.admin.checks = on;
+                }
             }
             Set::Alerts(on) => self.control("notifications", "", json!({"enabled":on})),
             Set::Access(a) => self.control("access", "", json!({"mode":a.mode()})),

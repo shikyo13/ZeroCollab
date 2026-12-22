@@ -315,7 +315,7 @@ impl Studio {
             Target::Chat(channel, query) => {
                 if self.channel != channel {
                     if !self.available() || self.dictating() {
-                        self.error = "Finish the current action before switching chats.".into();
+                        self.error = chat::SWITCH_LATER.into();
                         return;
                     }
                     self.control("use_channel", "", json!({"name":channel}));
