@@ -1,5 +1,5 @@
-use super::{design::*, *};
-use egui::{pos2, vec2};
+use super::*;
+use egui::vec2;
 impl Studio {
     pub(super) fn open_task(&mut self, key: &str, tab: usize) {
         self.select(key);
@@ -82,10 +82,16 @@ impl Studio {
         if name.is_empty() { "ZeroCollab" } else { name }.to_owned()
     }
     /// Switches project, and holds the commands for the whole app.
-    pub(super) fn project_menu(&mut self, ui: &mut egui::Ui, size: f32, limit: usize) {
+    /// `button` makes the control that opens it from its words.
+    pub(super) fn project_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        limit: usize,
+        button: impl FnOnce(String) -> Button<'static>,
+    ) {
         let project = self.project_name();
         if !self.native {
-            ui.label(title(project, size));
+            ui.add(button(project).sense(egui::Sense::hover()));
             return;
         }
         let short = if project.chars().count() > limit {
@@ -94,7 +100,8 @@ impl Studio {
             project
         };
         let mut switch = None;
-        ui.menu_button(title(format!("{short}  ⏷"), size), |ui| {
+        let words = button(format!("{short}  ⏷"));
+        egui::containers::menu::MenuButton::from_button(words).ui(ui, |ui| {
             for item in items(&self.admin.value, "projects") {
                 if item["archived"] == true {
                     continue;
@@ -249,53 +256,23 @@ impl Studio {
         }
     }
     /// Buttons for the other look, light or dark, and motion. `words` spells
-    /// out the first one, `stack` places them upwards from `at`.
-    pub(super) fn look_buttons(
-        &mut self,
-        ui: &egui::Ui,
-        at: egui::Pos2,
-        words: bool,
-        stack: bool,
-        p: Paint,
-    ) {
-        let first = if words { 118. } else { 34. };
-        let spot = |i: f32| {
-            let w = if i == 0. { first } else { 34. };
-            if stack {
-                rect(at.x, at.y - 40. * i, w, 32.)
-            } else {
-                let past = if i == 0. {
-                    0.
-                } else {
-                    first + 7. + (i - 1.) * 41.
-                };
-                rect(at.x + past, at.y, w, 32.)
-            }
-        };
-        let other = self.appearance.style.other();
-        let name = format!("{} look", other.name());
-        if action(
-            ui,
-            spot(0.),
-            &name,
-            if words { "" } else { "Look" },
-            p,
-            false,
-        ) {
+    /// The keys for the look, light or dark, and motion. `key` draws one from
+    /// its place, name, symbol and whether it is on, and answers whether it
+    /// was pressed.
+    pub(super) fn look_keys(&mut self, mut key: impl FnMut(usize, &str, &str, bool) -> bool) {
+        let look = self.appearance;
+        let other = look.style.other();
+        if key(0, &format!("{} look", other.name()), "Look", false) {
             self.set_appearance(Appearance {
                 style: other,
-                ..self.appearance
+                ..look
             });
         }
-        let mode = if self.appearance.light {
-            "Dark"
-        } else {
-            "Light"
-        };
-        if action(ui, spot(1.), mode, mode, p, false) {
+        let mode = if look.light { "Dark" } else { "Light" };
+        if key(1, mode, mode, false) {
             self.set_appearance(Appearance {
-                light: !self.appearance.light,
-                ..self.appearance
+                light: !look.light,
+                ..look
             });
         }
         let motion = if self.reduced {
@@ -303,8 +280,7 @@ impl Studio {
         } else {
             "Reduce motion"
         };
-        let on = if self.reduced { Use::Plain } else { Use::On };
-        if button(ui, spot(2.), motion, "Motion", p, on) {
+        if key(2, motion, "Motion", !self.reduced) {
             self.reduced = !self.reduced;
         }
     }
@@ -322,287 +298,31 @@ pub(super) enum Room {
     Wide,
 }
 
-/// The slanted Z, `size` points wide, with its top left at `at`.
-pub(super) fn brand_mark(g: &egui::Painter, at: egui::Pos2, size: f32, colours: [C; 3]) {
+/// The slanted Z, `size` points wide, centred on `at` and turned by `tilt`.
+pub(super) fn brand_mark(
+    g: &egui::Painter,
+    at: egui::Pos2,
+    size: f32,
+    colours: [C; 3],
+    edge: egui::Stroke,
+    tilt: f32,
+) {
+    /// The middle of the strokes' own 32 by 31 box.
+    const MIDDLE: Vec2 = vec2(16., 15.5);
     let strokes: [&[(f32, f32)]; 3] = [
         &[(1., 2.), (31., 2.), (24., 9.), (0., 9.)],
         &[(21., 5.), (31., 2.), (9., 27.), (0., 29.)],
         &[(7., 22.), (32., 22.), (30., 29.), (0., 29.)],
     ];
+    let turn = egui::emath::Rot2::from_angle(tilt);
     for (points, c) in strokes.into_iter().zip(colours) {
         g.add(egui::Shape::convex_polygon(
             points
                 .iter()
-                .map(|&(x, y)| at + vec2(x, y) * (size / 32.))
+                .map(|&(x, y)| at + turn * ((vec2(x, y) - MIDDLE) * (size / 32.)))
                 .collect(),
             c,
-            egui::Stroke::NONE,
+            edge,
         ));
-    }
-}
-
-impl Studio {
-    /// Comic frame: a dark sidebar with inked buttons, and a top bar.
-    fn comic_shell(
-        &mut self,
-        ctx: &egui::Context,
-        p: Paint,
-        status: &str,
-        paused: bool,
-        size: Room,
-    ) {
-        let c = comic::Palette::new(self.appearance);
-        let wide = size == Room::Wide;
-        let width = match size {
-            Room::Compact => 48.,
-            Room::Medium => 78.,
-            Room::Wide => 214.,
-        };
-        egui::SidePanel::left("workspace_nav")
-            .exact_width(width)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(c.side))
-            .show(ctx, |ui| {
-                let r = ui.max_rect();
-                let g = ui.painter().clone();
-                line(&g, r.right_top(), r.right_bottom(), c.edge, 3.);
-                let badge = if size == Room::Compact { 34. } else { 44. };
-                let spot = rect(
-                    if wide {
-                        r.left() + 14.
-                    } else {
-                        r.center().x - badge / 2.
-                    },
-                    r.top() + 12.,
-                    badge,
-                    badge,
-                );
-                let brand = hit(
-                    ui,
-                    if wide {
-                        rect(r.left() + 6., r.top() + 6., r.width() - 16., 58.)
-                    } else {
-                        spot.expand(3.)
-                    },
-                    "Overview",
-                    "brand",
-                );
-                // The badge is a starburst with the mark lettered on it.
-                comic::burst(&g, spot.expand(3.), c.yellow, &c);
-                comic::sound_effect(
-                    &g,
-                    spot.center() + vec2(-1., 0.),
-                    "ZC",
-                    badge * 0.44,
-                    c.red,
-                    &c,
-                );
-                if brand
-                    .on_hover_text(if self.native { "Home" } else { "Overview" })
-                    .clicked()
-                {
-                    self.page = Page::Overview;
-                }
-                let mut y = spot.bottom() + 14.;
-                if wide {
-                    label(
-                        &g,
-                        spot.right() + 13.,
-                        spot.center().y,
-                        "ZeroCollab",
-                        comic::lettering(21.),
-                        c.chrome_ink,
-                    );
-                    let total = self.board.all.len();
-                    let done = self.board.lanes[4].len();
-                    if total > 0 {
-                        let x = r.left() + 16.;
-                        label(
-                            &g,
-                            x,
-                            y + 7.,
-                            format!("{done} of {total} done"),
-                            comic::hand(14.),
-                            c.chrome_quiet,
-                        );
-                        done_bar(&g, rect(x, y + 20., width - 34., 13.), done, total, &c);
-                        y += 46.;
-                    }
-                }
-                let entries = self.destinations();
-                let foot = if size == Room::Compact { 128. } else { 134. };
-                let foot = if wide { 60. } else { foot };
-                let h = ((r.bottom() - foot - y) / entries.len() as f32).clamp(
-                    27.,
-                    match size {
-                        Room::Compact => 40.,
-                        Room::Medium => 58.,
-                        Room::Wide => 43.,
-                    },
-                );
-                for (page, name) in entries {
-                    let row = rect(r.left() + 9., y, width - 21., h - 6.);
-                    y += h;
-                    let res = hit(ui, row, name, ("nav", name)).on_hover_text(name);
-                    let on = self.showing(page, name);
-                    if on {
-                        comic::key_face(&g, row, c.yellow, looks::Press::Main, &c);
-                    } else if res.hovered() {
-                        g.rect_filled(row, 7., c.raised);
-                    }
-                    let ink = if on {
-                        c.ink
-                    } else if res.hovered() {
-                        c.chrome_ink
-                    } else {
-                        c.chrome_quiet
-                    };
-                    let sym = if name == "Settings" {
-                        "Project settings"
-                    } else {
-                        name
-                    };
-                    let stacked = size == Room::Medium && h > 44.;
-                    let at = if wide {
-                        row.left_center() + vec2(20., 0.)
-                    } else {
-                        row.center() - vec2(0., if stacked { 8. } else { 0. })
-                    };
-                    icon(&g, at, sym, ink, 18.);
-                    if wide {
-                        label(&g, at.x + 21., at.y, name, comic::lettering(17.), ink);
-                    } else if stacked {
-                        center(
-                            &g,
-                            at.x,
-                            row.bottom() - 10.,
-                            name,
-                            comic::lettering(12.5),
-                            ink,
-                        );
-                    }
-                    if name == "Live" && !items(&self.runtime, "runs").is_empty() {
-                        let dot = if wide {
-                            row.right_center() - vec2(14., 0.)
-                        } else {
-                            at + vec2(12., -9.)
-                        };
-                        g.circle(dot, 4.5, c.red, (1.5, c.ink));
-                    }
-                    if res.clicked() {
-                        self.go(page, name);
-                    }
-                }
-                if wide
-                    && r.bottom() - 60. - y > 128.
-                    && let Some(id) = self.first_review()
-                {
-                    let card = rect(r.left() + 12., r.bottom() - 66. - 118., width - 30., 114.);
-                    let task = self
-                        .board
-                        .all
-                        .get(&id)
-                        .map(|t| field(&t.data, "title").to_owned())
-                        .unwrap_or_default();
-                    comic::panel(&g, card, c.caption, &c, |g| {
-                        comic::halftone(g, card, alpha(c.ink, 26));
-                    });
-                    label(
-                        &g,
-                        card.left() + 12.,
-                        card.top() + 18.,
-                        "Needs you",
-                        comic::lettering(16.),
-                        c.red,
-                    );
-                    text_rect(
-                        &g,
-                        rect(card.left() + 12., card.top() + 30., card.width() - 22., 40.),
-                        &task,
-                        comic::hand(14.),
-                        c.ink,
-                        2,
-                    );
-                    let name = format!("Review  {}", self.review_count());
-                    let button = rect(card.left() + 11., card.bottom() - 41., 104., 29.);
-                    if action(ui, button, &name, "", p, true) {
-                        self.open_task(&id, 4);
-                    }
-                }
-                let foot = if wide {
-                    pos2(r.left() + 12., r.bottom() - 46.)
-                } else {
-                    pos2(r.center().x - 18., r.bottom() - 44.)
-                };
-                self.look_buttons(ui, foot, wide, !wide, p);
-            });
-        let compact = size == Room::Compact;
-        egui::TopBottomPanel::top("project-head")
-            .show_separator_line(false)
-            .frame(Frame::new().fill(c.ground).inner_margin(Margin {
-                left: if compact { 9 } else { 18 },
-                right: if compact { 9 } else { 20 },
-                top: 10,
-                bottom: if compact { 9 } else { 4 },
-            }))
-            .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 32.;
-                ui.horizontal(|ui| {
-                    self.project_menu(
-                        ui,
-                        if compact { 15. } else { 18. },
-                        if compact { 14 } else { 30 },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.run_button(ui, p, paused);
-                        if self.native {
-                            let state = self.team_state(status, paused);
-                            let queue = if compact {
-                                state
-                            } else {
-                                format!("Queue  ·  {state}")
-                            };
-                            if ui.button(queue).on_hover_text("Work queue").clicked() {
-                                self.open_queue();
-                            }
-                            if size == Room::Medium
-                                && let Some(id) = self.first_review()
-                                && ui
-                                    .button(format!("Review  {}", self.review_count()))
-                                    .clicked()
-                            {
-                                self.open_task(&id, 4);
-                            }
-                            if !compact && ui.available_width() > 300. {
-                                self.roster_faces(ui, p, 5);
-                            }
-                        }
-                        if !compact
-                            && ui.available_width() > 120.
-                            && ui.button("Search   Ctrl K").clicked()
-                        {
-                            self.finder.start();
-                        }
-                    });
-                });
-            });
-    }
-}
-/// Finished tasks as inked blocks, one per task while they fit.
-fn done_bar(g: &egui::Painter, r: egui::Rect, done: usize, total: usize, c: &comic::Palette) {
-    const MOST_BLOCKS: usize = 24;
-    let blocks = total.min(MOST_BLOCKS);
-    let full = (done * blocks) / total;
-    let w = r.width() / blocks as f32;
-    for i in 0..blocks {
-        let b = rect(r.left() + i as f32 * w, r.top(), w - 2., r.height());
-        g.rect(
-            b,
-            2.,
-            if i < full { c.green } else { c.raised },
-            (1.5, c.ink),
-            egui::StrokeKind::Inside,
-        );
     }
 }

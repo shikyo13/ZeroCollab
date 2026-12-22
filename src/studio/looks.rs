@@ -231,6 +231,9 @@ const CHECK_BOX: f32 = 22.;
 const FADED: f32 = 0.5;
 /// Room drawn around a text field's own rectangle.
 const FIELD_PAD: Vec2 = vec2(4., 6.);
+/// A field of several lines, which the comic draws as round as a balloon.
+const TALL_FIELD: f32 = 50.;
+const TALL_ROUND: u8 = 18;
 /// Height of one-line fields before that room is added.
 const FIELD_ROW: f32 = 22.;
 /// Shortest filled rectangle that is a button and not a bar or a chip.
@@ -351,6 +354,8 @@ impl Skin {
                     }
                     if small {
                         r.corner_radius = CornerRadius::same(2);
+                    } else if r.rect.height() >= TALL_FIELD {
+                        r.corner_radius = CornerRadius::same(TALL_ROUND);
                     }
                 } else {
                     if !small {

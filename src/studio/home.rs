@@ -115,6 +115,11 @@ impl Studio {
             .filter(|j| j["state"] == "queued");
         (items(&self.runtime, "runs").len(), queued.count())
     }
+    /// The next decision that waits for the owner.
+    pub(super) fn waiting(&self) -> Option<Waiting> {
+        let id = self.first_review()?;
+        self.board.all.get(&id).map(Waiting::read)
+    }
     fn home(&self) -> Home {
         let jobs = items(&self.runtime, "jobs");
         let (working, queued) = self.workload();
@@ -122,10 +127,7 @@ impl Studio {
         let stuck = jobs
             .iter()
             .find(|j| !matches!(field(j, "state"), "queued" | "running"));
-        let waiting = self
-            .first_review()
-            .and_then(|id| self.board.all.get(&id))
-            .map(|card| Waiting::read(card));
+        let waiting = self.waiting();
         let done = self.board.all.values().filter(|c| c.lane == 4).count();
         let total = self.board.all.len();
         // Work that waits for the owner has a panel of its own in both looks.
@@ -352,14 +354,15 @@ impl Studio {
                 _ => self.open_queue(),
             },
             Choice::Approve => {
-                if let Some(w) = &home.waiting
-                    && self.available()
-                {
-                    let card = w.card.clone();
-                    self.move_card(&card, 4);
+                if let Some(w) = &home.waiting {
+                    self.approve(w);
                 }
             }
-            Choice::LookCloser => self.look_closer(home),
+            Choice::LookCloser => {
+                if let Some(w) = &home.waiting {
+                    self.look_closer(w);
+                }
+            }
             Choice::Task(id) => self.open_task(&id, 4),
             Choice::Member(name) => {
                 self.crew.selected = name;
@@ -385,8 +388,12 @@ impl Studio {
             Choice::Personal => self.open_personal(),
         }
     }
-    fn look_closer(&mut self, home: &Home) {
-        let Some(w) = &home.waiting else { return };
+    pub(super) fn approve(&mut self, w: &Waiting) {
+        if self.available() {
+            self.move_card(&w.card, 4);
+        }
+    }
+    pub(super) fn look_closer(&mut self, w: &Waiting) {
         let id = w.card.id().to_owned();
         if w.card.data["edit"].is_object() && !self.files.dirty() {
             self.change(json!({"action":"files","op":"review","task_id":id}));

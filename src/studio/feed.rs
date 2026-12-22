@@ -30,18 +30,19 @@ impl Studio {
             self.stage(ui, p);
             return;
         }
+        if staged {
+            ui.label(design::page_title(p, "Live", 25.));
+            self.stage(ui, p);
+            return;
+        }
         let choice = ui
             .horizontal_wrapped(|ui| {
-                ui.label(design::title("Live", 25.));
+                ui.label(design::page_title(p, "Live", 25.));
                 self.live_tools(ui)
             })
             .inner;
         self.watch(choice);
         ui.add_space(8.);
-        if staged {
-            self.stage(ui, p);
-            return;
-        }
         if split {
             let width = (ui.available_width() * 0.27).clamp(276., 408.);
             egui::SidePanel::right("tool-tape")

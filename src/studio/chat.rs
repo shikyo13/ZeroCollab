@@ -2,7 +2,7 @@
 //! being written. Each look draws the messages its own way.
 use super::{
     dashboard::sentence,
-    design::{block, hit, rect},
+    design::{block, hit},
     looks::Press,
     pace::unix_now,
     *,
@@ -15,6 +15,8 @@ const LIST: f32 = 246.;
 /// Height of a chat's key, and of a teammate's.
 const ROOM: f32 = 42.;
 const MATE: f32 = 46.;
+/// Height of either as a card of the comic.
+const CARD: f32 = 57.;
 
 fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut String, agents: &V) {
     if !edit.has_focus() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
@@ -69,8 +71,10 @@ fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut Stri
     }
 }
 
-/// Least room for the message field: three lines and its outline.
-const FIELD: f32 = 88.;
+/// Lines of an empty message field, and the least room for them with the
+/// field's outline.
+const LINES: usize = 2;
+const FIELD: f32 = 74.;
 /// The route that starts a team decision.
 const DECISION: usize = 3;
 /// Where a field remembers to take focus back after sending.
@@ -160,7 +164,7 @@ impl Post<'_> {
 impl Studio {
     pub(super) fn chat_view(&mut self, ui: &mut egui::Ui, p: Paint) {
         if !self.native || ui.available_width() < LISTED {
-            let ui = &mut console::inset(ui, p);
+            let ui = &mut design::module(ui, p);
             self.conversation(ui, p, false);
             return;
         }
@@ -179,19 +183,27 @@ impl Studio {
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.chat_list(ui, p));
             });
-        let ui = &mut console::inset(ui, p);
+        let ui = &mut design::module(ui, p);
         self.conversation(ui, p, true);
     }
     /// Every open chat, then the teammates to ask and what each is doing.
     fn chat_list(&mut self, ui: &mut egui::Ui, p: Paint) {
         let ready = self.available() && !self.dictating() && self.desk.chat_editor == 0;
         ui.add_space(4.);
-        ui.label(design::title("Chats", 20.));
+        if p.comic() {
+            ui.label(design::page_title(p, "Chat", 20.));
+        } else {
+            ui.label(design::title("Chats", 20.));
+        }
         ui.spacing_mut().item_spacing.y = 7.;
         let mut chosen = None;
         for row in items(&self.settings, "sessions") {
             let id = field(row, "id");
-            let r = block(ui, ROOM).shrink2(vec2(2., 1.));
+            let r = if p.comic() {
+                block(ui, CARD)
+            } else {
+                block(ui, ROOM).shrink2(vec2(2., 1.))
+            };
             let res = hit(
                 ui,
                 r,
@@ -199,34 +211,17 @@ impl Studio {
                 ("chat", id),
             );
             let here = id == self.channel;
-            face(ui, r, &res, here, p);
             let draft = self
                 .conversations
                 .get(id)
                 .is_some_and(|d| !d.message.is_empty() || !d.attachment.is_null());
             let g = ui.painter();
-            let ink = if here && p.comic() {
-                design::rgb(0x16130f)
+            let press = press(&res, here);
+            let (title, note) = (field(row, "title"), if draft { "Draft" } else { "" });
+            if p.comic() {
+                comic::chat::room(g, r, press, title, note, p);
             } else {
-                p.ink
-            };
-            let room = r.shrink2(vec2(13., 0.));
-            let title = rect(
-                room.left(),
-                r.center().y - 10.,
-                room.width() - if draft { 44. } else { 0. },
-                20.,
-            );
-            design::line_in(g, title, field(row, "title"), design::bold(15.), ink);
-            if draft {
-                design::right(
-                    g,
-                    room.right(),
-                    r.center().y,
-                    "Draft",
-                    design::bold(12.5),
-                    p.quiet,
-                );
+                console::chat::room(g, r, press, title, note, p);
             }
             if res.clicked() && ready && !here {
                 chosen = Some(id.to_owned());
@@ -239,22 +234,20 @@ impl Studio {
         ui.label(design::title("Ask", 20.));
         let mut asked = None;
         for (i, m) in self.members().iter().enumerate() {
-            let r = block(ui, MATE).shrink2(vec2(2., 1.));
+            let r = if p.comic() {
+                block(ui, CARD)
+            } else {
+                block(ui, MATE).shrink2(vec2(2., 1.))
+            };
             let about = format!("Address @{} in your message", m.name);
             let res = hit(ui, r, &about, ("mate", i)).on_hover_text(&about);
-            face(ui, r, &res, false, p);
             let g = ui.painter();
-            let at = r.left_center() + vec2(25., 0.);
+            let press = press(&res, false);
             if p.comic() {
-                comic::mug(g, at, 34., m.look, p, &comic::Palette::new(p.look));
+                comic::chat::mate(g, r, press, m, p);
             } else {
-                m.look.draw(g, p.face, at, 34.);
+                console::chat::mate(g, r, press, m, p);
             }
-            let x = r.left() + 50.;
-            design::label(g, x, r.top() + 14., m.title(), design::bold(15.), p.ink);
-            let status = rect(x, r.top() + 23., r.right() - x - 8., 18.);
-            let small = egui::FontId::proportional(13.);
-            design::text_rect(g, status, &m.status(), small, p.quiet, 1);
             if res.clicked() {
                 asked = Some(m.name.clone());
             }
@@ -313,7 +306,11 @@ impl Studio {
             let name = here.map_or(if self.hosted { "Chat" } else { "Journal" }, |s| {
                 field(s, "title")
             });
-            ui.label(design::title(name, 25.));
+            if p.comic() {
+                comic::caption_label(ui, name, &comic::Palette::new(p.look));
+            } else {
+                ui.label(design::title(name, 25.));
+            }
             if self.hosted && !listed {
                 let sessions = items(&self.settings, "sessions");
                 let title = sessions
@@ -535,16 +532,17 @@ impl Studio {
     fn write_message(&mut self, ui: &mut egui::Ui, p: Paint, available: bool) {
         egui::TopBottomPanel::bottom("compose-message")
             .resizable(false)
-            .frame(if p.comic() {
-                design::boxed(p, 14)
-            } else {
-                Frame::new().inner_margin(Margin {
-                    top: 12,
-                    ..Default::default()
-                })
-            })
-            .show_separator_line(p.comic())
+            .frame(Frame::new().inner_margin(Margin {
+                top: 12,
+                ..Default::default()
+            }))
+            .show_separator_line(false)
             .show_inside(ui, |ui| {
+                if p.comic() {
+                    let r = ui.max_rect();
+                    let ink = comic::Palette::new(p.look).ink;
+                    ui.painter().hline(r.x_range(), r.top() - 11., (3., ink));
+                }
                 if self.native {
                     self.routes(ui, p);
                 }
@@ -613,24 +611,36 @@ impl Studio {
             egui::Modifiers::NONE
         };
         let free = !self.locked && (self.native || !self.pending);
-        let field = ScrollArea::vertical()
+        // The panel grows with the message: the field is as tall as its text
+        // was in the last frame, up to a share of the window.
+        let most = (ui.ctx().content_rect().height() * 0.2).max(FIELD);
+        let grown = editor.with("height");
+        let text = ui.data(|d| d.get_temp(grown)).unwrap_or(FIELD);
+        let tall = text.clamp(FIELD, most);
+        let shown = ScrollArea::vertical()
             .id_salt(("compose", &self.channel))
             .max_width(width)
-            .max_height((ui.ctx().content_rect().height() * 0.2).max(FIELD))
+            .max_height(tall)
+            .min_scrolled_height(tall)
             .show(ui, |ui| {
                 let field = TextEdit::multiline(&mut self.message)
                     .id(editor)
                     .return_key(egui::KeyboardShortcut::new(line, egui::Key::Enter))
                     .desired_width(width)
-                    .desired_rows(3)
+                    .desired_rows(LINES)
+                    .margin(Margin::symmetric(10, 5))
                     .hint_text(hint);
                 // The scroll area would cut the field's outline off.
                 Frame::new()
-                    .inner_margin(3)
+                    .inner_margin(Margin::symmetric(5, 7))
                     .show(ui, |ui| ui.add_enabled(free, field))
                     .inner
-            })
-            .inner;
+            });
+        if shown.content_size.y != text {
+            ui.data_mut(|d| d.insert_temp(grown, shown.content_size.y));
+            ui.ctx().request_repaint();
+        }
+        let field = shown.inner;
         ui.ctx()
             .accesskit_node_builder(field.id, |node| node.set_label(caption));
         field
@@ -707,10 +717,15 @@ impl Studio {
                         && !i.modifiers.shift
                         && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             });
-        let key = Button::new(design::title(&caption, 15.).color(p.on_accent()))
-            .min_size(vec2(83., 35.))
-            .fill(p.accent());
-        if ui.add_enabled(ready, key).clicked() || ready && enter {
+        let key = |ui: &mut egui::Ui| {
+            if p.comic() {
+                let c = comic::Palette::new(p.look);
+                return comic::pow(ui, &caption, comic::Pow::Yellow, 18., &c);
+            }
+            let words = design::title(&caption, 15.).color(p.on_accent());
+            ui.add(Button::new(words).min_size(vec2(83., 35.)).fill(p.accent()))
+        };
+        if ui.add_enabled_ui(ready, key).inner.clicked() || ready && enter {
             self.post_message(ui, edit, &address, &roster, panel);
         }
     }
@@ -1120,9 +1135,9 @@ impl Studio {
         }
     }
 }
-/// A key in one of the lists.
-fn face(ui: &egui::Ui, r: egui::Rect, res: &egui::Response, on: bool, p: Paint) {
-    let press = if on {
+/// How a key of the list lies: pressed in while its chat is on screen.
+fn press(res: &egui::Response, on: bool) -> Press {
+    if on {
         Press::Chosen
     } else if res.is_pointer_button_down_on() {
         Press::Down
@@ -1130,6 +1145,5 @@ fn face(ui: &egui::Ui, r: egui::Rect, res: &egui::Response, on: bool, p: Paint) 
         Press::Hover
     } else {
         Press::Up
-    };
-    design::key(ui.painter(), r, press, p);
+    }
 }

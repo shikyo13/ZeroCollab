@@ -8,6 +8,48 @@ use super::{
 };
 use design::{alpha, bold};
 
+/// Face on a card of the list, and where the words beside it start.
+const TOKEN: f32 = 36.;
+const BESIDE: f32 = 54.;
+/// Lettering of a name on a card, and of the words under it.
+const NAME: f32 = 16.;
+const DOING: f32 = 12.5;
+
+/// A card that opens a chat, with a short note at its right.
+pub fn room(g: &Painter, r: Rect, press: Press, name: &str, note: &str, p: Paint) {
+    let c = Palette::new(p.look);
+    let body = card_key(g, r, press, &c);
+    let at = body.left_center() + vec2(12. + TOKEN / 2., 0.);
+    let first: String = name.chars().take(1).collect();
+    g.circle(at, TOKEN / 2., c.yellow, (2., c.ink));
+    design::center(g, at.x, at.y, first, lettering(18.), c.ink);
+    let ink = if press == Press::Chosen {
+        c.ink
+    } else {
+        c.words
+    };
+    let mut right = body.right() - 10.;
+    if !note.is_empty() {
+        right = design::right(g, right, body.center().y, note, hand(DOING), ink) - 6.;
+    }
+    let left = body.left() + BESIDE + 4.;
+    let line = design::rect(left, body.top(), right - left, body.height());
+    design::line_in(g, line, name, hand(NAME), ink);
+}
+/// A card that addresses an agent, with what it is doing.
+pub fn mate(g: &Painter, r: Rect, press: Press, m: &super::super::home::Member, p: Paint) {
+    let c = Palette::new(p.look);
+    let body = card_key(g, r, press, &c);
+    let at = body.left_center() + vec2(12. + TOKEN / 2., 0.);
+    mug(g, at, TOKEN, m.look, p, &c);
+    let left = body.left() + BESIDE + 4.;
+    let line = |top: f32, height: f32| {
+        design::rect(left, body.top() + top, body.right() - 8. - left, height)
+    };
+    design::line_in(g, line(5., 22.), &m.title(), hand(NAME), c.words);
+    design::line_in(g, line(26., 18.), &m.status(), hand(DOING), p.quiet);
+}
+
 /// Size of a speaker's face, and the room it takes beside a balloon.
 const MUG: f32 = 46.;
 const SPEAKER: f32 = MUG + 26.;

@@ -1113,17 +1113,17 @@ impl Studio {
         }
         frame
             .outer_margin(Margin {
-                left: 14,
+                left: 16,
                 right: 16,
                 top: 8,
-                bottom: 14,
+                bottom: 16,
             })
             .corner_radius(3)
             .shadow(egui::Shadow {
-                offset: [5, 6],
-                blur: 0,
+                offset: [0, 6],
+                blur: 18,
                 spread: 0,
-                color: C::from_black_alpha(90),
+                color: C::from_black_alpha(115),
             })
     }
     fn keep_running(&self) -> bool {
@@ -1358,6 +1358,11 @@ impl Studio {
                     Page::Chat if self.show_history && !self.hosted => self.journal_feed(ui, p),
                     Page::Chat => self.chat_view(ui, p),
                     Page::Files => self.files_view(ui, p),
+                }
+                if p.comic() && wide {
+                    let sheet = ui.max_rect() + self.sheet(p, wide).inner_margin;
+                    let g = ui.painter().with_clip_rect(sheet);
+                    comic::curl(&g, sheet, &comic::Palette::new(p.look));
                 }
             });
         if self.native {

@@ -6,13 +6,37 @@ use super::{
     },
     *,
 };
-use design::alpha;
+use design::{alpha, bold, rect};
 
 /// Room for the speaker's face, and around the print.
 const FACE: f32 = 32.;
 const MARGIN: f32 = 20.;
 /// Longest line of print.
 const LINE: f32 = 900.;
+
+/// A key that opens a chat, with a short note at its right.
+pub fn room(g: &Painter, r: Rect, press: Press, name: &str, note: &str, p: Paint) {
+    cap(g, r, press, p);
+    let room = r.shrink2(vec2(13., 0.));
+    let mut right = room.right();
+    if !note.is_empty() {
+        right = design::right(g, right, r.center().y, note, bold(12.5), p.quiet) - 6.;
+    }
+    let line = rect(room.left(), r.top(), right - room.left(), r.height());
+    design::line_in(g, line, name, bold(15.), p.ink);
+}
+/// A key that addresses an agent, with what it is doing.
+pub fn mate(g: &Painter, r: Rect, press: Press, m: &super::super::home::Member, p: Paint) {
+    const FACE: f32 = 34.;
+    cap(g, r, press, p);
+    m.look
+        .draw(g, p.face, r.left_center() + vec2(25., 0.), FACE);
+    let x = r.left() + 50.;
+    design::label(g, x, r.top() + 14., m.title(), bold(15.), p.ink);
+    let status = rect(x, r.top() + 23., r.right() - x - 8., 18.);
+    let small = egui::FontId::proportional(13.);
+    design::text_rect(g, status, &m.status(), small, p.quiet, 1);
+}
 
 /// The sheet the messages are printed on.
 pub fn paper(g: &Painter, r: Rect, p: Paint) {

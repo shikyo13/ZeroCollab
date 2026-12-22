@@ -15,9 +15,10 @@ const SPREAD: f32 = 760.;
 const COVER: f32 = 0.6;
 const GUTTER: f32 = 14.;
 const COVER_LEAST: f32 = 430.;
-const COVER_MOST: f32 = 600.;
-/// Share of the window's height the cover takes above the work to come.
-const COVER_TALL: f32 = 0.68;
+const COVER_MOST: f32 = 680.;
+/// Height of a line of work to come, and of the panel around the lines.
+const NEXT_ROW: f32 = 39.;
+const NEXT_PANEL: f32 = 52.;
 /// Most robots on the cover, and rows in the news panels.
 const CAST: usize = 5;
 const CREW_ROWS: usize = 6;
@@ -40,7 +41,12 @@ pub fn draw(ui: &mut Ui, home: &Home, events: &[Event], art: &Art, p: Paint) -> 
     }
     let start = ui.cursor().min;
     let left = width * COVER;
-    let height = (tall * COVER_TALL).clamp(COVER_LEAST, COVER_MOST);
+    // The cover fills the page down to the work to come.
+    let next = match home.next_up.len() {
+        0 => 0.,
+        n => NEXT_PANEL + n as f32 * NEXT_ROW + GUTTER,
+    };
+    let height = (ui.available_height() - next).clamp(COVER_LEAST, COVER_MOST);
     let page = rect(start.x, start.y, left, height);
     let mut choice = cover(ui, page, home, art, &c, p);
     let mut bottom = page.bottom();
@@ -179,7 +185,7 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
     let floor = r.bottom() - 6.;
     let shown = home.crew.len().min(CAST);
     let slot = r.width() / shown.max(1) as f32;
-    let tallest = (r.height() * 0.5).min(slot * 1.5);
+    let tallest = (r.height() * 0.58).min(slot * 1.5);
     let seat = |i: usize| {
         let middle = (shown - 1) / 2;
         let step = i.div_ceil(2);
@@ -204,7 +210,7 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
     design::center(
         &g,
         spot.center().x,
-        spot.center().y - 6.,
+        spot.center().y,
         figure,
         lettering(burst_size.y * 0.29),
         c.ink,
@@ -212,7 +218,7 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
     design::center(
         &g,
         spot.center().x,
-        spot.center().y - burst_size.y * 0.23,
+        spot.center().y - burst_size.y * 0.25,
         about,
         hand(17.),
         c.ink,
@@ -220,7 +226,7 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
     design::center(
         &g,
         spot.center().x,
-        spot.center().y + burst_size.y * 0.17,
+        spot.center().y + burst_size.y * 0.2,
         more,
         hand(15.),
         c.ink,

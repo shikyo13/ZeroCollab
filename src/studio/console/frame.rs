@@ -20,6 +20,8 @@ const COMPACT_KEYS: f32 = 46.;
 /// Width of the keys for searching, the look and motion.
 const TOOLS: f32 = 252.;
 const TOOLS_SMALL: f32 = 157.;
+/// Width of the key that switches the look, when it is lettered.
+const LOOK_KEY: f32 = 118.;
 /// The maker's mark on its dark plate.
 const MARK: [C; 3] = [
     C::from_rgb(0xb0, 0x9c, 0xff),
@@ -84,7 +86,7 @@ impl Studio {
         let rest = inner.with_min_x(inner.left() + 48.);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
             ui.horizontal_centered(|ui| {
-                self.project_menu(ui, 14., 12);
+                self.project_menu(ui, 12, |s| Button::new(design::title(s, 14.)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.run_button(ui, p, paused);
                     if self.native {
@@ -127,10 +129,9 @@ impl Studio {
             255,
         );
         let mark = r.width() * 0.6;
-        let at = r.center() - vec2(mark, mark * 0.94) / 2.;
         let strength = if res.hovered() { 90 } else { 46 };
         design::glow(g, r.center(), r.width() * 0.5, MARK[0], strength);
-        brand_mark(g, at, mark, MARK);
+        brand_mark(g, r.center(), mark, MARK, egui::Stroke::NONE, 0.);
         if res.clicked() {
             self.page = Page::Overview;
         }
@@ -158,7 +159,7 @@ impl Studio {
         ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let limit = ((menu.width() - 40.) / 9.).max(4.) as usize;
-                self.project_menu(ui, 13.5, limit);
+                self.project_menu(ui, limit, |s| Button::new(design::title(s, 13.5)));
             });
         });
         let glass = Rect::from_min_max(pos2(left, inner.top() + 40.), inner.right_bottom());
@@ -355,12 +356,7 @@ impl Studio {
             if w > 74. {
                 center(&g, at.x, at.y, name, design::bold(KEY_WORDS), p.ink);
             } else {
-                let sym = if name == "Settings" {
-                    "Project settings"
-                } else {
-                    name
-                };
-                icon(&g, at, sym, p.ink, 16.);
+                icon(&g, at, name, p.ink, 16.);
             }
             let corner = b.right_top() + vec2(-8., 8.);
             if !on && name == "Live" && !items(&self.runtime, "runs").is_empty() {
@@ -381,7 +377,22 @@ impl Studio {
             }
             x += 41.;
         }
-        self.look_buttons(ui, pos2(x, y), wide, false, p);
+        self.look_keys(|i, name, symbol, on| {
+            let first = if wide { LOOK_KEY } else { 34. };
+            let (past, w) = if i == 0 {
+                (0., first)
+            } else {
+                (first + 7. + (i - 1) as f32 * 41., 34.)
+            };
+            let symbol = if wide && i == 0 { "" } else { symbol };
+            let purpose = if on {
+                design::Use::On
+            } else {
+                design::Use::Plain
+            };
+            let at = rect(x + past, y, w, 32.);
+            design::button(ui, at, name, symbol, p, purpose)
+        });
     }
 }
 /// Room for the agents' faces on the team module.

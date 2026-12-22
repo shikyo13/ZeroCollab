@@ -11,6 +11,7 @@ use egui::{
 use std::f32::consts::TAU;
 pub mod board;
 pub mod chat;
+mod frame;
 pub mod home;
 pub mod live;
 
@@ -20,8 +21,6 @@ const PANEL_INK: f32 = 3.5;
 const LINE_INK: f32 = 3.;
 /// Thin same-colour edge that anti-aliases filled star shapes.
 const SOFT_EDGE: f32 = 1.;
-/// Shaded rim around a printed page.
-const PAGE_EDGE: f32 = 1.;
 /// Border of a rubber stamp.
 const STAMP_INK: f32 = 2.5;
 /// Distance between halftone dot centres.
@@ -382,23 +381,94 @@ pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Pal
     r
 }
 
-/// A box around `at` turned by `tilt`, inked, with a hard shadow.
-fn tilted_box(g: &Painter, at: Pos2, half: Vec2, tilt: f32, fill: C, ink: C) {
+/// Outline of a box around `at` with round corners, turned by `tilt`.
+fn turned(at: Pos2, half: Vec2, (round, tilt): (f32, f32)) -> Vec<Pos2> {
+    /// Points on a quarter turn of a round corner.
+    const ARC: usize = 6;
     let turn = Rot2::from_angle(tilt);
-    let quad = |grow: f32, shift: f32| {
-        [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
-            .map(|(x, y)| {
-                at + Vec2::splat(shift) + turn * vec2(x * (half.x + grow), y * (half.y + grow))
-            })
-            .to_vec()
+    let steps = if round > 0. { ARC } else { 0 };
+    let mut points = Vec::with_capacity((steps + 1) * 4);
+    for (i, (x, y)) in [(1., 1.), (-1., 1.), (-1., -1.), (1., -1.)]
+        .into_iter()
+        .enumerate()
+    {
+        let centre = vec2(x * (half.x - round), y * (half.y - round));
+        for k in 0..=steps {
+            let angle = (i as f32 + k as f32 / steps.max(1) as f32) * TAU / 4.;
+            points.push(at + turn * (centre + Vec2::angled(angle) * round));
+        }
+    }
+    points
+}
+/// The rest of `ui` inside a framed panel.
+pub fn inset(ui: &mut Ui, p: &Palette) -> Ui {
+    /// Room between the frame and its contents.
+    const PAD: Vec2 = vec2(18., 15.);
+    let r = ui.available_rect_before_wrap();
+    panel(ui.painter(), r, p.balloon, p, |_| {});
+    ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(PAD)))
+}
+/// A caption box as an item of an egui layout.
+pub fn caption_label(ui: &mut Ui, text: &str, p: &Palette) {
+    let words = ui.painter().layout_no_wrap(text.into(), hand(16.5), p.ink);
+    let (r, res) = ui.allocate_exact_size(words.size() + vec2(24., 11.), Sense::hover());
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    let g = ui.painter();
+    g.rect(r, 0., p.caption, (LINE_INK, p.ink), StrokeKind::Inside);
+    g.galley(r.center() - words.size() / 2., words, p.ink);
+}
+/// A card that is pressed: a chat, a file, an entry of a list. The chosen one
+/// is yellow.
+pub fn card_key(g: &Painter, r: Rect, press: Press, p: &Palette) -> Rect {
+    let (lift, drop) = match press {
+        Press::Hover | Press::MainHover => (-1., 4.),
+        Press::Down | Press::MainDown => (2., 1.),
+        _ => (0., 3.),
     };
+    let fill = if matches!(press, Press::Chosen | Press::Main) {
+        p.yellow
+    } else {
+        p.balloon
+    };
+    let body = Rect::from_min_max(r.min, r.max - Vec2::splat(3.)).translate(Vec2::splat(lift));
+    g.rect_filled(body.translate(Vec2::splat(drop)), 0., p.ink);
+    g.rect(body, 0., fill, (LINE_INK, p.ink), StrokeKind::Inside);
+    body
+}
+/// A box around `at`, inked, with a hard shadow. `shape` is its corner radius
+/// and tilt.
+fn tilted_box(g: &Painter, at: Pos2, half: Vec2, shape: (f32, f32), fill: C, ink: C) {
+    /// Border of a tilted box, and its shadow's offset.
+    const INK: f32 = 2.5;
+    const DROP: f32 = 3.;
+    let (round, tilt) = shape;
+    let inner = ((round - INK).max(0.), tilt);
     for (points, c) in [
-        (quad(0., 3.), ink),
-        (quad(0., 0.), ink),
-        (quad(-2.5, 0.), fill),
+        (turned(at + Vec2::splat(DROP), half, shape), ink),
+        (turned(at, half, shape), ink),
+        (turned(at, half - Vec2::splat(INK), inner), fill),
     ] {
         g.add(Shape::convex_polygon(points, c, Stroke::NONE));
     }
+}
+/// How far something that asks for attention is into its nudge: mostly at
+/// rest, with a short swing now and then. Schedules the frames it needs.
+fn nudge(ctx: &egui::Context) -> f32 {
+    /// Seconds from one nudge to the next, how long it lasts, and its swings.
+    const EVERY: f64 = 5.;
+    const LASTS: f64 = 0.9;
+    const SWINGS: f32 = 2.;
+    if ctx.style().animation_time == 0. {
+        return 0.;
+    }
+    let t = ctx.input(|i| i.time) % EVERY;
+    if t >= LASTS {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(EVERY - t));
+        return 0.;
+    }
+    ctx.request_repaint();
+    let x = (t / LASTS) as f32;
+    (x * TAU * SWINGS).sin() * (1. - x)
 }
 /// Tilt of a caption stuck on a cover.
 const CAPTION_TILT: f32 = -0.02;
@@ -409,7 +479,14 @@ pub fn tilted_caption(g: &Painter, at: Pos2, text: &str, width: f32, p: &Palette
     job.wrap.max_rows = 3;
     let words = g.layout_job(job);
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
-    tilted_box(g, r.center(), r.size() / 2., CAPTION_TILT, p.caption, p.ink);
+    tilted_box(
+        g,
+        r.center(),
+        r.size() / 2.,
+        (0., CAPTION_TILT),
+        p.caption,
+        p.ink,
+    );
     g.add(
         TextShape::new(r.min + pad, words, p.ink)
             .with_angle_and_anchor(CAPTION_TILT, Align2::CENTER_CENTER),
@@ -535,45 +612,59 @@ pub enum Pow {
 /// A lettered button that sits on a hard shadow: it lifts on hover and is
 /// pressed down onto the shadow while held.
 pub fn pow(ui: &mut Ui, text: &str, kind: Pow, size: f32, p: &Palette) -> Response {
+    let words = ui
+        .painter()
+        .layout_job(lettered(text, size, C::PLACEHOLDER, 0.05));
+    let face = words.size() + (BUTTON_PAD + Vec2::splat(LINE_INK)) * 2.;
+    // One point of room above and left for the hover lift, and the shadow below.
+    let (r, _) = ui.allocate_exact_size(face + Vec2::splat(HARD_SHADOW + 2.), Sense::hover());
+    let body = Rect::from_min_size(r.min + Vec2::splat(1.), face);
+    pow_at(ui, body, text, text, kind, size, p)
+}
+/// The same button filling `body`, with its shadow outside it. `name` says
+/// more than the words on it where that helps.
+pub fn pow_at(
+    ui: &Ui,
+    body: Rect,
+    name: &str,
+    text: &str,
+    kind: Pow,
+    size: f32,
+    p: &Palette,
+) -> Response {
     let (fill, ink) = match kind {
         Pow::Yellow => (p.yellow, p.ink),
         Pow::Red => (p.red, C::WHITE),
         Pow::Blue => (p.blue, C::WHITE),
         Pow::Plain => (p.balloon, p.words),
     };
-    let words = ui.painter().layout_job(lettered(text, size, ink, 0.05));
-    let pad = BUTTON_PAD + Vec2::splat(LINE_INK);
-    let face = words.size() + pad * 2.;
-    // One point of room above and left for the hover lift, and the shadow below.
-    let (r, res) = ui.allocate_exact_size(face + Vec2::splat(HARD_SHADOW + 2.), Sense::click());
-    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
-    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
-    if ui.is_rect_visible(r) {
-        let enabled = ui.is_enabled();
-        let (lift, drop) = if !enabled {
-            (0., HARD_SHADOW)
-        } else if res.is_pointer_button_down_on() {
-            (3., 1.)
-        } else if res.hovered() {
-            (-1., HARD_SHADOW + 1.)
-        } else {
-            (0., HARD_SHADOW)
-        };
-        let mut g = ui.painter().clone();
-        if !enabled {
-            g.multiply_opacity(DISABLED);
-        }
-        let body = Rect::from_min_size(r.min + Vec2::splat(1. + lift), face);
-        g.rect_filled(body.translate(Vec2::splat(drop)), BUTTON_ROUND, p.shadow);
-        g.rect(
-            body,
-            BUTTON_ROUND,
-            fill,
-            Stroke::new(LINE_INK, p.ink),
-            StrokeKind::Inside,
-        );
-        g.galley(body.center() - words.size() / 2., words, ink);
+    let place = (body.left().round() as i32, body.top().round() as i32);
+    let res = design::hit(ui, body, name, (name, place));
+    let enabled = ui.is_enabled();
+    let (lift, drop) = if !enabled {
+        (0., HARD_SHADOW)
+    } else if res.is_pointer_button_down_on() {
+        (3., 1.)
+    } else if res.hovered() {
+        (-1., HARD_SHADOW + 1.)
+    } else {
+        (0., HARD_SHADOW)
+    };
+    let mut g = ui.painter().clone();
+    if !enabled {
+        g.multiply_opacity(DISABLED);
     }
+    let body = body.translate(Vec2::splat(lift));
+    g.rect_filled(body.translate(Vec2::splat(drop)), BUTTON_ROUND, p.shadow);
+    g.rect(
+        body,
+        BUTTON_ROUND,
+        fill,
+        Stroke::new(LINE_INK, p.ink),
+        StrokeKind::Inside,
+    );
+    let words = g.layout_job(lettered(text, size, ink, 0.05));
+    g.galley(body.center() - words.size() / 2., words, ink);
     res
 }
 
@@ -625,30 +716,23 @@ pub fn frame(g: &Painter, r: Rect, fill: C, p: Paint) {
     g.rect(r, 2., fill, (LINE_INK, ink), StrokeKind::Inside);
 }
 
-/// A printed page with a curled bottom-right corner showing the ground.
-pub fn page(g: &Painter, r: Rect, p: &Palette) {
-    const CURL: f32 = 58.;
-    g.rect(
-        r,
-        3.,
-        p.paper,
-        Stroke::new(PAGE_EDGE, p.paper_edge),
-        StrokeKind::Outside,
-    );
+/// The curled bottom-right corner of the printed page `r`.
+pub fn curl(g: &Painter, r: Rect, p: &Palette) {
+    const SIZE: f32 = 40.;
     let corner = r.right_bottom();
-    let fold = [
-        corner - vec2(CURL, 0.),
-        corner - vec2(0., CURL),
-        corner - vec2(CURL, CURL) + vec2(6., 6.),
-    ];
+    let (across, down) = (corner - vec2(SIZE, 0.), corner - vec2(0., SIZE));
+    // The ground shows where the corner lifted, and the paper's back folds in.
     g.add(Shape::convex_polygon(
-        vec![corner - vec2(CURL, 0.), corner, corner - vec2(0., CURL)],
+        vec![across, corner, down],
         p.ground,
         Stroke::NONE,
     ));
-    g.add(Shape::convex_polygon(
-        fold.to_vec(),
-        p.paper_edge,
-        Stroke::NONE,
-    ));
+    let tip = corner - Vec2::splat(SIZE * 0.86);
+    for (shift, c) in [(-3., C::from_black_alpha(34)), (0., p.paper_edge)] {
+        g.add(Shape::convex_polygon(
+            vec![across, tip + Vec2::splat(shift), down],
+            c,
+            Stroke::NONE,
+        ));
+    }
 }

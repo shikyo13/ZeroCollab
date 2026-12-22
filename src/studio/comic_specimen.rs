@@ -27,7 +27,8 @@ fn draw(ctx: &egui::Context, sheet: &mut Sheet) {
         .show(ctx, |ui| {
             let g = ui.painter().clone();
             let leaf = Rect::from_min_max(pos2(28., 22.), pos2(1252., 778.));
-            page(&g, leaf, &p);
+            g.rect_filled(leaf, 3., p.paper);
+            curl(&g, leaf, &p);
             let rows = [leaf.top() + 24., leaf.top() + 334., leaf.bottom() - 120.];
             let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
             let scout = Look::initial("codex");

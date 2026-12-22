@@ -562,7 +562,7 @@ impl Studio {
                                         hue,
                                     );
                                 } else {
-                                    icon(ui.painter(), r.center(), "Files", hue, 15.);
+                                    icon(ui.painter(), r.center(), "Document", hue, 15.);
                                 }
                                 if ui
                                     .add_enabled(

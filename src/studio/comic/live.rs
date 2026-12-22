@@ -44,7 +44,14 @@ impl Leaf {
     }
 }
 
-pub fn draw(ui: &mut Ui, show: &Show, leaf: &mut Leaf, p: Paint) -> Option<Act> {
+/// Draws the page being read, then its controls with `tools` among them.
+pub fn draw(
+    ui: &mut Ui,
+    show: &Show,
+    leaf: &mut Leaf,
+    p: Paint,
+    tools: impl FnOnce(&mut Ui),
+) -> Option<Act> {
     let c = Palette::new(p.look);
     let clock = ui.input(|i| i.time);
     let earlier = show.events.len().div_ceil(PER_PAGE);
@@ -85,6 +92,8 @@ pub fn draw(ui: &mut Ui, show: &Show, leaf: &mut Leaf, p: Paint) -> Option<Act> 
     ui.add_space(10.);
     ui.horizontal_wrapped(|ui| {
         let pages = earlier + 1;
+        tools(ui);
+        ui.add_space(8.);
         let older = ui.add_enabled(leaf.back < earlier, egui::Button::new("Earlier page"));
         if older.clicked() {
             leaf.turn(leaf.back + 1, clock);

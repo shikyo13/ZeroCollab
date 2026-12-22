@@ -270,8 +270,9 @@ const TAPE: &str = "Tape";
 const NAMEPLATE: &str = "Nameplate";
 const LIT: &str = "Lit";
 const DOTS: &str = "Dots";
-/// Windows' own interface face, for the comic's sidebar.
+/// Windows' own interface faces, for the comic's chrome.
 const PLAIN: &str = "Plain";
+const PLAIN_BOLD: &str = "Plain bold";
 /// How much larger each small-bodied face is drawn, so one size reads the
 /// same in every look.
 const BANGERS_SCALE: f32 = 1.14;
@@ -321,9 +322,11 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
         let list = defs.families[like].clone();
         defs.families.insert(FontFamily::Name(name.into()), list);
     }
-    let plain = FontFamily::Name(PLAIN.into());
-    defs.families
-        .insert(plain.clone(), defs.families[&body].clone());
+    let [plain, plain_bold] = [PLAIN, PLAIN_BOLD].map(|name| FontFamily::Name(name.into()));
+    for family in [&plain, &plain_bold] {
+        defs.families
+            .insert(family.clone(), defs.families[&body].clone());
+    }
     let mut add = |family: &FontFamily, name: &str, data: Vec<u8>| {
         defs.font_data
             .insert(name.into(), egui::FontData::from_owned(data).into());
@@ -334,7 +337,8 @@ pub fn fonts(ctx: &egui::Context, style: super::Style) {
     for (name, family) in [
         ("segoeui", &body),
         ("seguisb", &bold),
-        ("seguisb", &plain),
+        ("segoeui", &plain),
+        ("seguisb", &plain_bold),
         ("consola", &FontFamily::Monospace),
     ] {
         if let Some(data) = system_face(name) {
@@ -386,6 +390,15 @@ pub fn dots(size: f32) -> FontId {
 /// Plain interface lettering, in either look.
 pub fn plain(size: f32) -> FontId {
     family(PLAIN, size)
+}
+pub fn plain_bold(size: f32) -> FontId {
+    family(PLAIN_BOLD, size)
+}
+/// The name at the top of a page, `size` points on the console.
+pub fn page_title(p: Paint, name: &str, size: f32) -> T {
+    /// Lettering of a page's name in the comic.
+    const COMIC: f32 = 32.;
+    title(name, if p.comic() { COMIC } else { size })
 }
 pub fn title(s: impl Into<String>, size: f32) -> T {
     T::new(s).font(bold(size))
@@ -478,6 +491,8 @@ pub fn hit(ui: &Ui, r: Rect, name: &str, key: impl std::hash::Hash) -> Response 
     });
     response
 }
+/// Page symbols are drawn on a 24 point grid, the others on one of 20.
+const GRID: f32 = 20. / 24.;
 pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
     let a = |x: f32, y: f32| at + vec2(x - 10., y - 10.) * (s / 20.);
     let pen = Stroke::new(1.65 * s / 20., c);
@@ -509,7 +524,24 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             path(&[(14., 3.), (16., 4.), (16., 8.), (14., 9.)]);
             path(&[(16., 11.), (19., 13.), (19., 17.)]);
         }
-        "Overview" | "Project settings" => {
+        "Overview" | "Home" => {
+            for (x, y, w, h) in [
+                (3., 3., 8., 8.),
+                (13., 3., 8., 5.),
+                (13., 10., 8., 11.),
+                (3., 13., 8., 8.),
+            ] {
+                boxy(x * GRID, y * GRID, (x + w) * GRID, (y + h) * GRID);
+            }
+        }
+        "Settings" => {
+            circ(10., 10., 2.7);
+            for i in 0..8 {
+                let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                line(g, at + v * s * 0.27, at + v * s * 0.39, c, pen.width);
+            }
+        }
+        "Project settings" => {
             for x in [2., 11.5] {
                 for y in [2., 11.5] {
                     boxy(x, y, x + 6.5, y + 6.5)
@@ -517,19 +549,25 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             }
         }
         "Board" | "Tasks" | "Columns" => {
-            boxy(1.8, 2.5, 18.2, 17.5);
-            path(&[(7.2, 3.), (7.2, 17.)]);
-            path(&[(12.8, 3.), (12.8, 17.)])
+            for (x, w, h) in [(3., 5., 16.), (10., 5., 11.), (17., 4., 7.)] {
+                boxy(x * GRID, 4. * GRID, (x + w) * GRID, (4. + h) * GRID);
+            }
         }
-        "Live" | "Live activity" => path(&[
-            (0.5, 10.),
-            (4.7, 10.),
-            (8., 2.5),
-            (12., 17.5),
-            (15., 10.),
-            (19.5, 10.),
-        ]),
-        "Rooms" | "Room" | "Home" => {
+        "Live" | "Live activity" => {
+            circ(10., 10., 1.9);
+            for (reach, half) in [(5., 0.785), (8.2, 0.785)] {
+                for side in [0., std::f32::consts::PI] {
+                    let arc = (0..=8)
+                        .map(|i| {
+                            let turn = side - half + half * 2. * i as f32 / 8.;
+                            at + Vec2::angled(turn) * reach * s / 20.
+                        })
+                        .collect();
+                    g.add(Shape::line(arc, pen));
+                }
+            }
+        }
+        "Rooms" | "Room" => {
             path(&[
                 (1., 9.),
                 (10., 2.),
@@ -640,7 +678,16 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             (4., 4.),
             (8., 2.),
         ]),
-        "Files" | "Projects" => {
+        "Files" => path(&[
+            (2.5, 5.),
+            (8.3, 5.),
+            (10., 6.7),
+            (17.5, 6.7),
+            (17.5, 15.8),
+            (2.5, 15.8),
+            (2.5, 5.),
+        ]),
+        "Document" | "Projects" => {
             path(&[
                 (3., 2.),
                 (12., 2.),
@@ -687,6 +734,13 @@ pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
     match p.look.style {
         super::Style::Comic => super::comic::key(g, r, press, p),
         super::Style::Console => super::console::cap(g, r, press, p),
+    }
+}
+/// The rest of `ui` as a part of the page with an edge of its own.
+pub fn module(ui: &mut Ui, p: Paint) -> Ui {
+    match p.look.style {
+        super::Style::Comic => super::comic::inset(ui, &super::comic::Palette::new(p.look)),
+        super::Style::Console => super::console::inset(ui, p),
     }
 }
 /// A button that stays down while it is on, for a row of an egui layout.

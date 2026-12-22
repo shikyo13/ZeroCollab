@@ -405,7 +405,9 @@ impl Studio {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let act = match p.look.style {
-                    Style::Comic => comic::live::draw(ui, &show, &mut leaf, p),
+                    Style::Comic => comic::live::draw(ui, &show, &mut leaf, p, |ui| {
+                        watch = self.live_tools(ui);
+                    }),
                     Style::Console => console::live::draw(ui, &show, p, |ui| {
                         watch = self.live_tools(ui);
                     }),

@@ -133,13 +133,40 @@ fn card_height(card: &Card, list: bool) -> f32 {
     } else if card.lane == 4 {
         44.
     } else {
-        let live = card.data["job"]["state"] == "running"
-            && card.data["job"]["sealed"] != 1
-            && card.data["job"]["sealed"] != true;
+        let live = at_work(&card.data);
         let chips = !signals(&card.data).is_empty() || !items(&card.data, "labels").is_empty();
         let blank = !live && card_hint(card, false).is_empty();
         (if live { 166. } else { 114. }) + if chips { CHIP_ROW } else { 0. }
             - if blank { HINT_ROW } else { 0. }
+    }
+}
+
+/// Whether a turn is running whose work may be shown.
+fn at_work(t: &V) -> bool {
+    let job = &t["job"];
+    job["state"] == "running" && job["sealed"] != 1 && job["sealed"] != true
+}
+/// What a comic card says.
+fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a> {
+    let t = &item.data;
+    let owner = item.owner();
+    let done = item.lane == 4;
+    comic::board::CardText {
+        title: field(t, "title"),
+        who: if owner.is_empty() {
+            "Unassigned".into()
+        } else {
+            dashboard::sentence(owner)
+        },
+        look: (!owner.is_empty()).then(|| crew.look(owner)),
+        hint: if done { "" } else { card_hint(item, false) },
+        trouble: t["job"]["state"] == "failed",
+        priority: (!done && item.priority <= 2).then_some(item.priority as u64),
+        age: age(t["updated"].as_f64().unwrap_or(0.)),
+        waits: awaits_owner(item),
+        doing: at_work(t).then(|| activity_words(field(&t["job"], "tool"), field(&t["job"], "phase"))),
+        marks: if done { 0 } else { signals(t).len() },
+        tags: !done && !items(t, "labels").is_empty(),
     }
 }
 
@@ -196,7 +223,7 @@ fn card_hint(item: &Card, list: bool) -> &str {
     }
 }
 
-const CHIP_ROW: f32 = 22.;
+pub(super) const CHIP_ROW: f32 = 22.;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Glyph {
@@ -481,77 +508,38 @@ pub(super) fn age(updated: f64) -> String {
         format!("{}mo", (s / (86400. * 30.)) as u64)
     }
 }
-pub(super) fn task_row(
-    ui: &mut egui::Ui,
+/// A card as a row of the list, in either look, or as a cartridge in the
+/// console's rack.
+#[expect(clippy::too_many_arguments, reason = "One drawing with its place")]
+fn rack_card(
+    ui: &egui::Ui,
+    g: &egui::Painter,
+    q: egui::Rect,
     item: &Card,
-    selected: bool,
+    face: &CardFace,
+    look: crew::Look,
+    light: bool,
     p: Paint,
-    list: bool,
-    crew: &crew::Crew,
-    placed: Option<&super::board_motion::Placed>,
-) -> bool {
-    let b = design::block(ui, card_height(item, list));
-    if !ui.is_rect_visible(b) {
-        return false;
-    }
-    let light = p.light;
-    // Cartridges are dark in either finish.
-    let p = if p.comic() { p } else { p.on_dark() };
-    let res = ui.interact(
-        b,
-        ui.make_persistent_id(("task", item.id())),
-        Sense::click_and_drag(),
-    );
+) {
     let t = &item.data;
     let name = field(t, "title");
-    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, res.enabled(), name));
-    if res.drag_started() {
-        res.dnd_set_drag_payload(item.id().to_owned());
-    }
-    // The hit area stays at the card's real place; only the drawing moves.
-    let (b, alpha, cue, changed) =
-        placed.map_or((b, 1., false, 0.), |m| (m.rect, m.alpha, m.cue, m.changed));
-    let mut g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
-    g.set_opacity(alpha);
-    let owner = item.owner();
-    let look = crew.look(owner);
-    let color = if owner.is_empty() {
-        p.quiet
-    } else {
-        look.hue(p.light)
-    };
     let job = &t["job"];
-    let active = job["state"] == "running";
-    let sealed = job["sealed"] == 1 || job["sealed"] == true;
-    let x = b.left() + 12.;
-    let y = b.top();
-    let ink = p.ink;
-    let live = active && !sealed;
-    let focus = res.has_focus() || selected;
-    let q = b.shrink(1.);
-    let face = CardFace {
-        hue: color,
-        owned: !owner.is_empty(),
-        active,
-        focus,
-        hovered: res.hovered(),
-        done: item.lane == 4,
-        list,
-    };
+    let owner = item.owner();
+    let (color, ink, list, active) = (face.hue, p.ink, face.list, face.active);
+    let live = at_work(t);
+    let (x, y) = (q.left() + 11., q.top() - 1.);
     if p.comic() {
-        comic::board::card(&g, q, &face, p);
+        comic::board::ground(g, q, face, p);
     } else {
-        console::board::card(&g, q, &face, p);
+        console::board::card(g, q, face, p);
     }
     let font = egui::FontId::proportional;
     let done = item.lane == 4 && !list;
     let wide = list && q.width() > 355.;
-    let muted = if !p.comic() {
-        console::board::tape_ink(light)
-    } else if done {
-        p.quiet
-    } else {
+    let muted = if p.comic() {
         ink
+    } else {
+        console::board::tape_ink(light)
     };
     let mine = awaits_owner(item);
     let right = q.right() - 12.;
@@ -570,9 +558,9 @@ pub(super) fn task_row(
     let center = egui::pos2(a, ay);
     if owner.is_empty() {
         g.circle_stroke(center, 9., (1., p.line));
-        design::center(&g, a, ay, "+", font(13.), p.quiet);
+        design::center(g, a, ay, "+", font(13.), p.quiet);
     } else {
-        look.draw(&g, p.face, center, 24.);
+        look.draw(g, p.face, center, 24.);
         if active {
             let t = ui.input(|i| i.time) as f32;
             let beat = if ui.style().animation_time == 0. {
@@ -597,11 +585,7 @@ pub(super) fn task_row(
             age(t["updated"].as_f64().unwrap_or(0.))
         };
         let room = if mine && !list {
-            if p.comic() {
-                comic::board::needs_you(&g, right, ay, p);
-            } else {
-                console::board::needs_you(&g, right, ay);
-            }
+            console::board::needs_you(g, right, ay);
             90.
         } else if stamp.is_empty() {
             0.
@@ -617,7 +601,7 @@ pub(super) fn task_row(
                 + 8.
         };
         design::text_rect(
-            &g,
+            g,
             design::rect(a + 17., ay - 9., right - a - 15. - room, 20.),
             &label,
             design::bold(13.),
@@ -626,14 +610,9 @@ pub(super) fn task_row(
         );
     }
     let end = if wide || done { a - 23. } else { right };
-    let stamped = done && p.comic() && q.width() > 235.;
-    if stamped {
-        comic::board::done(&g, a - 14., ay, p);
-    }
-    let end = if stamped { end - 46. } else { end };
     let pips = !p.comic() && !done && item.priority <= 2;
     if pips && wide {
-        console::board::pips(&g, end - 4., q.center().y, item.priority);
+        console::board::pips(g, end - 4., q.center().y, item.priority);
     }
     let end = if pips { end - 38. } else { end };
     let priority = if !done && p.comic() && item.priority <= 2 {
@@ -643,7 +622,7 @@ pub(super) fn task_row(
     };
     let width = end - x;
     let heading = if p.comic() {
-        design::bold(if done { 13.5 } else { 14.5 })
+        design::bold(14.5)
     } else {
         design::tape(12.5)
     };
@@ -658,20 +637,16 @@ pub(super) fn task_row(
         let tail = if pips && !wide { 38. } else { 0. };
         let height = if single { 26. } else { 38. };
         let strip = design::rect(x - 5., top, width + tail + 10., height);
-        console::board::label_strip(&g, strip, p);
+        console::board::label_strip(g, strip, p);
         if pips && !wide {
-            console::board::pips(&g, right + 3., top + 13., item.priority);
+            console::board::pips(g, right + 3., top + 13., item.priority);
         }
     }
     design::text_rect(
-        &g,
+        g,
         design::rect(
             x,
-            y + match (p.comic(), done) {
-                (true, true) => 13.,
-                (true, false) => 10.,
-                (false, _) => 14.,
-            },
+            y + if p.comic() { 10. } else { 14. },
             width,
             if list || done { 21. } else { 41. },
         ),
@@ -695,7 +670,7 @@ pub(super) fn task_row(
             1
         };
         design::text_rect(
-            &g,
+            g,
             design::rect(
                 x,
                 y + if list { 38. } else { HINT_TOP },
@@ -709,13 +684,13 @@ pub(super) fn task_row(
         );
         let mut below = y + if list { 38. } else { HINT_TOP } + rows as f32 * HINT_ROW;
         if !list {
-            below = chip_row(&g, t, x, right, below, p);
+            below = chip_row(g, t, x, right, below, p);
         }
         if live && !list {
             let detail = activity_words(field(job, "tool"), field(job, "phase"));
             g.hline(x..=right, below + 7., (1., p.line));
             design::text_rect(
-                &g,
+                g,
                 design::rect(x, below + 15., width, 19.),
                 detail,
                 font(12.5),
@@ -723,6 +698,74 @@ pub(super) fn task_row(
                 1,
             );
         }
+    }
+}
+pub(super) fn task_row(
+    ui: &mut egui::Ui,
+    item: &Card,
+    selected: bool,
+    p: Paint,
+    list: bool,
+    crew: &crew::Crew,
+    placed: Option<&super::board_motion::Placed>,
+) -> bool {
+    let height = if list || !p.comic() {
+        card_height(item, list)
+    } else {
+        ui.available_height()
+    };
+    let b = design::block(ui, height);
+    if !ui.is_rect_visible(b) {
+        return false;
+    }
+    let light = p.light;
+    // Cartridges are dark in either finish.
+    let p = if p.comic() { p } else { p.on_dark() };
+    let res = ui.interact(
+        b,
+        ui.make_persistent_id(("task", item.id())),
+        Sense::click_and_drag(),
+    );
+    let t = &item.data;
+    let name = field(t, "title");
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, res.enabled(), name));
+    if res.drag_started() {
+        res.dnd_set_drag_payload(item.id().to_owned());
+    }
+    // The hit area stays at the card's real place; only the drawing moves.
+    let (b, alpha, cue, changed) =
+        placed.map_or((b, 1., false, 0.), |m| (m.rect, m.alpha, m.cue, m.changed));
+    let mut g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
+    g.set_opacity(alpha);
+    let owner = item.owner();
+    let look = crew.look(owner);
+    // Tints on comic paper start from the bright colours.
+    let color = if owner.is_empty() {
+        p.quiet
+    } else {
+        look.hue(p.light && !p.comic())
+    };
+    let job = &t["job"];
+    let active = job["state"] == "running";
+    let sealed = job["sealed"] == 1 || job["sealed"] == true;
+    let ink = p.ink;
+    let q = b.shrink(1.);
+    let face = CardFace {
+        hue: color,
+        owned: !owner.is_empty(),
+        active,
+        focus: res.has_focus() || selected,
+        hovered: res.hovered(),
+        done: item.lane == 4,
+        list,
+    };
+    if p.comic() && !list {
+        let text = card_text(item, crew);
+        comic::board::card(&g, q, &face, &text, p, |left, right, top| {
+            chip_row(&g, t, left, right, top, p);
+        });
+    } else {
+        rack_card(ui, &g, q, item, &face, look, light, p);
     }
     // Arrival cue (pre-Rust .bd-motion-cue) and the changed ring (.bd-card-changed).
     if cue {
@@ -858,7 +901,7 @@ impl Studio {
     fn board_tools(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
         ui.horizontal_wrapped(|ui| {
             if !narrow {
-                ui.label(design::title("Board", 23.));
+                ui.label(design::page_title(p, "Board", 23.));
                 ui.add_space(10.);
             }
             let width = (ui.available_width() - 335.).clamp(110., 300.);
@@ -966,7 +1009,7 @@ impl Studio {
             res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &words));
             let g = ui.painter();
             if p.comic() {
-                comic::board::heading(g, r, name, n, p.stages[i], roll, p);
+                comic::board::heading(g, r, name, n, roll, p);
             } else {
                 console::board::heading(g, r, name, n, p.on_dark().stages[i], roll, p);
             }
@@ -1107,10 +1150,7 @@ impl Studio {
                     }
                     let g = cell.painter();
                     if p.comic() {
-                        comic::board::column(g, zone, p.stages[i], over, p);
-                        if lane.is_empty() {
-                            comic::board::empty(g, zone, p);
-                        }
+                        comic::board::column(g, zone, over, p);
                     } else {
                         console::board::column(g, zone, p.stages[i], over, p);
                     }
@@ -1188,7 +1228,11 @@ impl Studio {
                                     let width = ui.available_width();
                                     let mut y = 0.;
                                     for c in lane {
-                                        let h = card_height(c, false);
+                                        let h = if p.comic() {
+                                            card_text(c, &self.crew).height(ui.painter(), width - 2., p) + 2.
+                                        } else {
+                                            card_height(c, false)
+                                        };
                                         let target =
                                             follow.as_ref().is_some_and(|(id, _)| id == c.id());
                                         if target || y + h >= view.top() && y <= view.bottom() {
