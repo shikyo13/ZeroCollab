@@ -63,6 +63,74 @@ fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) ->
 }
 
 #[test]
+fn live_agent_opens_its_task_after_a_handoff() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.connected = true;
+    app.loading = false;
+    app.page = Page::Live;
+    app.board
+        .reset(json!({
+            "project_id":"home","stream_id":"main","rev":1,
+            "tasks":[{"id":"t","title":"Replicate the result","status":"working","owner":"opus"}]
+        }))
+        .unwrap();
+    for (order, name) in ["codex", "gemini", "opus", "auditor"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut person = json!({"id":name,"name":name,"order":order,"state":"idle"});
+        if name == "opus" {
+            person["state"] = json!("working");
+            person["task_id"] = json!("t");
+            person["task_title"] = json!("Replicate the result");
+        }
+        app.live.person(person);
+    }
+    app.live
+        .link(json!({"id":"h","kind":"handoff","from":"codex","to":"opus","task_id":"t"}));
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut time = 0.02;
+    step(&ctx, &mut app, vec![], time);
+    time += 0.02;
+    let out = step(&ctx, &mut app, vec![], time);
+    let target = find_bounds_by_label(&out, "Open task for @opus: Replicate the result").unwrap();
+    click_at(&ctx, &mut app, target.center(), &mut time);
+    assert!(app.page == Page::Board);
+    assert_eq!(app.selected, "t");
+}
+
+#[test]
+fn home_and_project_settings_open_from_the_sidebar() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.connected = true;
+    app.loading = false;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut time = 0.02;
+    step(&ctx, &mut app, vec![], time);
+    time += 0.02;
+    let out = step(&ctx, &mut app, vec![], time);
+    let home = find_bounds_by_label(&out, "Home").unwrap();
+    let board = find_bounds_by_label(&out, "Board").unwrap();
+    let settings = find_bounds_by_label(&out, "Settings").unwrap();
+    assert!(home.bottom() <= board.top() && board.bottom() <= settings.top());
+    click_at(&ctx, &mut app, home.center(), &mut time);
+    assert!(app.page == Page::Overview);
+    click_at(&ctx, &mut app, settings.center(), &mut time);
+    assert!(app.page == Page::Rooms);
+    assert_eq!(app.admin.tab, 0);
+}
+
+#[test]
 fn mouse_click_send_restores_chat_composer_focus() {
     let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
@@ -131,6 +199,13 @@ fn mouse_click_send_restores_chat_composer_focus() {
         app.message, "Second message",
         "Composer lost focus after physical mouse click on Send"
     );
+    t += 0.02;
+    step(&ctx, &mut app, vec![Event::Text(" 🙂 @ne".into())], t);
+    t += 0.02;
+    let options = step(&ctx, &mut app, vec![], t);
+    let neon = find_bounds_by_label(&options, "@neon").expect("Missing mention completion");
+    click_at(&ctx, &mut app, neon.center(), &mut t);
+    assert_eq!(app.message, "Second message 🙂 @neon ");
 }
 
 #[test]

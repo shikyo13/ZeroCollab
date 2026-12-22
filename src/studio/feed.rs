@@ -2,6 +2,47 @@ use super::board_view::secondary;
 use super::*;
 use egui::{ScrollArea, TextEdit};
 
+fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut String, agents: &V) {
+    if !edit.has_focus() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        return;
+    }
+    let Some(mut state) = TextEdit::load_state(ui.ctx(), edit.id) else { return };
+    let Some(cursor) = state.cursor.char_range().filter(|r| r.is_empty()) else { return };
+    let Some((span, typed)) = crate::mentions::fragment(message, cursor.primary.index) else { return };
+    let prefix = typed.to_ascii_lowercase();
+    let names: Vec<_> = crate::mentions::choices(agents).into_iter()
+        .filter(|n| n.starts_with(&prefix) && *n != prefix)
+        .collect();
+    let Some(first) = names.first() else { return };
+    let mut selected = (edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)))
+        .then_some(*first);
+    egui::Area::new(edit.id.with("mentions"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(edit.rect.left_top())
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(edit.rect.width());
+                ui.horizontal_wrapped(|ui| {
+                    for name in names {
+                        if ui.button(format!("@{name}")).clicked() {
+                            selected = Some(name);
+                        }
+                    }
+                });
+            });
+        });
+    if let Some(name) = selected {
+        let space = if span.end == message.len() { " " } else { "" };
+        let replacement = format!("@{name}{space}");
+        let index = message[..span.start].chars().count() + replacement.chars().count();
+        message.replace_range(span, &replacement);
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(index))));
+        state.store(ui.ctx(), edit.id);
+        edit.request_focus();
+    }
+}
+
 impl Studio {
     pub(super) fn live_view(&mut self, ui: &mut egui::Ui, p: Paint) {
         let split = ui.available_width() >= 865.;
@@ -480,6 +521,11 @@ impl Studio {
                         self.resources.tab = 0;
                         ui.close();
                     }
+                    if ui.button("Shared browser").clicked() {
+                        self.resources.drawer = true;
+                        self.resources.tab = 3;
+                        ui.close();
+                    }
                     if ui.button("Web research").clicked() {
                         self.resources.drawer = true;
                         self.resources.tab = 2;
@@ -667,6 +713,10 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                                 !self.locked && (self.native || !self.pending),
                                 TextEdit::multiline(&mut self.message)
                                     .id(editor)
+                                    .return_key(egui::KeyboardShortcut::new(
+                                        if self.native { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                                        egui::Key::Enter,
+                                    ))
                                     .desired_width(width)
                                     .desired_rows(3)
                                     .hint_text(hint),
@@ -677,19 +727,22 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                         edit.request_focus();
                         if self.dictating(){self.voice.cancel();}else{self.voice.show=true;}
                     }
-                    let address=if self.native{
-                        self.message.split_whitespace().next().and_then(|w|w.strip_prefix('@')).map(|v|v.trim_end_matches([',',':'])).unwrap_or(["","manager","all","all"][self.desk.route])
-                    }else{""};
+                    let addresses = if self.native {
+                        complete_address(ui, &edit, &mut self.message, &self.runtime["agents"]);
+                        crate::mentions::addresses(&self.runtime["agents"], &self.message, ["", "manager", "all", "all"][self.desk.route])
+                    } else { Vec::new() };
+                    let address = addresses.first().copied().unwrap_or_default();
                     let broadcast=address=="all";
                     let roster:Vec<_>=self.runtime["agents"].as_object().into_iter().filter(|_|broadcast)
                         .flat_map(|a|a.iter()).filter(|(_,a)|a["paused"]==false).map(|(n,_)|n.as_str()).collect();
                     let quote=self.desk.quote;
                     let panel=self.native&&self.desk.route==3;
                     let ready=available&&!self.dictating()&&(!panel||broadcast&&roster.len()>=2)&&(!self.resources.share||!address.is_empty())&&!self.message.trim().is_empty() && (!broadcast||!roster.is_empty()) && (quote.is_none()||!address.is_empty());
-                    let caption=if panel{format!("Start · {} agents",roster.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty()&&address!="manager"&&!broadcast{format!("Ask @{address}")}else if !address.is_empty(){"Ask".into()}else if self.hosted{"Send".into()}else{"Save".into()};
+                    let caption=if panel{format!("Start · {} agents",roster.len())}else if addresses.len()>1{format!("Ask {} agents",addresses.len())}else if broadcast&&roster.len()!=1{format!("Ask {} agents",roster.len())}else if !address.is_empty()&&address!="manager"&&!broadcast{format!("Ask @{address}")}else if !address.is_empty(){"Ask".into()}else if self.hosted{"Send".into()}else{"Save".into()};
                     let enter = edit.has_focus()
                         && ui.input_mut(|i| {
                             i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                || (self.native && !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
                         });
                     if ui
                         .add_enabled(
@@ -702,7 +755,7 @@ ui.checkbox(&mut self.desk.manual_rounds,"Pause between rounds");
                             .fill(p.accent()),
                         )
                         .clicked()
-                        || ready && enter && !broadcast
+                        || ready && enter
                     {
                         if self.hosted
                             && self

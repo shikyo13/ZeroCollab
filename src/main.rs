@@ -109,6 +109,20 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--reference")) {
         return reference();
     }
+    #[cfg(windows)]
+    {
+        use zerocollab::workspace::room::release::deploy;
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--apply-release")) {
+            let project = PathBuf::from(args.next().context("Missing release project")?);
+            let id = args.next().context("Missing deployment")?;
+            let pid = args.next().context("Missing desktop process")?;
+            return deploy::apply(&project, &id.to_string_lossy(), pid.to_string_lossy().parse()?);
+        }
+        if let Err(e) = deploy::cleanup() {
+            eprintln!("Update cleanup failed: {e:#}");
+        }
+    }
     let launch = source()?;
     let app = Studio::new(launch);
     let options = eframe::NativeOptions {

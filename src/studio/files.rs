@@ -256,10 +256,8 @@ impl Studio {
         });
         if root.is_empty() {
             card(ui, p, |ui| {
-                ui.label(title("Connect your project", 18.));
-                ui.small("Choose the top folder of a trusted Git checkout. Nothing is shared until you send a request.");
                 ui.horizontal_wrapped(|ui| {
-                    let label = ui.strong("Local folder");
+                    let label = ui.strong("Git folder");
                     ui.add(
                         TextEdit::singleline(&mut self.desk.folder_edit)
                             .desired_width((ui.available_width() - 170.).clamp(190., 650.)),
@@ -516,7 +514,6 @@ impl Studio {
                     ui.label(T::new(short(tree)).monospace().color(p.focus));
                 });
                 if base.is_empty() {
-                    ui.small("Open the latest commit. Your uncommitted changes stay private.");
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -609,15 +606,10 @@ impl Studio {
                         },
                     );
                 }
+                // Nothing is open yet. Main screens carry no instructions.
                 if v.is_null() {
                     ui.add_space(12.);
-                    ui.label(title("Choose the code your team can see", 21.));
-                    ui.add_space(12.);
-                    for (i,(a,b)) in [("Start a conversation","Prepare a message with the file and its revision. You choose when to send."),("Queue a change","The lead delegates. A different provider reviews the edits together. Add a read-only .test.mjs file to compare both versions locally."),("Keep your checkout","Inspect the result and choose whether to create a new local branch. Your active branch stays in place.")].iter().enumerate(){
-                        ui.label(title(*a,16.).color(p.stages[i+1]));
-                        ui.label(*b);
-                        ui.add_space(9.);
-                    }
+                    ui.label(title("Choose a file", 21.));
                     return;
                 }
                 if review && versions.len() > 1 {
@@ -758,13 +750,8 @@ impl Studio {
                                     self.files.selection.push(f);
                                 }
                             }
-                            if single {
-                                ui.small("Add to work across files, or queue this file directly.");
-                            } else {
-                                ui.colored_label(
-                                    p.stages[2],
-                                    "Preview only. Add this file to include it.",
-                                );
+                            if !single {
+                                ui.colored_label(p.stages[2], "Preview only");
                             }
                         }
                     });

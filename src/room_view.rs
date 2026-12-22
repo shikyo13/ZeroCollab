@@ -196,7 +196,7 @@ impl Room {
             FROM visible v JOIN posts p ON p.id=v.id JOIN channels c ON c.id=p.channel WHERE c.closed=0 AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=p.task AND t.visible=0) ORDER BY p.id")?;
         let records = rows(
             db,
-            "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
+            "SELECT json_object('id',id,'kind',kind,'task',task,'actor',actor,'pinned',EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id),'to',recipient,'state',state,'text',body,'revision',ref,'result',result,'proposal',(SELECT json_extract(p.operation,'$.action') FROM proposals p WHERE p.record=records.id)) FROM records WHERE NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY EXISTS(SELECT 1 FROM pinned WHERE pinned.id=records.id) DESC,(state='open') DESC,id DESC LIMIT 240",
         )?;
         index_turns(db)?;
         let receipts = rows(
@@ -233,17 +233,22 @@ impl Room {
             let engine = text(v, "engine").to_owned();
             let model = providers::profile_model(v)?.to_owned();
             let effort = providers::effort(&engine, &model, text(v, "effort")).to_owned();
-            let previous: Option<(Option<String>, bool)> = db
+            let previous: Option<(Option<String>, bool, Option<String>, Option<String>)> = db
                 .prepare_cached(
-                    "SELECT a.error, EXISTS(SELECT 1 FROM receipts r WHERE r.token=a.token)
-                 FROM attempts a WHERE actor=?1 AND model=?2 AND effort=?3
+                    "SELECT a.error, h.id IS NOT NULL, json_extract(h.preview,'$.reply.reported_model'),
+                         json_extract(h.preview,'$.reply.reported_effort')
+                 FROM attempts a LEFT JOIN receipts r ON r.token=a.token LEFT JOIN turn_headers h ON h.id=r.id
+                 WHERE a.actor=?1 AND a.model=?2 AND a.effort=?3
                  AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=a.task AND t.visible=0)
                  ORDER BY a.rowid DESC LIMIT 1",
                 )?
                 .query_row(params![k, model, effort], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .optional()?;
+            let reported = previous
+                .as_ref()
+                .map(|(_, _, model, effort)| json!({"model":model,"effort":effort}));
             let pending = jobs
                 .iter()
                 .find(|j| j["agent"] == *k && j["state"] == "queued")
@@ -270,15 +275,15 @@ impl Room {
                 ("offline", "No worker connected".to_owned())
             } else {
                 match previous {
-                    Some((Some(reason), _)) => ("interrupted", reason),
-                    Some((None, true)) => ("idle", "Last turn completed".to_owned()),
+                    Some((Some(reason), ..)) => ("interrupted", reason),
+                    Some((None, true, ..)) => ("idle", "Last turn completed".to_owned()),
                     _ => ("unverified", "No completed turn on this profile".to_owned()),
                 }
             };
             v["detail"] = json!(detail);
             v["state"] = json!(status);
             v["queued"] = json!(queued);
-            v["controls"] = json!({"selected":{"model":model,"effort":effort}});
+            v["controls"] = json!({"selected":{"model":model,"effort":effort},"reported":reported});
             let mut person =
                 json!({"id":k,"name":k,"order":index,"state":status,"model":model,"reason":detail});
             if let Some(r) = current {
@@ -307,6 +312,7 @@ impl Room {
                     .as_array()
                     .and_then(|tasks| tasks.iter().find(|t| t["id"] == last["task"]))
                 {
+                    person["task_id"] = t["id"].clone();
                     person["task_title"] = t["title"].clone();
                 } else if last["question"].is_string() {
                     person["task_title"] = last["question"].clone();
@@ -474,7 +480,11 @@ impl Room {
                     .flat_map(|o| o.keys().map(String::as_str)),
             )
             .find(|a| enabled(&c, a) && !is_paused);
-        let runtime = json!({"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        #[cfg(windows)]
+        let release_manager = release::manager(db).unwrap_or_default();
+        #[cfg(not(windows))]
+        let release_manager = String::new();
+        let runtime = json!({"release_manager":release_manager,"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
         let folders = rows(
             &self.catalog.db,
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",

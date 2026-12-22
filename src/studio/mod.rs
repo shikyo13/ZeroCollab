@@ -16,6 +16,7 @@ mod rooms;
 mod shell;
 mod stage;
 mod tools;
+pub(crate) use tools::saved_plugin;
 mod views;
 #[cfg(windows)]
 mod voice;
@@ -564,6 +565,8 @@ impl Studio {
         }
         self.board = Board::default();
         self.live = Live::default();
+        self.team = V::Null;
+        self.motion.undo = None;
         self.files = files::Files::default();
         self.resources = Default::default();
         self.tools = Default::default();
@@ -793,6 +796,11 @@ impl Studio {
                 }
                 self.room_sync(data)
             }
+            "browser" => {
+                if v["stream"] == self.board.stream {
+                    self.browser_reply(data);
+                }
+            }
             "resource" => {
                 self.pending = false;
                 if v["stream"] == self.board.stream && v["op"] == "message" {
@@ -868,12 +876,12 @@ impl Studio {
                         self.scroll_to_end = true;
                     }
                     "steer_task" => self.note.clear(),
-                    "move_card" => {
+                    "move_card" | "delete_card" => {
                         if let Some(u) = self.motion.undo.as_mut() {
                             u.confirmed = true;
                         }
                     }
-                    "undo_move" => self.receipt = "Move undone".into(),
+                    "undo_move" => self.receipt = "Undone".into(),
                     "skill" => self.desk.skill_source.clear(),
                     "lead" => self.admin.lead_dirty = false,
                     "project_add" => {
@@ -1122,11 +1130,12 @@ impl Studio {
     fn keep_running(&self) -> bool {
         self.native
             && !self.quitting
-            && self.runtime["paused"] != true
-            && items(&self.runtime, "jobs").iter().any(|j| {
-                j["state"] == "running"
-                    || (j["state"] == "queued" && self.runtime["link"]["connected"] == true)
-            })
+            && (self.runtime["link"]["background_work"] == true
+                || self.runtime["paused"] != true
+                    && items(&self.runtime, "jobs").iter().any(|j| {
+                        j["state"] == "running"
+                            || (j["state"] == "queued" && self.runtime["link"]["connected"] == true)
+                    }))
     }
     fn handle_close(&self, ctx: &egui::Context) {
         if self.keep_running() && ctx.input(|i| i.viewport().close_requested()) {
@@ -1152,6 +1161,11 @@ impl Studio {
         for i in 0..64 {
             let Some(s) = &self.session else { break };
             match s.incoming.try_recv() {
+                Ok(v) if v["type"] == "install_release" && self.native => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 Ok(v) => self.accept(v),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.session = None;
@@ -1388,8 +1402,24 @@ fn system_reduced_motion() -> bool {
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        flush_hidden_uploads(ctx, frame);
         self.draw(ctx)
+    }
+}
+
+// A minimized window has no surface to draw to, so egui-wgpu writes each
+// frame's textures and vertices to the GPU queue and then skips the submit.
+// Closing a busy room minimizes it while agents keep working and Live keeps
+// animating, so those writes would pile up by gigabytes. Submitting nothing
+// flushes them each frame without stopping the room's work.
+fn flush_hidden_uploads(ctx: &egui::Context, frame: &eframe::Frame) {
+    if ctx.input(|i| i.viewport().minimized) == Some(true)
+        && let Some(render) = frame.wgpu_render_state()
+    {
+        render
+            .queue
+            .submit(std::iter::empty::<eframe::wgpu::CommandBuffer>());
     }
 }
 
@@ -1423,6 +1453,8 @@ fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
     assert!(studio.keep_running());
     studio.runtime["paused"] = json!(true);
     assert!(!studio.keep_running());
+    studio.runtime["link"]["background_work"] = json!(true);
+    assert!(studio.keep_running());
 }
 
 #[cfg(test)]

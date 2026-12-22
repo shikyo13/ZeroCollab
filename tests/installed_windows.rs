@@ -17,6 +17,9 @@ use windows::{
     core::w,
 };
 
+// Label of the network worker's invitation field in project settings.
+const INVITATION: &str = "One-use invitation from a trusted worker";
+
 struct Com;
 impl Drop for Com {
     fn drop(&mut self) {
@@ -117,15 +120,82 @@ impl Desktop {
     // UIA Invoke does not reproduce the editor's pointer-driven focus loss.
     fn click_with_mouse(&self, name: &str) -> Result<()> {
         let el = self.find(name, Some(UIA_ButtonControlTypeId.0))?;
+        self.mouse_at(&el)?;
+        println!("mouse click {name}");
+        Ok(())
+    }
+    fn mouse_at(&self, el: &IUIAutomationElement) -> Result<()> {
+        let r = unsafe { el.CurrentBoundingRectangle() }.context("Element bounds")?;
+        self.click_point(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })
+    }
+    // Clicks a point given in client-area pixels, for controls without an accessible name.
+    fn click_client(&self, x: i32, y: i32) -> Result<()> {
+        self.click_point(self.screen(x, y)?)
+    }
+    fn screen(&self, x: i32, y: i32) -> Result<POINT> {
+        let mut pos = POINT { x, y };
+        unsafe { ClientToScreen(self.hwnd, &mut pos) }
+            .ok()
+            .context("Client to screen")?;
+        Ok(pos)
+    }
+    // Presses at one client point, moves in small steps so the app sees a
+    // drag across several frames, and releases at the other.
+    fn drag_client(&self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        const STEPS: i32 = 12;
+        const STEP_PAUSE: Duration = Duration::from_millis(30);
+        let (start, end) = (self.screen(from.0, from.1)?, self.screen(to.0, to.1)?);
+        self.check()?;
+        let button = |dwflags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: dwflags,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == self.hwnd && WindowFromPoint(start) == self.hwnd,
+                "Drag start is not in the foreground app window"
+            );
+            SetCursorPos(start.x, start.y).context("Move pointer")?;
+            ensure!(
+                SendInput(
+                    &[button(MOUSEEVENTF_LEFTDOWN)],
+                    std::mem::size_of::<INPUT>() as i32
+                ) == 1
+            );
+            for i in 1..=STEPS {
+                std::thread::sleep(STEP_PAUSE);
+                let x = start.x + (end.x - start.x) * i / STEPS;
+                let y = start.y + (end.y - start.y) * i / STEPS;
+                SetCursorPos(x, y).context("Move pointer")?;
+            }
+            std::thread::sleep(STEP_PAUSE);
+            ensure!(
+                SendInput(
+                    &[button(MOUSEEVENTF_LEFTUP)],
+                    std::mem::size_of::<INPUT>() as i32
+                ) == 1
+            );
+        }
+        Ok(())
+    }
+    fn click_point(&self, pos: POINT) -> Result<()> {
         self.check()?;
         unsafe {
-            let r = el.CurrentBoundingRectangle()?;
-            let pos = POINT {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            };
-            ensure!(GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd);
-            SetCursorPos(pos.x, pos.y)?;
+            ensure!(
+                GetForegroundWindow() == self.hwnd && WindowFromPoint(pos) == self.hwnd,
+                "Point {},{} is not in the foreground app window",
+                pos.x,
+                pos.y
+            );
+            SetCursorPos(pos.x, pos.y).context("Move pointer")?;
             let clicks = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|dwflags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -137,16 +207,16 @@ impl Desktop {
             });
             ensure!(SendInput(&clicks, std::mem::size_of::<INPUT>() as i32) == 2);
         }
-        println!("mouse click {name}");
         Ok(())
     }
     fn type_into(&self, name: &str, value: &str) -> Result<()> {
         let el = self.find(name, Some(UIA_EditControlTypeId.0))?;
-        unsafe {
-            el.SetFocus()?;
+        // Password fields refuse UIA focus; a real click focuses them.
+        if unsafe { el.SetFocus() }.is_err() {
+            self.mouse_at(&el)?;
         }
         let now = Instant::now();
-        while !unsafe { el.CurrentHasKeyboardFocus()? }.as_bool() {
+        while !unsafe { el.CurrentHasKeyboardFocus().context("Read focus")? }.as_bool() {
             ensure!(
                 now.elapsed() < Duration::from_secs(2),
                 "Field did not receive focus"
@@ -189,7 +259,8 @@ impl Desktop {
             ensure!(el.CurrentHasKeyboardFocus()?.as_bool() && GetForegroundWindow() == self.hwnd);
             ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == keys.len() as u32);
         }
-        if name == "Worker invitation" {
+        // The invitation field is a password field and exposes no text.
+        if name == INVITATION {
             return Ok(());
         }
         let entered = Instant::now();
@@ -386,7 +457,151 @@ impl Desktop {
         );
         Ok(())
     }
+    // One line per step from ZC_STEPS: click:Name, clickp:Prefix, mouse:Name, at:x,y, toggle:Name,
+    // clickedit:N, type:Field=Value, selectall, paste, find:Name, enter, wait:ms,
+    // capture:tag or dump.
+    fn steps(&self, script: &str) -> Result<()> {
+        for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (op, arg) = line.split_once(':').unwrap_or((line, ""));
+            println!("step {op}");
+            match op {
+                "click" => self.click(arg)?,
+                // Invokes the first enabled element whose name starts with the text.
+                "clickp" => {
+                    let el = self
+                        .rows()?
+                        .into_iter()
+                        .find(|row| {
+                            row.1.starts_with(arg)
+                                && unsafe { row.2.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())
+                        })
+                        .with_context(|| format!("Nothing starts with {arg:?}"))?
+                        .2;
+                    unsafe {
+                        el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?
+                            .Invoke()?;
+                    }
+                    println!("invoked {arg}...");
+                }
+                "mouse" => self.click_with_mouse(arg)?,
+                "at" => {
+                    let (x, y) = arg.split_once(',').context("Use at:x,y")?;
+                    self.click_client(x.trim().parse()?, y.trim().parse()?)?;
+                    println!("clicked at {arg}");
+                }
+                "type" => {
+                    let (field, value) = arg.split_once('=').context("Use type:Field=Value")?;
+                    self.type_into(field, value)?
+                }
+                "find" => {
+                    self.find(arg, None)?;
+                    println!("found {arg}");
+                }
+                "toggle" => {
+                    let el = self.find(arg, None)?;
+                    self.check()?;
+                    unsafe {
+                        el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                            .context("Not a toggle")?
+                            .Toggle()?;
+                    }
+                    println!("toggled {arg}");
+                }
+                "selectall" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16))?,
+                "alt" => {
+                    let key = match arg {
+                        "left" => VK_LEFT,
+                        "right" => VK_RIGHT,
+                        _ => bail!("Use alt:left or alt:right"),
+                    };
+                    self.chord(VK_MENU, key)?;
+                    println!("pressed alt+{arg}");
+                }
+                "drag" => {
+                    let n: Vec<i32> = arg
+                        .split(',')
+                        .map(|v| v.trim().parse())
+                        .collect::<Result<_, _>>()?;
+                    let [x1, y1, x2, y2] = n[..] else {
+                        bail!("Use drag:x1,y1,x2,y2")
+                    };
+                    self.drag_client((x1, y1), (x2, y2))?;
+                    println!("dragged {arg}");
+                }
+                "paste" => self.chord(VK_CONTROL, VIRTUAL_KEY(b'V' as u16))?,
+                // Clicks the Nth text box counted from the top of the tree, for unlabeled fields.
+                "clickedit" => {
+                    let n: usize = arg.parse()?;
+                    let edits: Vec<_> = self
+                        .rows()?
+                        .into_iter()
+                        .filter(|row| row.0 == UIA_EditControlTypeId.0)
+                        .collect();
+                    let el = &edits.get(n).context("No such text box")?.2;
+                    self.mouse_at(el)?;
+                    println!("clicked text box {n}");
+                }
+                "enter" => {
+                    self.check()?;
+                    let keys = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_RETURN,
+                                dwFlags: flags,
+                                ..Default::default()
+                            },
+                        },
+                    });
+                    unsafe {
+                        ensure!(
+                            GetForegroundWindow() == self.hwnd,
+                            "Test window not foreground"
+                        );
+                        ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 2);
+                    }
+                    println!("pressed enter");
+                }
+                "wait" => std::thread::sleep(Duration::from_millis(arg.parse()?)),
+                "capture" => self.capture_named(arg)?,
+                "dump" => self.dump(),
+                _ => bail!("Unknown step {op}"),
+            }
+        }
+        Ok(())
+    }
+    // Presses modifier+key in the foreground app window.
+    fn chord(&self, modifier: VIRTUAL_KEY, key: VIRTUAL_KEY) -> Result<()> {
+        self.check()?;
+        let press = |vk, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let keys = [
+            press(modifier, KEYBD_EVENT_FLAGS(0)),
+            press(key, KEYBD_EVENT_FLAGS(0)),
+            press(key, KEYEVENTF_KEYUP),
+            press(modifier, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == self.hwnd,
+                "Test window not foreground"
+            );
+            ensure!(SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 4);
+        }
+        Ok(())
+    }
     fn run(&self, phase: &str) -> Result<()> {
+        if phase == "steps" {
+            return self.steps(&env::var("ZC_STEPS")?);
+        }
         self.find("Board", None)?;
         if !matches!(
             phase,
@@ -748,9 +963,9 @@ impl Desktop {
                     self.click("Resume project")?;
                 }
                 self.click("Network worker")?;
-                self.find("Worker invitation", None)?;
+                self.find(INVITATION, None)?;
                 if phase == "netconnect" {
-                    self.type_into("Worker invitation", &env::var("ZC_BRIEF")?)?;
+                    self.type_into(INVITATION, &env::var("ZC_BRIEF")?)?;
                     self.click("Connect worker")?;
                     self.click("Live")?;
                     self.find("Work in progress", None)?;

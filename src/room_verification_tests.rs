@@ -1187,6 +1187,13 @@ fn recovery_crash_before_and_after_room_turn_steering_and_stale_tokens() -> Resu
     let f3 = scheduler::claim_for(&mut reopened.data.db, 2, Some(folder))?.context("Missing f3")?;
     let k3 = text(&f3, "key");
     assert_ne!(k3, k2);
+    // The retry is told what the cut-off attempt already did.
+    let retry_prompt = text(&f3, "prompt");
+    assert!(
+        retry_prompt.contains("Recorded actions: room_turn")
+            && retry_prompt.contains("never repeat a completed action"),
+        "retry lost the interrupted attempt's actions"
+    );
     // Defense layer 1 (select_turn): claiming the retry must clear $.turn_action immediately.
     let cleared_action: Option<String> = reopened.data.db.query_row(
         "SELECT json_extract(info,'$.turn_action') FROM jobs WHERE task=?1",

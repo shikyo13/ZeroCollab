@@ -298,10 +298,11 @@ pub fn reference_url(url: &str) -> bool {
 pub(crate) fn devices() -> V {
     V::Array(NAMES.into_iter().map(|k|json!({"name":k,"model":model(k).unwrap_or_default(),"path":executable(k).ok()})).collect())
 }
+fn user_home() -> Option<PathBuf> {
+    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
 fn executable(who: &str) -> Result<PathBuf> {
-    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .context("Missing user home")?;
+    let home = user_home().context("Missing user home")?;
     let mut paths = Vec::new();
     let cmd = match who {
         "codex" => "codex",
@@ -359,20 +360,8 @@ fn executable(who: &str) -> Result<PathBuf> {
         .with_context(|| format!("Install and sign in to {cmd} on the worker computer"))
 }
 
-pub(crate) fn effort<'a>(who: &str, model: &str, requested: &'a str) -> &'a str {
-    if who == "local" {
-        "server"
-    } else if !requested.is_empty() {
-        requested
-    } else if who == "codex" || who == "gemini" && model.ends_with("-xhigh") {
-        "xhigh"
-    } else if who == "gemini" && model.ends_with("-medium") {
-        "medium"
-    } else if who == "gemini" && model.ends_with("-low") {
-        "low"
-    } else {
-        "high"
-    }
+pub(crate) fn effort<'a>(who: &str, _model: &str, requested: &'a str) -> &'a str {
+    if who == "local" { "server" } else { requested.trim() }
 }
 
 pub(crate) fn inherit_tools(cmd: &mut Command) {
@@ -381,7 +370,6 @@ pub(crate) fn inherit_tools(cmd: &mut Command) {
     for name in [
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        "CLAUDE_CODE_EFFORT_LEVEL",
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
         "MAX_THINKING_TOKENS",
@@ -453,6 +441,10 @@ fn command(
 ) -> Result<(Command, Vec<u8>)> {
     let mut cmd = Command::new(exe);
     inherit_tools(&mut cmd);
+    let level = level.trim();
+    if !level.is_empty() {
+        cmd.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+    }
     let mut body = match who {
         "codex" => {
             cmd.arg("exec");
@@ -467,11 +459,12 @@ fn command(
                 "--dangerously-bypass-approvals-and-sandbox",
                 "-c",
                 r#"web_search="live""#,
-                "-c",
-                &format!("model_reasoning_effort={}", json!(level)),
                 "--model",
                 name,
             ]);
+            if !level.is_empty() {
+                cmd.args(["-c", &format!("model_reasoning_effort={}", json!(level))]);
+            }
             if let Some(exe) = room {
                 cmd.args([
                     "-c",
@@ -495,9 +488,10 @@ fn command(
                 "--dangerously-skip-permissions",
                 "--model",
                 name,
-                "--effort",
-                level,
             ]);
+            if !level.is_empty() {
+                cmd.args(["--effort", level]);
+            }
             if let Some(exe) = room {
                 cmd.args([
                     "--mcp-config",
@@ -513,11 +507,12 @@ fn command(
                 "--output-format",
                 "stream-json",
                 "--dangerously-skip-permissions",
-                "--effort",
-                level,
                 "--model",
                 name,
             ]);
+            if !level.is_empty() {
+                cmd.args(["--effort", level]);
+            }
             serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))?
         }
         _ => bail!("Unknown actor"),
@@ -817,11 +812,15 @@ fn parse_client(
                         tools.insert(name.to_owned());
                         progress(name, step);
                     }
-                    if step["step_type"] == "agent_response"
-                        && let Some(delta) = step["text_delta"].as_str()
-                    {
-                        text.push_str(delta);
-                        progress("Message", &json!({"text":delta}));
+                    if step["step_type"] == "agent_response" {
+                        if let Some(delta) = step["text_delta"].as_str() {
+                            text.push_str(delta);
+                            progress("Message", &json!({"text":delta}));
+                        }
+                    } else {
+                        // Messages before a tool call or a runtime notice are
+                        // progress, not the answer, as with Opus and Codex.
+                        text.clear();
                     }
                 }
                 "result" => {
@@ -831,8 +830,14 @@ fn parse_client(
                         out["conversation_id"].is_null() || out["conversation_id"] == session,
                         "Gemini session changed"
                     );
+                    // The client's response joins every message of the turn.
+                    // Keep the final message; keep the joined text as evidence.
                     if let Some(t) = out["response"].as_str().filter(|s| !s.trim().is_empty()) {
-                        text = t.into();
+                        if text.trim().is_empty() || text.trim() == t.trim() {
+                            text = t.into();
+                        } else {
+                            trailer = json!(t);
+                        }
                     }
                     usage = out["usage"].clone();
                     done = true;
@@ -894,8 +899,14 @@ pub(crate) fn room_binary() -> Result<PathBuf> {
     let mut dir = env::current_exe()?;
     dir.pop();
     #[cfg(test)]
-    if dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
+    if dir.ends_with("deps") {
         dir.pop();
+    } else if dir.ends_with("out")
+        && let Some(build) = dir.ancestors().nth(3)
+        && build.ends_with("build")
+        && let Some(profile) = build.parent() {
+        // Cargo also places unit-test executables under build/<crate>/<hash>/out.
+        dir = profile.to_owned();
     }
     Ok(dir.join(file))
 }
@@ -1004,6 +1015,69 @@ fn take_team_handoff(path: &std::path::Path, key: &str, reply: &mut V) -> Result
     Ok(())
 }
 
+// Codex exec may omit identity in its JSON stream. The CLI stores the model
+// and effort for that exact thread in its local session index. Never fill in
+// a requested setting as a reported one, or use a stale row on resume.
+fn codex_identity(index: &std::path::Path, since: i64, reply: &mut V) -> Option<()> {
+    let session = reply["session"].as_str().filter(|s| !s.is_empty())?;
+    let db = rusqlite::Connection::open_with_flags(
+        index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).ok()?;
+    let (model, effort): (Option<String>, Option<String>) = db.query_row(
+        "SELECT model,reasoning_effort FROM threads WHERE id=?1 AND updated_at>=?2",
+        rusqlite::params![session, since],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).ok()?;
+    for (field, observed) in [("reported_model", model), ("reported_effort", effort)] {
+        if reply[field].as_str().is_none_or(|s| s.trim().is_empty())
+            && let Some(value) = observed.filter(|s| !s.trim().is_empty()) {
+            reply[field] = json!(value);
+        }
+    }
+    Some(())
+}
+
+// Claude's stream never states its effort, but the CLI records it on every
+// reply in the session's own transcript. Read it from a transcript this turn
+// wrote, and never fill in a requested setting as a reported one.
+fn claude_identity(projects: &std::path::Path, since: i64, reply: &mut V) -> Option<()> {
+    if reply["reported_effort"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some(());
+    }
+    let session = reply["session"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '.']))?;
+    let name = format!("{session}.jsonl");
+    let file = std::fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .map(|dir| dir.path().join(&name))
+        .find(|path| path.is_file())?;
+    let written = std::fs::metadata(&file)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    if written < since {
+        return None;
+    }
+    let text = std::fs::read_to_string(&file).ok()?;
+    let last = text
+        .lines()
+        .rev()
+        .filter(|line| line.contains("\"effort\""))
+        .filter_map(|line| serde_json::from_str::<V>(line).ok())
+        .find(|v| v["type"] == "assistant")?;
+    let effort = last["effort"].as_str().filter(|s| !s.trim().is_empty())?;
+    reply["reported_effort"] = json!(effort);
+    Some(())
+}
+
 pub(crate) fn on_this_pc(
     frame: &V,
     stop: &AtomicBool,
@@ -1073,6 +1147,8 @@ pub(crate) fn on_this_pc(
             .env("ZEROCOLLAB_ROOM_TOOL", &tool)
             .env("ZEROCOLLAB_TURN", key);
     }
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs() as i64;
     let (status, result, errors) = runner::stream_until(
         cmd,
         body,
@@ -1090,6 +1166,21 @@ pub(crate) fn on_this_pc(
         Err(error) => bail!("{who} reply ({exit}): {error:#}. {}", explain(&errors)),
         Ok(_) => bail!("{who} exited {exit}. {}", explain(&errors)),
     };
+    if who == "codex"
+        && let Some(home) = env::var_os("CODEX_SQLITE_HOME")
+            .or_else(|| env::var_os("CODEX_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|dir| dir.join(".codex")))
+    {
+        codex_identity(&home.join("state_5.sqlite"), started, &mut parsed);
+    }
+    if who == "opus"
+        && let Some(home) = env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| user_home().map(|dir| dir.join(".claude")))
+    {
+        claude_identity(&home.join("projects"), started, &mut parsed);
+    }
     if let Some(path) = &handoff {
         take_team_handoff(path, key, &mut parsed)?;
     }
@@ -1355,6 +1446,31 @@ mod tests {
     }
 
     #[test]
+    fn cli_effort_inherits_when_blank_and_preserves_explicit_choices() -> Result<()> {
+        for who in NAMES {
+            for resume in [None, Some("session")] {
+                for value in ["", "  ", "high", "xhigh"] {
+                    let model = model(who)?;
+                    let (cmd, _) = command(who.into(), who, model, effort(who, model, value),
+                        "task", resume, None)?;
+                    let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+                    assert!(args.contains(&model));
+                    assert!(args.iter().any(|v| v.starts_with("--dangerously-")));
+                    if value.trim().is_empty() {
+                        assert!(!args.iter().any(|v| v.contains("effort")));
+                        assert!(!cmd.get_envs().any(|(k, _)| k == "CLAUDE_CODE_EFFORT_LEVEL"));
+                    } else if who == "codex" {
+                        assert!(args.contains(&format!("model_reasoning_effort={}",json!(value)).as_str()));
+                    } else {
+                        assert!(args.windows(2).any(|pair| pair == ["--effort", value]));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_clients_inherit_their_tools_and_stream_long_outputs() -> Result<()> {
         for who in NAMES {
             let (continued, _) = command(
@@ -1571,8 +1687,9 @@ mod tests {
         assert_eq!(model("codex")?, "gpt-6.3-astra");
         assert_eq!(model("opus")?, "claude-opus-5-5");
         assert_eq!(model("gemini")?, "gemini-4-neon-xhigh");
-        assert_eq!(effort("gemini", model("gemini")?, ""), "xhigh");
-        assert_eq!(effort("opus", model("opus")?, ""), "high");
+        for who in NAMES {
+            assert_eq!(effort(who, model(who)?, ""), "");
+        }
         let c = json!({"type":"thread.started","thread_id":"A"});
         let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"{}"}});
         let done = json!({"type":"turn.completed","usage":{"input_tokens":1}});

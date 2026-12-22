@@ -779,7 +779,7 @@ pub(super) fn guard(db: &Connection, cmd: &V) -> Result<()> {
 impl Room {
     pub(super) fn repository(&self) -> Result<String> {
         Ok(self.catalog.db.query_row(
-            "SELECT path FROM projects WHERE id=?1 AND active=1",
+            "SELECT path FROM projects WHERE id=?1",
             [&self.id],
             |r| r.get(0),
         )?)

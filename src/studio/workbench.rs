@@ -312,14 +312,8 @@ impl Studio {
             }
             if !waiting {
                 ui.checkbox(&mut self.desk.standby, "Stay available for new work");
-                if paused {
-                    ui.horizontal_wrapped(|ui|{
-                        if primary(ui,p,"Resume project",true){self.change(json!({"action":"resume"}));}
-                        ui.label("Then choose where your agents run. Your requests stay queued until you connect.");
-                    });
-                } else if count == 0 {
-                    ui.label("Mark a task ready on the board or address a teammate in chat.");
-                } else {
+                if paused && primary(ui, p, "Resume project", true) {
+                    self.change(json!({"action":"resume"}));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if project {
@@ -341,8 +335,7 @@ impl Studio {
                             json!({"paired":false,"standby":self.desk.standby}),
                         );
                     }
-                    if !project
-                        && cfg!(windows)
+                    if cfg!(windows)
                         && ui
                             .add_enabled(can, Button::new("Pair room"))
                             .on_hover_text(
@@ -357,17 +350,25 @@ impl Studio {
                         );
                     }
                 });
-                if project {
-                    return;
-                }
-                ui.collapsing("Network worker",|ui|{
-                    ui.small("Run zc-provider.exe --serve-room PRIVATE_IP:0 on the signed-in PC. Paste its one-use invitation below within 3 minutes. Only connect to a worker you trust with these tasks and files.");
-                    let label=ui.label("Worker invitation");
-                    ui.horizontal_wrapped(|ui|{
-                        ui.add(TextEdit::singleline(&mut self.desk.network_invite).password(true).desired_width((ui.available_width()-156.).max(140.))).labelled_by(label.id);
-                        if primary(ui,p,"Connect worker",can&&!self.desk.network_invite.trim().is_empty()){
-                            let invitation=std::mem::take(&mut self.desk.network_invite);
-                            self.control("connect","",json!({"invite":invitation.trim(),"standby":self.desk.standby}));
+                ui.collapsing("Network worker", |ui| {
+                    ui.small("On the signed-in PC, run this from the project folder.");
+                    ui.monospace("zc-provider.exe --serve-room PRIVATE_IP:0");
+                    let label = ui.label("One-use invitation from a trusted worker");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.desk.network_invite)
+                                .password(true)
+                                .desired_width((ui.available_width() - 156.).max(140.)),
+                        )
+                        .labelled_by(label.id);
+                        let ready = can && !self.desk.network_invite.trim().is_empty();
+                        if primary(ui, p, "Connect worker", ready) {
+                            let invitation = std::mem::take(&mut self.desk.network_invite);
+                            self.control(
+                                "connect",
+                                "",
+                                json!({"invite":invitation.trim(),"standby":self.desk.standby}),
+                            );
                         }
                     });
                 });
@@ -380,7 +381,7 @@ impl Studio {
         let mut show = None;
         let jobs = items(&self.runtime, "jobs");
         if jobs.is_empty() {
-            ui.label("The queue is clear. See Activity for completed turns.");
+            ui.label("Queue empty");
         }
         for j in jobs {
             let state = field(j, "state");
@@ -584,8 +585,7 @@ impl Studio {
         ui.add(TextEdit::singleline(&mut self.desk.local_model).hint_text(crate::providers::model(engine).unwrap_or("Model ID")).desired_width(255.)).labelled_by(name.id);
         if engine!="local"{
             let effort=ui.label("Effort");
-            let base=if self.desk.local_model.is_empty(){crate::providers::model(engine).unwrap_or_default()}else{&self.desk.local_model};
-            let hint=crate::providers::effort(engine,base,"");
+            let hint="CLI default";
             ui.add(TextEdit::singleline(&mut self.desk.effort).hint_text(hint).desired_width(92.)).labelled_by(effort.id);
         }
     });
@@ -602,6 +602,10 @@ impl Studio {
         if primary(ui,p,if exists{"Save profile"}else{"Add teammate"},!self.desk.handle.trim().is_empty()){
             let key=self.desk.handle.trim().to_string();
             self.control(if exists{"edit_member"}else{"add_member"},&key,json!({"name":key,"text":self.desk.role,"engine":engine,"port":self.desk.port.trim().parse::<u16>().ok(),"model":self.desk.local_model.trim(),"effort":self.desk.effort.trim(),"env_account":self.desk.env_account}));
+        }
+        if exists && ui.button("Propose a team").clicked() {
+            let drafter = self.desk.editing.clone();
+            self.control("team_draft", &drafter, json!({"text":"Assess the goal, current team and project evidence. Propose any missing roles and explain their coverage.","run":true}));
         }
         if ui.button("Cancel").clicked(){self.desk.saved("role");}
     });
@@ -648,7 +652,7 @@ impl Studio {
                 r[name]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Unreported")
+                    .unwrap_or("Unverified")
             };
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Requested");
@@ -781,7 +785,6 @@ impl Studio {
                     self.board.revision,
                     field(&self.runtime["link"], "status")
                 ));
-                ui.label("This room runs inside ZeroCollab. No web server is exposed.");
                 ui.small(format!(
                     "Repository   {}",
                     field(&self.settings, "repository")
@@ -960,11 +963,10 @@ impl Studio {
                     self.control(kind, "", json!({"text":self.desk.drafts[index].trim()}));
                 }
             });
-        } else {
-            ui.label("Request a review or a follow-up from a task’s routing panel.");
         }
         let mut pin = None;
         let mut resolve = None;
+        let mut proposal = None;
         for r in items(&self.admin.value, "records") {
             let k = field(r, "kind");
             if k != kind
@@ -1017,6 +1019,32 @@ impl Studio {
                         ui.label(field(r, "result"));
                     }
                 } else if let Some(id) = r["id"].as_i64() {
+                    let response = match (k, field(r, "proposal")) {
+                        ("room_repository", "add") => Some(("Link folder", "link_repository")),
+                        ("room_repository", "replace") => Some(("Make active", "repository")),
+                        ("room_team_builder", "member") => {
+                            Some(("Add teammate", "add_proposed_member"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((label, op)) = response {
+                        ui.horizontal_wrapped(|ui| {
+                            if primary(ui, p, label, !self.pending && (op != "repository" || !self.files.dirty())) {
+                                proposal = Some((op, String::new(), json!({"request":id})));
+                            }
+                            if op == "add_proposed_member" {
+                                ui.menu_button("Ask for a second opinion", |ui| {
+                                    for key in self.runtime["agents"].as_object().into_iter().flat_map(|o| o.keys()) {
+                                        if ui.button(format!("@{key}")).clicked() {
+                                            proposal = Some(("team_draft", key.clone(),
+                                                json!({"challenge":id,"text":"Check the proposed role against the project needs","run":true})));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
                     if self.desk.resolution == Some(id) {
                         ui.text_edit_multiline(&mut self.desk.drafts[3]);
                         if primary(ui, p, "Resolve", !self.desk.drafts[3].trim().is_empty()) {
@@ -1032,6 +1060,9 @@ impl Studio {
                     }
                 }
             });
+        }
+        if let Some((op, agent, body)) = proposal {
+            self.control(op, &agent, body);
         }
         if let Some((id, on)) = pin {
             self.control("pin", "", json!({"id":id,"enabled":on}));

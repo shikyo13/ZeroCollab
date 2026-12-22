@@ -95,7 +95,8 @@ fn zc_room_mcp_cli_and_jsonrpc_expose_and_validate_room_turn() -> Result<()> {
     assert!(tools_out.status.success());
     let advertised: V = serde_json::from_slice(&tools_out.stdout)?;
     let list = advertised.as_array().context("Expected tool array")?;
-    assert_eq!(list.len(), 15);
+    assert_eq!(list.len(), 16);
+    assert!(list.iter().any(|tool| tool["name"] == "room_browser"));
     assert!(list.iter().any(|t| t["name"] == "room_turn"));
 
     // 2. JSON-RPC MCP server in Project mode vs Loopback mode.
@@ -122,7 +123,7 @@ fn zc_room_mcp_cli_and_jsonrpc_expose_and_validate_room_turn() -> Result<()> {
         .into_iter::<V>()
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(responses.len(), 4);
-    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 16);
     assert_eq!(responses[2]["result"]["isError"], false);
     let staged_payload: V = serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap())?;
     assert_eq!(staged_payload["staged"], "handoff");

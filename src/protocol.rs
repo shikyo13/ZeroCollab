@@ -42,6 +42,19 @@ fn turn_tool() -> V {
     })
 }
 
+fn plugin_tool() -> V {
+    json!({
+        "name":"room_plugin",
+        "description":"Use saved MCP plugins. List returns available servers without starting them. Use tools with a server id for its schemas. Use call with the server id, tool name and arguments object.",
+        "inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":["list","tools","call"],"default":"list"},
+            "server":{"type":"string","default":""},
+            "tool":{"type":"string","default":""},
+            "arguments":{"type":"object","default":{}}
+        }}
+    })
+}
+
 pub fn project_tools() -> V {
     let mut list = tools().to_vec();
     for item in &mut list {
@@ -76,25 +89,34 @@ pub fn project_tools() -> V {
                 "List or load a project skill by name. Provider skills are also available."
             }
             "room_browser" => {
-                "Record a shared browser request or see outstanding requests. Use your connected browser tools for direct interaction."
+                "Use this project's shared browser. status shows tabs and control. claim takes control, release leaves the pages open for the team. open takes url. inspect returns page text and element refs. click and type take ref or x/y. type inserts text, select uses ref and option text or value in text. key takes key and modifiers (Alt 1, Ctrl 2, Meta 4, Shift 8). scroll uses delta. back, forward, reload and dialog (accept, text) act on the selected page. screenshot returns pixels and an image_url for room_image or room_markup. new_page takes optional url, select_page and close_page take page ID. An optional page targets a specific tab. stop closes the shared browser."
             }
             "room_release" => {
-                "Track a release request, its references and its status. A saved request is not a deployment."
+                "ZeroCollab updates only. Use status (optional id) or intake to read results. Use check with repository, full commit, base and reviews to test your reviewed change. Only the owner-selected release manager can handoff or archive a check_id, set disposition on a handoff_id, list, stage a reviewed commit with repository and reviews, rehearse a release_id and manifest_sha, request its installation with those fields plus expected_manifest_sha and idempotency_key, verify a deployment_id, or rollback with expected_manifest_sha and idempotency_key to the immediately preceding installation. A queued deployment restarts ZeroCollab when turns finish. Stop cancels it."
             }
             "room_repository" => {
-                "Request a repository addition or primary change. Use your own tools on connected workspaces."
+                "List linked repositories and request status with action list. Suggest an absolute path with action add (secondary) or replace (primary), reason and optional create. The owner can apply it from Requests. Check state applied before relying on the change."
             }
             "room_team_builder" => {
-                "Get the current team or send profile proposals and challenges to the owner."
+                "Use get for members, assigned drafts and proposals. Use suggest with reason and member {id, template: existing teammate handle, model, effort, background, rationale}. Submit assigned drafts or challenges with action submit, proposal_id, revision and payload {members, coverage, summary}. The owner can add each teammate from Requests."
             }
             _ => continue,
         };
         item["description"] = json!(description);
+        if item["name"] == "room_browser"
+            && let Some(fields) = item["inputSchema"]["properties"].as_object_mut()
+        {
+            fields.retain(|key, _| !matches!(key.as_str(), "fps" | "max_seconds" | "recording_id"));
+        }
+        if item["name"] == "room_repository" {
+            item["inputSchema"]["required"] = json!([]);
+        }
         if item["name"] == "room_read" {
             item["inputSchema"]["properties"]["limit"]["default"] = json!(0);
         }
     }
     list.push(turn_tool());
+    list.push(plugin_tool());
     V::Array(list)
 }
 
@@ -121,8 +143,12 @@ fn matches_schema(rule: &V, val: &V) -> bool {
 }
 pub fn arguments(name: &str, mut data: V) -> Result<V> {
     let project_turn;
-    let spec = if name == "room_turn" {
-        project_turn = turn_tool();
+    let spec = if matches!(name, "room_turn" | "room_plugin") {
+        project_turn = if name == "room_turn" {
+            turn_tool()
+        } else {
+            plugin_tool()
+        };
         &project_turn["inputSchema"]
     } else {
         &tools()
@@ -142,6 +168,11 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
             *v = json!(id.to_string());
         }
     };
+    if name == "room_release"
+        && let Some(ids) = args.get_mut("reviews").and_then(V::as_array_mut)
+    {
+        ids.iter_mut().for_each(normalize);
+    }
     if matches!(name, "room_review" | "room_followup") {
         for field in ["review_id", "followup_id"] {
             if let Some(id) = args.get_mut(field) {
@@ -155,7 +186,9 @@ pub fn arguments(name: &str, mut data: V) -> Result<V> {
     for (key, rule) in props {
         if let Some(value) = args.get(key) {
             ensure!(matches_schema(rule, value), "Invalid {name} argument {key}")
-        } else if name == "room_turn" && key != "action" {
+        } else if (name == "room_turn" && key != "action")
+            || (name == "room_repository" && matches!(key.as_str(), "reason" | "path"))
+        {
             continue;
         } else {
             args.insert(
@@ -322,6 +355,9 @@ fn invoke(run: &Run, name: &str, mut args: V) -> Result<V> {
     }
     let timeout = 0;
     let mut answer = run.send(name, &args, timeout)?;
+    if name == "room_plugin" && args["action"] == "call" && answer["content"].is_array() {
+        return Ok(answer);
+    }
     let pixels = if name == "room_browser" {
         answer.as_object_mut().and_then(|o| o.remove("image"))
     } else {
@@ -370,9 +406,10 @@ fn dispatch(run: &Run, mut req: V, ready: &mut bool) -> Option<V> {
         "ping" => json!({}),
         _ if !*ready => return Some(error(&id, -32002, "Initialize the room first")),
         "tools/list" => {
-            let count = tools().len() + usize::from(run.project());
+            let available = if run.project() { project_tools() } else { json!(tools()) };
+            let count = available.as_array().map_or(0, Vec::len);
             let _ = run.send("tools_listed", &json!({"count":count}), 3);
-            json!({"tools":if run.project(){project_tools()}else{json!(tools())}})
+            json!({"tools":available})
         }
         "tools/call" => {
             let args = params

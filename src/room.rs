@@ -16,6 +16,8 @@ use std::{
 pub mod agent;
 #[path = "room_backup.rs"]
 mod backup;
+#[path = "room_browser.rs"]
+mod browser;
 #[path = "room_checks.rs"]
 mod checks;
 #[path = "room_decisions.rs"]
@@ -28,8 +30,15 @@ mod legacy;
 pub(crate) mod materials;
 #[path = "room_ops.rs"]
 mod ops;
+#[cfg(windows)]
+#[path = "room_release.rs"]
+pub mod release;
+#[path = "room_requests.rs"]
+mod requests;
 #[path = "room_scheduler.rs"]
 mod scheduler;
+#[path = "room_sessions.rs"]
+mod sessions;
 #[cfg(test)]
 #[path = "room_tests.rs"]
 mod tests;
@@ -49,6 +58,7 @@ INSERT OR IGNORE INTO channels(id,title) VALUES('general','General');
 CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,channel TEXT NOT NULL REFERENCES channels,actor TEXT NOT NULL,body TEXT NOT NULL,task TEXT,kind TEXT NOT NULL,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS posts_by_channel ON posts(channel,id DESC);
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,kind TEXT,task TEXT,actor TEXT,recipient TEXT,body TEXT,ref TEXT,state TEXT,result TEXT,created REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS proposals(record INTEGER PRIMARY KEY REFERENCES records(id),operation TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS markup_drafts(id TEXT PRIMARY KEY, actor TEXT NOT NULL, material TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_files(record INTEGER NOT NULL REFERENCES records(id), path TEXT NOT NULL, location TEXT NOT NULL, hash TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(record,path));
 CREATE TRIGGER IF NOT EXISTS updated_brief AFTER UPDATE OF title,details ON work
@@ -72,6 +82,7 @@ CREATE TABLE IF NOT EXISTS pending_replies(token TEXT PRIMARY KEY REFERENCES att
 CREATE TABLE IF NOT EXISTS tool_events(id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES attempts(token), label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE INDEX IF NOT EXISTS events_by_turn ON tool_events(token,id);
 CREATE TABLE IF NOT EXISTS archived_cards(task TEXT PRIMARY KEY REFERENCES work(id), archived REAL NOT NULL DEFAULT(unixepoch('subsec')));
+CREATE TABLE IF NOT EXISTS deleted_cards(task TEXT PRIMARY KEY REFERENCES work(id), deleted REAL NOT NULL DEFAULT(unixepoch('subsec')));
 CREATE TABLE IF NOT EXISTS subtasks(parent TEXT REFERENCES work(id),child TEXT PRIMARY KEY REFERENCES work(id));
 CREATE INDEX IF NOT EXISTS children_by_parent ON subtasks(parent);
 DROP INDEX IF EXISTS active_owner;
@@ -197,6 +208,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
     tx.execute_batch("CREATE TEMP TABLE turn_headers(id INTEGER PRIMARY KEY,attempt INTEGER,actor TEXT,ms INTEGER,bytes INTEGER,reported INTEGER,preview TEXT)")?;
     tx.execute_batch(files::SCHEMA)?;
     tx.execute_batch(materials::SCHEMA)?;
+    tx.execute_batch(browser::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
     // Chat uses the same durable queue and receipt foreign keys as tasks.
     // Keep its rows for audit and retry, outside the board and approval inbox.
@@ -273,6 +285,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
             )?;
         }
     }
+    scheduler::note_unfinished(&tx, "")?;
     let stale = tx.execute(
         "UPDATE jobs SET state='interrupted',token='' WHERE state='running'",
         [],
@@ -299,6 +312,8 @@ pub struct Room {
     data: Workspace,
     id: String,
     stream: String,
+    workers: sessions::Workers,
+    background: Vec<sessions::Background>,
     _lock: fs::File,
 }
 impl Room {
@@ -332,7 +347,8 @@ impl Room {
         // Other roots are bookmarks only. Old catalogues need no path migration.
         catalog.db.execute_batch("CREATE TABLE IF NOT EXISTS linked_folders(project TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL CHECK(path<>''), PRIMARY KEY(project,path)) WITHOUT ROWID;")?;
         catalog.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS pending_reads(
+            "CREATE TABLE IF NOT EXISTS background_projects(project TEXT PRIMARY KEY REFERENCES projects(id));
+             CREATE TABLE IF NOT EXISTS pending_reads(
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), token TEXT NOT NULL,
                 label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
              CREATE INDEX IF NOT EXISTS pending_by_project ON pending_reads(project);",
@@ -349,6 +365,8 @@ impl Room {
             data,
             id,
             stream: nonce()?,
+            workers: Default::default(),
+            background: Vec::new(),
             _lock: lock,
         })
     }
@@ -356,6 +374,9 @@ impl Room {
         let name = text(b, "name");
         let folder = text(b, "path");
         let id = text(b, "id");
+        if op == "project_switch" {
+            return self.select_project(id);
+        }
         let tx = self
             .catalog
             .db
@@ -401,31 +422,6 @@ impl Room {
                     }
                     new_project(&self.root, &key, Some(&init))?;
                 }
-            }
-            "project_switch" => {
-                ensure!(
-                    paused(&self.data.db)? && self.id != id,
-                    "Stop the room before switching"
-                );
-                tx.execute("UPDATE projects SET active=0 WHERE active=1", [])?;
-                ensure!(
-                    tx.execute(
-                        "UPDATE projects SET active=1 WHERE id=?1 AND archived=0",
-                        [id]
-                    )? == 1,
-                    "Missing project"
-                );
-                let mut next = new_project(&self.root, id, None)?;
-                if !paused(&next.db)? {
-                    let rev = next.revision()?;
-                    next.apply(rev, &json!({"action":"pause"}))?;
-                }
-                let stream = nonce()?;
-                tx.commit()?;
-                self.id = id.into();
-                self.data = next;
-                self.stream = stream;
-                return Ok(());
             }
             "project_archive" => {
                 ensure!(
@@ -497,7 +493,8 @@ impl Room {
         let op = text(cmd, "op");
         let b = &cmd["body"];
         let append =
-            action == "message" || action == "control" && op == "goal" && b["action"] == "steer";
+            action == "message" || action == "control"
+                && (op == "project_switch" || op == "goal" && b["action"] == "steer");
         if action != "pause" {
             ensure!(
                 cmd["room"] == self.id
@@ -508,6 +505,12 @@ impl Room {
         }
         if matches!(action, "file_task" | "publish_file") {
             return self.file_command(cmd);
+        }
+        if action == "control" && matches!(op, "link_repository" | "repository")
+            && let Some(id) = b["request"].as_i64()
+        {
+            self.apply_repository(id, op == "link_repository")?;
+            return Ok(String::new());
         }
         if action == "control" && (op.starts_with("project_") || op == "repository") {
             self.project(op, b)?;
@@ -545,9 +548,20 @@ impl Room {
                     )?,
                     "Use Draft task on the message before assigning work"
                 );
+                if op != "undo_move" {
+                    ops::existing_card(&tx, key)?;
+                }
             }
         }
         let mut c = config(&tx)?;
+        #[cfg(windows)]
+        if action == "control" && op == "release_manager" {
+            let agent = text(cmd, "agent");
+            release::assign(&tx, &c, agent)?;
+            activity(&tx, "", "user", op, agent)?;
+            tx.commit()?;
+            return Ok(String::new());
+        }
         let id = match action {
             "control" => {
                 if op != "run" {
@@ -611,6 +625,10 @@ impl Room {
         }
         save(&tx, &c)?;
         tx.commit()?;
+        #[cfg(windows)]
+        if action == "pause" || (action == "control" && op == "stop") {
+            release::stop(&self.data.db, if action == "pause" { "" } else { text(cmd, "agent") })?;
+        }
         Ok(id)
     }
 }
@@ -619,7 +637,7 @@ fn starts_team(cmd: &V) -> bool {
     match text(cmd, "action") {
         "control" => {
             cmd["op"] == "run"
-                || (matches!(text(cmd, "op"), "goal" | "retry") && cmd["body"]["run"] == true)
+                || (matches!(text(cmd, "op"), "goal" | "retry" | "team_draft") && cmd["body"]["run"] == true)
         }
         "create" | "update" | "message" => cmd["run"] == true,
         _ => false,
@@ -1071,10 +1089,10 @@ impl LocalTeam {
             slots
         };
         if self.active.len() < parallel {
-            let folders = view::rows(
-                &room.catalog.db,
-                "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
-            )?;
+            let folders = room.catalog.db
+                .prepare_cached("SELECT path FROM linked_folders WHERE project=?1 ORDER BY path")?
+                .query_map([&room.id], |r| Ok(json!({"path":r.get::<_,String>(0)?})))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             if c["linked_folders"] != json!(folders) {
                 db.execute("UPDATE options SET value=json_set(value,'$.linked_folders',json(?1)) WHERE id=1",[json!(folders).to_string()])?;
             }
@@ -1123,117 +1141,35 @@ pub(crate) fn run(
     publish: &impl Fn(V) -> Result<()>,
 ) -> Result<()> {
     let mut room = Room::open(root, create)?;
-    let mut worker: Option<Link> = None;
-    let mut status = String::from("Disconnected");
-    let mut local = match LocalTeam::reconnect(&room) {
-        Ok(team) => team,
-        Err(error) => {
-            status = format!("Reconnect folder · {error:#}");
-            None
-        }
-    };
-    let mut checking: Option<checks::Pending> = None;
-    let mut lab: Option<super::team::Run> = None;
+    room.resume_projects(publish)?;
     let mut refresh = true;
     let mut seen = -1;
-    let mut next_check = std::time::Instant::now();
+    let mut background_work = false;
     loop {
-        if checking.as_ref().is_some_and(checks::Pending::ready)
-            && let Some(job) = checking.take()
-        {
-            let message = match job.finish(&room) {
-                Ok(data) => json!({"type":"files","data":data,"stream":room.stream}),
-                Err(e) => json!({"type":"refused","text":format!("{e:#}")}),
-            };
-            publish(message)?;
-        }
-        if let Some(run) = lab.as_mut()
-            && run.tick(&room.data, publish)?
-        {
-            lab = None;
-            refresh = true;
-        }
-        if lab.is_none() && next_check <= std::time::Instant::now() {
-            refresh |= scheduler::checkin(&mut room.data.db)?;
-            next_check = std::time::Instant::now() + Duration::from_secs(30);
-        }
-        if let Some(team) = local.as_mut() {
-            let before = (team.used, team.active.len(), room.data.db.total_changes());
-            match team.tick(&mut room) {
-                Ok(true) => {
-                    room.data.db.execute("DELETE FROM local_queue", [])?;
-                    status = format!("Local queue finished • {} turns", team.used);
-                    local = None;
-                    refresh = true;
-                }
-                Ok(false) => {
-                    refresh |=
-                        before != (team.used, team.active.len(), room.data.db.total_changes())
-                }
-                Err(e) => {
-                    let detail = format!("Local queue retrying. {e:#}");
-                    if status != detail {
-                        status = detail;
-                        publish(json!({"type":"room_error","text":status}))?;
-                    }
-                    refresh = true;
-                }
-            }
-        }
-        if let Some(link) = worker.as_mut() {
-            let before = link.status.clone();
-            match link.tick(&mut room) {
-                Ok(true) => {
-                    status = format!("Session closed • {} turns", link.seq);
-                    worker = None;
-                    refresh = true;
-                }
-                Ok(false) => refresh |= link.status != before,
-                Err(e) => {
-                    status = format!("Session stopped. {e:#}");
-                    if !link.key.is_empty() {
-                        scheduler::failure(&mut room.data.db, &link.key, &status)?;
-                    }
-                    worker = None;
-                    publish(json!({"type":"room_error","text":status}))?;
-                    refresh = true;
-                }
-            }
-        }
-        match agent::flush_reads(&room.catalog.db, &room.id, &mut room.data.db) {
-            Ok(n) => refresh |= n > 0,
-            Err(e) => {
-                let detail = format!("Read receipts are pending. {e:#}");
-                if status != detail {
-                    status = detail;
-                    publish(json!({"type":"room_error","text":status}))?;
-                }
-            }
-        }
+        let (changed, busy, wait) = room.tick_projects(publish)?;
+        refresh |= changed || background_work != busy;
+        background_work = busy;
         let rev = room.data.revision()?;
         if refresh || rev != seen {
-            let state = worker
+            #[cfg(windows)]
+            match room.launch_release() {
+                Ok(true) => {
+                    publish(json!({"type":"install_release"}))?;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => publish(json!({"type":"room_error","text":format!("{e:#}")}))?,
+            }
+            let mut state = room.workers.worker
                 .as_ref()
                 .map(Link::receipt)
-                .or_else(|| local.as_ref().map(LocalTeam::receipt))
-                .unwrap_or_else(|| json!({"status":status}));
+                .or_else(|| room.workers.local.as_ref().map(LocalTeam::receipt))
+                .unwrap_or_else(|| json!({"status":room.workers.status}));
+            state["background_work"] = json!(background_work);
             room.present(publish, state)?;
             seen = rev;
             refresh = false;
         }
-        let wait = if lab.is_some() || checking.is_some() {
-            Duration::from_millis(120)
-        } else if let Some(team) = &local {
-            team.next_poll
-                .min(next_check)
-                .saturating_duration_since(std::time::Instant::now())
-        } else if let Some(link) = &worker {
-            link.next_poll
-                .saturating_duration_since(std::time::Instant::now())
-                .max(Duration::from_millis(120))
-        } else {
-            next_check.saturating_duration_since(std::time::Instant::now())
-        };
         let input = match rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1241,14 +1177,20 @@ pub(crate) fn run(
         };
         let a = text(&input, "action");
         let op = text(&input, "op");
+        if a == "browser" {
+            if input["stream"] == room.stream && input["room"] == room.id {
+                room.workers.browser.user(input["body"].clone());
+            }
+            continue;
+        }
         if a == "project_check" {
             match checks::Pending::start(&room, &input) {
-                Ok(job) => checking = Some(job),
+                Ok(job) => room.workers.checking = Some(job),
                 Err(e) => publish(json!({"type":"refused","text":format!("{e:#}")}))?,
             }
             continue;
         }
-        if a == "pause" && checking.take().is_some() {
+        if a == "pause" && room.workers.checking.take().is_some() {
             publish(json!({"type":"refused","text":"Local tests stopped"}))?;
         }
         if a == "resource" {
@@ -1271,10 +1213,10 @@ pub(crate) fn run(
                     }
                     "backup" | "restore" => {
                         ensure!(
-                            lab.is_none()
-                                && checking.is_none()
-                                && worker.is_none()
-                                && local.is_none()
+                            room.workers.lab.is_none()
+                                && room.workers.checking.is_none()
+                                && room.workers.worker.is_none()
+                                && room.workers.local.is_none()
                                 && paused(&room.data.db)?,
                             "Stop the team before copying a room"
                         );
@@ -1320,9 +1262,9 @@ pub(crate) fn run(
         let result = (|| -> Result<String> {
             if a == "team_start" {
                 ensure!(
-                    lab.is_none()
-                        && worker.is_none()
-                        && local.is_none()
+                    room.workers.lab.is_none()
+                        && room.workers.worker.is_none()
+                        && room.workers.local.is_none()
                         && input["room"] == room.id
                         && input["stream"] == room.stream
                         && input["rev"] == rev,
@@ -1348,7 +1290,7 @@ pub(crate) fn run(
                     "Choose a paired lab"
                 );
                 let path = room.root.join(format!("project-{}.zcwork", room.id));
-                lab = Some(super::team::Run::start(
+                room.workers.lab = Some(super::team::Run::start(
                     &mut room.data,
                     &path,
                     rev,
@@ -1359,9 +1301,9 @@ pub(crate) fn run(
                 )?);
                 return Ok(id.to_owned());
             }
-            if lab.is_some() && a == "control" {
+            if room.workers.lab.is_some() && a == "control" {
                 ensure!(
-                    !matches!(op, "project_switch" | "connect" | "limits" | "stop"),
+                    !matches!(op, "connect" | "limits" | "stop"),
                     "Stop the lab before changing its session"
                 );
             }
@@ -1373,7 +1315,7 @@ pub(crate) fn run(
                     "Stale project"
                 );
                 ensure!(
-                    local.is_none() && worker.is_none() && !paused(&room.data.db)?,
+                    room.workers.local.is_none() && room.workers.worker.is_none() && !paused(&room.data.db)?,
                     "Resume the room or disconnect the current worker first"
                 );
                 let standby = input["body"]["standby"] == true;
@@ -1388,7 +1330,7 @@ pub(crate) fn run(
                 );
                 if input["body"]["paired"] == true || input["body"]["invite"].is_string() {
                     room.data.db.execute("DELETE FROM local_queue", [])?;
-                    worker = Some(Link::begin(
+                    room.workers.worker = Some(Link::begin(
                         input["body"]["paired"] == true,
                         standby,
                         input["body"]["invite"].as_str().map(str::to_owned),
@@ -1396,69 +1338,56 @@ pub(crate) fn run(
                 } else {
                     let team = LocalTeam::connect(&room, &input["body"])?;
                     team.remember(&room)?;
-                    local = Some(team);
+                    room.workers.local = Some(team);
                 }
                 return Ok(String::new());
             }
             let reconnect = a == "control"
                 && op == "repository"
                 && input["body"]["forget"] != true
-                && local.as_ref().is_some_and(|t| t.active.is_empty());
-            if a == "control"
-                && op == "project_switch"
-                && local.as_ref().is_some_and(|t| t.active.is_empty())
-            {
-                room.data.db.execute("DELETE FROM local_queue", [])?;
-                local = None;
-            }
-            if a == "control" && op == "project_switch" {
-                ensure!(
-                    worker.is_none() && local.is_none(),
-                    "Pause the team before switching"
-                );
-            }
+                && room.workers.local.as_ref().is_some_and(|t| t.active.is_empty());
             if a == "control"
                 && op == "repository"
                 && !reconnect
-                && local.as_ref().is_some_and(|t| t.folder.is_some())
+                && room.workers.local.as_ref().is_some_and(|t| t.folder.is_some())
             {
                 ensure!(
                     input["body"]["forget"] == true,
                     "Stop the folder session before switching repositories"
                 );
             }
-            let launch = if starts_team(&input) && local.is_none() && worker.is_none() {
+            let launch = if starts_team(&input) && room.workers.local.is_none() && room.workers.worker.is_none() {
                 Some(LocalTeam::connect(&room, &json!({"standby":true}))?)
             } else {
                 None
             };
             let id = room.command(&input)?;
             if reconnect {
-                let standby = local.as_ref().is_some_and(|t| t.standby);
+                let standby = room.workers.local.as_ref().is_some_and(|t| t.standby);
                 let team = LocalTeam::connect(&room, &json!({"standby":standby}))?;
                 team.remember(&room)?;
-                local = Some(team);
+                room.workers.local = Some(team);
             }
             if let Some(team) = launch {
                 team.remember(&room)?;
-                local = Some(team);
+                room.workers.local = Some(team);
             }
-            if let Some(team) = local.as_mut() {
+            if let Some(team) = room.workers.local.as_mut() {
                 team.next_poll = std::time::Instant::now();
             }
             if a == "control" && matches!(op, "project_switch" | "lead") {
-                next_check = std::time::Instant::now();
+                room.workers.next_check = std::time::Instant::now();
             }
-            if a == "control" && op == "project_switch" {
-                status = "Disconnected".into();
-            }
-            if let Some(link) = worker.as_mut() {
+            if let Some(link) = room.workers.worker.as_mut() {
                 link.next_poll = std::time::Instant::now();
+            }
+            if a == "pause" && room.workers.browser.open() {
+                room.workers.browser.user(json!({"action":"stop"}));
             }
             if a == "pause"
                 || a == "control"
                     && op == "stop"
-                    && worker.as_ref().is_some_and(|link| {
+                    && room.workers.worker.as_ref().is_some_and(|link| {
                         !link.key.is_empty()
                             && room
                                 .data
@@ -1471,9 +1400,9 @@ pub(crate) fn run(
                                 .unwrap_or(true)
                     })
             {
-                local = None;
-                worker = None;
-                status = "Stopped".into();
+                room.workers.local = None;
+                room.workers.worker = None;
+                room.workers.status = "Stopped".into();
             }
             Ok(id)
         })();

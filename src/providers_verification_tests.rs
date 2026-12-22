@@ -82,10 +82,12 @@ const REAL_10_HANDOFF: &[&str] = &[
 
 #[test]
 fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
+    // The effort variable is the client's own setting. A blank profile keeps
+    // it; an explicit profile effort replaces it in the provider command.
+    const EFFORT: &str = "CLAUDE_CODE_EFFORT_LEVEL";
     let required_removed = [
         "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        "CLAUDE_CODE_EFFORT_LEVEL",
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
         "MAX_THINKING_TOKENS",
@@ -109,6 +111,7 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
             "inherit_tools failed to explicitly env_remove {key}"
         );
     }
+    assert_eq!(direct.get(EFFORT), None, "inherit_tools overrode the client's effort");
 
     // Verify every CLI provider command invokes inherit_tools as well.
     for (who, requested, level) in [
@@ -134,9 +137,9 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
                 )
             })
             .collect();
-        for key in required_removed {
+        for key in required_removed.iter().chain([&EFFORT]) {
             assert_eq!(
-                envs.get(key),
+                envs.get(*key),
                 Some(&None),
                 "{who} command failed to scrub {key}"
             );
@@ -161,8 +164,8 @@ fn inherit_tools_scrubs_every_claude_restriction_override() -> Result<()> {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !text.contains("MAX=1") && !text.contains("EFFORT=low"),
-        "scrubbed override leaked into child process: {text}"
+        !text.contains("MAX=1") && text.contains("EFFORT=low"),
+        "scrubbed override leaked or client effort was lost: {text}"
     );
     Ok(())
 }
@@ -217,6 +220,43 @@ fn all_28_examples_and_10_handoffs_stay_inert_across_codex_opus_and_gemini() -> 
         let gemini = parse("gemini", &gemini_rows)?;
         assert_eq!(gemini["report"], json!({"decision":"note","text":payload}));
     }
+    Ok(())
+}
+
+#[test]
+fn gemini_reply_is_the_message_after_its_last_tool_call() -> Result<()> {
+    // Recorded from agy: a message, a long command, a stale progress message,
+    // a runtime notice, then the answer. The client's response joins all three.
+    let gemini_model = model("gemini")?;
+    let step = |index: u32, kind: &str, delta: Option<&str>| {
+        let mut s =
+            json!({"conversation_id":"gem-c","step_index":index,"state":"DONE","step_type":kind});
+        if let Some(d) = delta {
+            s["text_delta"] = json!(d);
+        }
+        json!({"event":"step_update","step_update":s})
+    };
+    let joined = "Starting the wait now.\nWaiting for the 45-second sleep to complete.\ndone 2026-12-21T17:41:51-06:00\n";
+    let rows = ndjson(&[
+        json!({"event":"init","conversation_id":"gem-c","init":{"model":gemini_model,"tools":[]}}),
+        step(0, "user_input", None),
+        step(1, "agent_response", Some("Starting the wait now.")),
+        step(1, "agent_response", Some("\n")),
+        step(2, "tool", None),
+        step(
+            3,
+            "agent_response",
+            Some("Waiting for the 45-second sleep to complete.\n"),
+        ),
+        step(4, "system_message", None),
+        step(5, "agent_response", Some("done 2026-1")),
+        step(5, "agent_response", Some("2-21T17:41:51-06:00")),
+        step(5, "agent_response", Some("\n")),
+        json!({"event":"result","result":{"status":"SUCCESS","conversation_id":"gem-c","response":joined,"usage":{"total_tokens":20}}}),
+    ]);
+    let parsed = parse_stream("gemini", gemini_model, &rows[..], |_, _| {})?;
+    assert_eq!(parsed["response"], "done 2026-12-21T17:41:51-06:00\n");
+    assert_eq!(parsed["trailer"], joined);
     Ok(())
 }
 
@@ -404,6 +444,56 @@ fn opus_multi_text_blocks_without_trailing_newline_preserve_clean_result() -> Re
         "clean result without hooks must not be demoted to trailer: got {:?}",
         parsed["trailer"]
     );
+    Ok(())
+}
+
+#[test]
+fn codex_session_metadata_is_current_thread_specific_and_never_inferred() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let index = root.path().join("state_5.sqlite");
+    let mut reply = json!({"session":"current","reported_model":"","model":"requested"});
+    assert!(codex_identity(&index, 50, &mut reply).is_none());
+    assert!(!index.exists());
+    let db = rusqlite::Connection::open(&index)?;
+    db.execute_batch("CREATE TABLE threads(id TEXT, model TEXT, reasoning_effort TEXT, updated_at INTEGER);
+        INSERT INTO threads VALUES('different','irrelevant','low',100), ('current','measured','xhigh',60);")?;
+    assert!(codex_identity(&index, 61, &mut reply).is_none());
+    assert_eq!(reply["reported_model"], "");
+    assert!(reply["reported_effort"].is_null());
+    codex_identity(&index, 60, &mut reply).context("session metadata")?;
+    assert_eq!(reply["reported_model"], "measured");
+    assert_eq!(reply["reported_effort"], "xhigh");
+    reply["reported_model"] = json!("stream");
+    codex_identity(&index, 50, &mut reply).context("thread")?;
+    assert_eq!(reply["reported_model"], "stream");
+    Ok(())
+}
+
+#[test]
+fn claude_effort_comes_from_this_turns_transcript_only() -> Result<()> {
+    let projects = tempfile::tempdir()?;
+    let folder = projects.path().join("E--work");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(
+        folder.join("current.jsonl"),
+        concat!(
+            "{\"type\":\"assistant\",\"effort\":\"high\"}\n",
+            "{\"type\":\"user\",\"effort\":\"low\"}\n",
+            "{\"type\":\"assistant\",\"effort\":\"xhigh\"}\n",
+            "{\"type\":\"result\"}\n"
+        ),
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let mut reply = json!({"session":"current","reported_effort":null});
+    assert!(claude_identity(projects.path(), now + 60, &mut reply).is_none());
+    assert!(reply["reported_effort"].is_null());
+    reply["session"] = json!("other");
+    assert!(claude_identity(projects.path(), now - 60, &mut reply).is_none());
+    reply["session"] = json!("current");
+    claude_identity(projects.path(), now - 60, &mut reply).context("transcript")?;
+    assert_eq!(reply["reported_effort"], "xhigh");
     Ok(())
 }
 

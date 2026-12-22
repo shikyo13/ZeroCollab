@@ -27,13 +27,26 @@ pub struct Session {
     pub incoming: Inbox,
 }
 
-// Exactly two endpoints. A full room snapshot supersedes the previous
-// view of that kind. Commands, acknowledgments, errors and deltas are FIFO.
+// Exactly two endpoints. Complete views may supersede unread views.
+// Commands, acknowledgments and errors stay in order.
 pub struct Inbox(Arc<Mutex<VecDeque<V>>>);
 impl Inbox {
     fn pair() -> (Self, Self) {
         let state = Arc::new(Mutex::new(VecDeque::new()));
         (Self(state.clone()), Self(state))
+    }
+
+    // The standalone worker is the only producer. If the last update is
+    // unread, send a complete view instead of extending a chain of deltas.
+    fn local_base(&self, displayed: i64) -> i64 {
+        let queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.iter().rev().any(|event| {
+            matches!(event["type"].as_str(), Some("project_state" | "project_delta"))
+        }) {
+            -1
+        } else {
+            displayed
+        }
     }
 
     fn publish(&self, v: V, room: bool) -> Result<()> {
@@ -45,7 +58,8 @@ impl Inbox {
         // complete view only supersedes one from the same project stream.
         let full = matches!(kind, Some("project_state" | "settings" | "runtime_state"
             | "management" | "scene" | "speech")) && (room || view.is_object())
-            || (room && kind == Some("history"));
+            || (room && kind == Some("history"))
+            || kind == Some("team");
         let replaced = if full {
             let index = q.iter().rposition(|prior| {
                 prior["type"] == v["type"]
@@ -53,7 +67,8 @@ impl Inbox {
             });
             index.filter(|&i| {
                 let previous = &q[i]["data"];
-                q[i]["type"] == v["type"]
+                let local = view["stream_id"] == "native" && view["project_id"] == "local";
+                (q[i]["type"] == v["type"] || local)
                     && previous["project_id"] == view["project_id"]
                     && previous["stream_id"] == view["stream_id"]
             }).and_then(|i| q.remove(i))
@@ -140,6 +155,31 @@ fn sleeping_local_and_hosted_views_preserve_delta_bases_and_receipts() -> Result
     Ok(())
 }
 
+#[test]
+fn sleeping_standalone_window_receives_the_current_board_and_team() -> Result<()> {
+    let (tx, rx) = Inbox::pair();
+    for rev in 1..=100 {
+        let base = tx.local_base(rev - 1);
+        let kind = if base < 0 { "project_state" } else { "project_delta" };
+        tx.publish(
+            json!({"type":kind,"data":{"project_id":"local","stream_id":"native","rev":rev}}),
+            false,
+        )?;
+        tx.publish(json!({"type":"team","data":{"turn":rev}}), false)?;
+        if rev == 1 {
+            tx.publish(json!({"type":"saved","id":"card"}), false)?;
+        }
+    }
+    assert_eq!(rx.try_recv()?["id"], "card");
+    let board = rx.try_recv()?;
+    assert_eq!(board["type"], "project_state");
+    assert_eq!(board["data"]["rev"], 100);
+    assert_eq!(rx.try_recv()?["data"]["turn"], 100);
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(tx.local_base(100), 100);
+    Ok(())
+}
+
 impl Session {
     pub fn start(source: Source, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -155,7 +195,7 @@ impl Session {
                 Source::Room { path, create } => {
                     crate::workspace::room::run(path, create, rx, &publish)
                 }
-                Source::Local(p) => local(p, rx, &publish),
+                Source::Local(p) => local(p, rx, &out, &publish),
                 Source::Hosted { port, token } => hosted(port, token, rx, &publish),
             };
             if let Err(e) = r {
@@ -171,7 +211,12 @@ impl Session {
     }
 }
 
-fn local(path: PathBuf, rx: Receiver<V>, publish: &impl Fn(V) -> Result<()>) -> Result<()> {
+fn local(
+    path: PathBuf,
+    rx: Receiver<V>,
+    out: &Inbox,
+    publish: &impl Fn(V) -> Result<()>,
+) -> Result<()> {
     let mut db = Workspace::open(&path)?;
     let mut displayed = -1;
     let mut active: Option<crate::workspace::team::Run> = None;
@@ -182,7 +227,7 @@ fn local(path: PathBuf, rx: Receiver<V>, publish: &impl Fn(V) -> Result<()>) -> 
             active = None;
         }
         if db.revision()? != displayed {
-            let mut snap = db.project_after(displayed)?;
+            let mut snap = db.project_after(out.local_base(displayed))?;
             displayed = snap["rev"].as_i64().context("Invalid room revision")?;
             snap["project_id"] = json!("local");
             snap["stream_id"] = json!("native");

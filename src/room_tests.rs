@@ -683,12 +683,16 @@ fn signed_in_project_handoff() -> Result<()> {
     let dir = temporary_room()?;
     let mut settings = config(&room.data.db)?;
     settings["agents"]["gemini"]["model"] = json!("gemini-4-neon-xhigh");
+    for (agent, level) in [("codex","xhigh"),("gemini","xhigh"),("opus","high")] {
+        settings["agents"][agent]["effort"] = json!(level);
+    }
+    let mut turn = 0;
     save(&room.data.db, &settings)?;
     let folder = dir.path().to_str().unwrap();
     start_project(
         &mut room,
         folder,
-        "Disposable integration check. Each participant must independently read the current sample.txt with Linework and query the current project journal using the supplied zc-room-mcp path with --journal records. In text report the exact value from the file and the latest record value. Both change after each handoff. Codex hand off to gemini. Gemini hand off to opus. Opus verify and finish.",
+        "Disposable integration check. Each participant must independently read the current sample.txt with Linework and query the current project journal using the supplied zc-room-mcp path with --journal records. In text report the exact value from the file and the latest record value. Both change after each handoff. First Codex hands off to gemini. Gemini hands off to opus. Opus independently verifies and hands back to codex. On return from opus, Codex checks the new sample and finishes. Use room_turn for each handoff and finish. All your normal tools and sources are available.",
         0,
     )?;
     let mut team = LocalTeam::connect(&room, &json!({"folder":folder}))?;
@@ -712,18 +716,18 @@ fn signed_in_project_handoff() -> Result<()> {
                 [&job.key], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             eprintln!(
-                "provider={} requested={} reported={} tools={} staged={action:?} recipient={to:?}",
-                answer["provider"],
-                answer["model"],
-                answer["reported_model"],
-                answer["tools"],
+                "provider={} requested={} reported={} effort={} observed_effort={} session={} tools={} staged={action:?} recipient={to:?}",
+                answer["provider"], answer["model"], answer["reported_model"], answer["effort"],
+                answer["reported_effort"], answer["session"], answer["tools"],
             );
-            let (expected, dest) = match text(&answer, "provider") {
-                "codex" => ("handoff", Some("gemini")),
-                "gemini" => ("handoff", Some("opus")),
-                "opus" => ("finish", None),
-                _ => bail!("Unexpected provider"),
+            let (expected, dest) = match (turn, text(&answer, "provider")) {
+                (0, "codex") => ("handoff", Some("gemini")),
+                (1, "gemini") => ("handoff", Some("opus")),
+                (2, "opus") => ("handoff", Some("codex")),
+                (3, "codex") => ("finish", None),
+                _ => bail!("Unexpected handoff"),
             };
+            turn += 1;
             ensure!(action.as_deref() == Some(expected), "Missing explicit {expected}");
             if dest.is_some() {
                 ensure!(to.as_deref() == dest, "Wrong recipient");
@@ -744,6 +748,7 @@ fn signed_in_project_handoff() -> Result<()> {
         }
         team.next_poll = std::time::Instant::now();
     }
+    assert_eq!(turn, 4);
     assert_eq!(config(&room.data.db)?["goal"]["status"], "review");
     assert_eq!(
         room.data
@@ -1015,15 +1020,67 @@ fn scheduler_obeys_eligibility_delay_and_limits() {
     assert_eq!(r.data.snapshot().unwrap()["tasks"][0]["status"], "blocked");
 }
 #[test]
+fn switch_while_answering_keeps_the_running_turn_in_its_project() -> Result<()> {
+    let (dir, mut room) = home();
+    control(&mut room, "project_add", json!({"name":"Other"}))?;
+    let other: String = room.catalog.db.query_row(
+        "SELECT id FROM projects WHERE name='Other'", [], |r| r.get(0)
+    )?;
+    send(&mut room, json!({"action":"message","channel":"general","update":"@opus inspect the result"}))?;
+    send(&mut room, json!({"action":"resume"}))?;
+    let mut team = LocalTeam::connect(&room, &json!({"standby":true}))?;
+    team.remember(&room)?;
+    let frame = call(&mut room, 0, "opus");
+    let (answer, rx) = mpsc::channel();
+    let (_events, tools) = mpsc::channel();
+    team.active.push(Flight {
+        key: text(&frame, "key").to_owned(),
+        stop: Arc::new(AtomicBool::new(false)),
+        rx,
+        tools,
+        received: None,
+        pending_events: Default::default(),
+        started: std::time::Instant::now(),
+        timeout: Duration::MAX,
+    });
+    room.workers.local = Some(team);
+    control(&mut room, "project_switch", json!({"id":other}))?;
+    let events = |v: V| {
+        assert!(!v.to_string().contains("inspect the result"));
+        Ok(())
+    };
+    let (_, busy, wait) = room.tick_projects(&events)?;
+    assert!(busy);
+    answer.send(Ok(reply(&frame, "answer", ""))).unwrap();
+    std::thread::sleep(wait);
+    assert!(!room.tick_projects(&events)?.1);
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_,i64>(0))?, 0);
+    control(&mut room, "project_switch", json!({"id":"home"}))?;
+    assert!(!paused(&room.data.db)?);
+    assert_eq!(room.data.db.query_row("SELECT token FROM receipts", [], |r| r.get::<_,String>(0))?, frame["key"]);
+    control(&mut room, "project_switch", json!({"id":other}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    room.resume_projects(&events)?;
+    assert_eq!(room.id, other);
+    control(&mut room, "project_switch", json!({"id":"home"}))?;
+    assert!(room.workers.local.is_some());
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_,i64>(0))?, 1);
+    Ok(())
+}
+
+#[test]
 fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     let (_d, mut r) = home();
     send(&mut r, json!({"action":"resume"})).unwrap();
-    for msg in ["quoted @codex text", "a note\n@opus"] {
+    for (msg, actor) in [("quoted @codex text", "codex"), ("a note\n@opus", "opus")] {
         send(
             &mut r,
             json!({"action":"message","channel":"general","update":msg}),
         )
         .unwrap();
+        let turn = call(&mut r, 0, actor);
+        deliver(&mut r, &turn, "answer", "").unwrap();
     }
     assert!(claim(&mut r.data.db, 0).unwrap().is_none());
     send(
@@ -1053,9 +1110,8 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
             r.get(0)
         })
         .unwrap();
-    assert!(control(&mut r, "project_switch", json!({"id":other})).is_err());
     let old = r.stream.clone();
-    send(&mut r, json!({"action":"pause"})).unwrap();
+    assert!(!paused(&r.data.db).unwrap());
     control(&mut r, "project_switch", json!({"id":other})).unwrap();
     assert_ne!(
         config(&r.data.db).unwrap()["agents"]["codex"]["env_account"],
@@ -1279,6 +1335,24 @@ fn closing_a_conversation_keeps_its_own_window_and_protects_inflight_work() {
     control(&mut room, "archive_chat", json!({"name":name})).unwrap();
     assert!(control(&mut room, "archive_chat", json!({"name":"general"})).is_err());
 }
+#[test]
+fn user_mentions_route_once_per_recipient_and_keep_one_post() -> Result<()> {
+    let (_dir, mut room) = home();
+    send(&mut room, json!({"action":"resume"}))?;
+    let db = |room: &Room| -> Result<Vec<V>> {
+        view::rows(&room.data.db, "SELECT json_object('agent',actor,'post',post) FROM chat_turns ORDER BY actor")
+    };
+    send(&mut room, json!({"action":"message","channel":"general",
+        "update":"thanks, @opus and @neon please check"}))?;
+    assert_eq!(db(&room)?, vec![json!({"agent":"gemini","post":1}), json!({"agent":"opus","post":1})]);
+    send(&mut room, json!({"action":"message","channel":"general",
+        "update":"🙂 (@OPUS), @opus. Keep team@codex.com and \\@neon as text."}))?;
+    let turns = db(&room)?;
+    assert_eq!(turns.len(), 3);
+    assert!(turns.contains(&json!({"agent":"opus","post":2})));
+    Ok(())
+}
+
 #[test]
 fn team_requests_require_the_exact_roster_and_explicit_context() {
     let (_dir, mut r) = home();
@@ -2348,6 +2422,14 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
         )?,
         74
     );
+    let old_decision = view::journal(
+        &room.data.db,
+        &json!({"source":"Records","query":"Root cause 0"}),
+    )?;
+    let hits = old_decision["entries"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["kind"], "decision");
+    assert!(text(&hits[0], "body").contains("Root cause 0"));
     assert_eq!(
         room.data
             .db
@@ -2408,6 +2490,28 @@ fn earlier_project_and_provider_conversations_import_without_replaying_tools() -
             .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn deleted_card_leaves_the_queue_and_undo_restores_its_dependencies() -> Result<()> {
+    let (dir, mut room) = home();
+    let first = ready(&mut room, "opus");
+    let second = send(&mut room, json!({"action":"create","title":"Check results","owner":"gemini","depends_on":[first]}))?;
+    control(&mut room, "delete_card", json!({"task_id":first}))?;
+    drop(room);
+    let mut room = Room::open(dir.path().join("Studio"), false)?;
+    let board = room.data.room_snapshot()?;
+    assert_eq!(board["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(board["tasks"][0]["id"], second);
+    assert_eq!(board["tasks"][0]["depends_on"], json!([]));
+    assert_eq!(room.data.db.query_row("SELECT count(*) FROM jobs WHERE task=?1", [&first], |r|r.get::<_,i64>(0))?,0);
+    control(&mut room, "undo_move", json!({"task_id":first}))?;
+    let restored = room.data.room_snapshot()?;
+    let tasks = restored["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.iter().find(|t| t["id"]==second).unwrap()["depends_on"], json!([first]));
+    assert_eq!(tasks.iter().find(|t| t["id"]==first).unwrap()["owner"], "opus");
     Ok(())
 }
 
@@ -2761,8 +2865,9 @@ fn project_tools_use_the_live_queue_and_the_actual_actor() -> Result<()> {
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(out.len(), 5);
     let advertised = out[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(advertised.len(), 15);
+    assert_eq!(advertised.len(), 16);
     assert!(advertised.iter().any(|tool| tool["name"] == "room_turn"));
+    assert!(advertised.iter().any(|tool| tool["name"] == "room_browser"));
     for response in &out[2..] {
         assert_eq!(response["result"]["isError"], false, "{response}");
     }
@@ -3233,6 +3338,7 @@ fn generic_block_resume_repairs_legacy_cursor() -> Result<()> {
 #[test]
 fn independence_follows_the_receipt_when_profiles_change() -> Result<()> {
     let (_dir, mut r) = home();
+    control(&mut r, "edit_member", json!({"name":"gemini","engine":"gemini","effort":"xhigh"}))?;
     let id = ready(&mut r, "codex");
     send(&mut r, json!({"action":"resume"}))?;
     let lead = call(&mut r, 0, "codex");
@@ -3276,6 +3382,7 @@ fn routing_survives_edits_and_retries_without_forwarding_chat() -> Result<()> {
         )
     };
     send(&mut r, json!({"action":"resume"}))?;
+    control(&mut r, "edit_member", json!({"name":"opus","engine":"opus","effort":"high"}))?;
     chat(&mut r, "first-BLUE")?;
     let first = call(&mut r, 0, "opus");
     deliver(&mut r, &first, "answer", "")?;

@@ -8,6 +8,8 @@ mod lab;
 pub mod live;
 #[cfg(feature = "desktop")]
 pub mod media;
+#[cfg(feature = "desktop")]
+pub(crate) mod mentions;
 pub mod protocol;
 #[cfg(feature = "desktop")]
 pub mod providers;

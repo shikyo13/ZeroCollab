@@ -459,7 +459,7 @@ impl Workspace {
             let mut st = tx.prepare_cached(if target.is_some() {
                 task_query!(" WHERE w.id=?1")
             } else if managed {
-                task_query!(" WHERE NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id) ORDER BY priority,changed DESC")
+                task_query!(" WHERE NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id) AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id) ORDER BY priority,changed DESC")
             } else {
                 task_query!(" ORDER BY priority,changed DESC")
             })?;

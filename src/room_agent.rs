@@ -5,8 +5,10 @@ use super::*;
 pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
-    let observe = matches!(name, "room_read" | "tools_listed")
-        || (name == "room_task" && args["action"] == "get");
+    let observe = matches!(
+        name,
+        "room_read" | "tools_listed" | "room_plugin" | "room_release" | "room_browser"
+    ) || (name == "room_task" && args["action"] == "get");
     let tx = conn.transaction_with_behavior(if observe {
         TransactionBehavior::Deferred
     } else {
@@ -23,14 +25,50 @@ pub fn call(path: &Path, key: &str, name: &str, args: &V) -> Result<V> {
     if observe {
         let result = match name {
             "tools_listed" => json!({"active":true}),
+            "room_plugin" | "room_release" | "room_browser" => V::Null,
             "room_task" => {
-                let id = args["task_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&task);
-                read(&tx, &config(&tx)?, &actor, &json!({"section":"tasks","task_id":id}))?
+                let id = args["task_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&task);
+                read(
+                    &tx,
+                    &config(&tx)?,
+                    &actor,
+                    &json!({"section":"tasks","task_id":id}),
+                )?
             }
             _ => read(&tx, &config(&tx)?, &actor, args)?,
         };
         tx.commit()?;
-        let mut event = providers::evidence(name, args);
+        // A tool may run for a long time or call back into the project. Never
+        // hold a SQLite transaction open across it.
+        let result = if name == "room_plugin" {
+            let info: V = serde_json::from_str(&raw)?;
+            let folder = info["review_root"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(Path::new)
+                .or_else(|| path.parent())
+                .context("Missing workspace")?;
+            crate::studio::saved_plugin(args, folder)?
+        } else if name == "room_browser" {
+            browser::call(&conn, key, args)?
+        } else if name == "room_release" {
+            #[cfg(windows)]
+            {
+                release::tool(&conn, key, &actor, args)?
+            }
+            #[cfg(not(windows))]
+            bail!("ZeroCollab releases require Windows")
+        } else {
+            result
+        };
+        let mut event = if name == "room_browser" {
+            json!({"action":args["action"],"page":result["page"],"image_url":result["image_url"]})
+        } else {
+            providers::evidence(name, args)
+        };
         if event.is_object() {
             event["returned_bytes"] = json!(result.to_string().len());
         }
@@ -239,6 +277,7 @@ fn invoke(
     let external = match name {
         "room_task" => action != "get",
         "room_review" | "room_followup" => true,
+        "room_repository" | "room_team_builder" => !matches!(action, "list" | "get" | "status"),
         "room_update" => ["supersedes", "resolves"]
             .iter()
             .any(|k| !text(args, k).is_empty() || args[*k].is_number()),
@@ -731,16 +770,8 @@ fn invoke(
                 json!({"posted":true,"post":id,"url":format!("/uploads/{id}")})
             }
         }
-        "room_repository" | "room_team_builder" | "room_release" | "room_browser" => {
-            if matches!(action, "list" | "get" | "status") {
-                json!({"team":c["agents"],"folders":c["linked_folders"],"requests":view::rows(tx,"SELECT json_object('id',id,'by',actor,'kind',kind,'body',body,'state',state) FROM records WHERE kind IN ('room_release','room_team_builder','room_repository','room_browser') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=records.task AND t.visible=0) ORDER BY id")?})
-            } else {
-                let id = ops::ticket(tx, name, &event.to_string(), &actor, "user", "", &task)?;
-                activity(tx, &task, &actor, name, &format!("Request {id} · {action}"))?;
-                json!({"request":id,"state":"open","executed":false})
-            }
-        }
-        _ => bail!("No connected handler for {name}"),
+        "room_repository" | "room_team_builder" => requests::tool(tx, &c, task, actor, name, args)?,
+                _ => bail!("No connected handler for {name}"),
     };
     // Workspace operations are also used from the owner UI. Preserve the
     // actual agent's attribution in this transaction.
@@ -829,7 +860,7 @@ fn attachment_id(source: &str) -> Result<i64> {
 pub fn journal_sql(kind: &str) -> Result<&'static str> {
     Ok(match kind {
         "tasks" => {
-            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch)"
+            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)"
         }
         "history" => {
             "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
@@ -874,7 +905,7 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             }
             "tasks" => view::rows(
                 db,
-                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch)",
+                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)",
             )?,
             "messages" | "posts" => view::rows(
                 db,

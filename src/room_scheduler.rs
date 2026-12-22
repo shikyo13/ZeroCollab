@@ -129,6 +129,21 @@ pub(super) fn enqueue(
         SELECT ?1,id,?2,?3,'queued',unixepoch()+?4,?5 FROM work WHERE id=?6 AND status IN ('open','working','blocked') AND owner=?3",params![nonce()?,phase,actor,delay,plan.to_string(),task])?==1,"Assign open work first");
     Ok(())
 }
+// A turn cut off by Stop or a crash may already have acted outside the room.
+// Its retry starts a new session, so it gets the recorded actions and a
+// warning instead of repeating them blind. An empty task marks every running turn.
+pub(super) fn note_unfinished(db: &Connection, task: &str) -> Result<()> {
+    db.execute(
+        "UPDATE jobs SET info=json_set(info,'$.recovery',
+            'This turn stopped before it finished, so it may already have changed files, run commands or messaged teammates. Recorded actions: '
+            || COALESCE((SELECT group_concat(label, ', ') FROM (SELECT DISTINCT e.label FROM tool_events e WHERE e.token=jobs.token)), 'none recorded')
+            || '. Check files, commits, messages and running processes first, and never repeat a completed action.')
+         WHERE state='running' AND (?1='' OR task=?1)",
+        [task],
+    )?;
+    Ok(())
+}
+
 pub(super) fn interrupt(db: &Connection, who: &str, why: &str) -> Result<()> {
     let mut stmt =
         db.prepare_cached("SELECT task FROM jobs WHERE state='running' AND (?1='' OR actor=?1)")?;
@@ -136,6 +151,7 @@ pub(super) fn interrupt(db: &Connection, who: &str, why: &str) -> Result<()> {
         .query_map([who], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for task in tasks {
+        note_unfinished(db, &task)?;
         db.execute("UPDATE attempts SET error=?2 WHERE token=(SELECT token FROM jobs WHERE task=?1) AND error IS NULL",params![task,why])?;
         hold(db, &task, "interrupted", why)?;
     }
@@ -708,7 +724,7 @@ fn select_turn(
             );
         }
         context["operations"] = json!(
-            "Use room_turn via ZeroCollab MCP or the executable in ZEROCOLLAB_ROOM_TOOL with --call room_turn and the tool arguments on stdin. You can use --tools for schemas. Reply normally in chat."
+            "Use room_turn via ZeroCollab MCP or the executable in ZEROCOLLAB_ROOM_TOOL with --call room_turn and the tool arguments on stdin. Use --tools for schemas and room_plugin to list saved MCP servers, load tools and call them. Reply normally in chat."
         );
         let model = providers::profile_model(who)?;
         let mut identity = providers::digest(

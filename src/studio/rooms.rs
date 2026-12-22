@@ -93,8 +93,7 @@ impl Studio {
     }
     pub(super) fn saved_room(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
-            ui.label(title("Open your team’s room", 21.));
-            ui.label("Open a folder containing Room.zcwork, or enter a new folder for a private, self-contained team workspace.");
+            ui.label(title("Open or create a room", 21.));
             let caption = ui.strong("Room folder");
             ui.add(
                 TextEdit::singleline(&mut self.admin.folder)
@@ -127,25 +126,16 @@ impl Studio {
                     }
                 }
             });
-            ui.small("Opens a separate room window. Local tasks stay here. A room can have one active owner.");
         });
     }
     fn room_entry(&mut self, ui: &mut Ui, p: Paint) {
         self.saved_room(ui, p);
         card(ui, p, |ui| {
-            ui.label(title("Choose where the work runs", 18.));
+            ui.label(title("Workspaces", 18.));
             ui.add_space(6.);
             for (key, role, body) in [
-                (
-                    "Crew",
-                    "Managed room",
-                    "Delegate work, set goals, schedule check-ins, compare replies and review results. Pair a Rust lab to run code.",
-                ),
-                (
-                    "Experiments",
-                    "Local lab",
-                    "A fixed team tests one Rust problem in isolation. Share only the brief, selected note and public tests with a paired worker.",
-                ),
+                ("Crew", "Managed room", "Team projects"),
+                ("Experiments", "Local lab", "Rust experiments"),
             ] {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(51., 60.), egui::Sense::hover());
@@ -468,9 +458,6 @@ impl Studio {
             }
         });
         let stopped = self.runtime["paused"] == true;
-        if !stopped {
-            ui.label("Stop the room before switching projects.");
-        }
         if self.native {
             ui.collapsing("Import project or chat", |ui| {
                 let label = ui.strong("Folder or file");
@@ -507,7 +494,7 @@ impl Studio {
         }
         let mut toggle = None;
         let mut target = None;
-        let can = stopped && !self.dirty();
+        let can = (self.native || stopped) && !self.dirty();
         for row in items(&self.admin.value, "projects")
             .iter()
             .filter(|q| self.native || q["archived"] != true)
@@ -526,7 +513,7 @@ impl Studio {
                         }
                     } else if ui
                         .add_enabled(can, Button::new(format!("Open {name}")))
-                        .on_disabled_hover_text("Stop the room and save or clear drafts first.")
+                        .on_disabled_hover_text("Save or clear drafts first.")
                         .clicked()
                     {
                         target = Some(id.to_owned());
@@ -922,6 +909,24 @@ impl Studio {
                         self.admin.lead_dirty = true;
                         self.admin.tab = 0;
                     }
+                    if self.native {
+                        let assigned = self.runtime["release_manager"] == *k;
+                        if ui
+                            .selectable_label(assigned, "Release manager")
+                            .on_hover_text(if assigned {
+                                "Revoke permission to update ZeroCollab"
+                            } else {
+                                "Assign ZeroCollab updates and rollback to this agent"
+                            })
+                            .clicked()
+                        {
+                            command = Some((
+                                "release_manager",
+                                if assigned { String::new() } else { k.clone() },
+                                json!({}),
+                            ));
+                        }
+                    }
                     let paused = v["paused"] == true;
                     if ui
                         .button(if paused { "Resume agent" } else { "Stop agent" })
@@ -942,11 +947,13 @@ impl Studio {
                         v["port"]
                     ));
                 } else {
-                    ui.label(format!(
-                        "{}   {}",
-                        field(selected, "model"),
-                        field(selected, "effort")
-                    ));
+                    let requested = field(selected, "effort");
+                    ui.label(format!("{}   ·   {}", field(selected, "model"),
+                        if requested.is_empty() { "CLI default" } else { requested }));
+                    let seen = &v["controls"]["reported"];
+                    let actual = |key: &str| seen[key].as_str().filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Unverified");
+                    ui.small(format!("Last run   {}   ·   {}", actual("model"), actual("effort")));
                 }
                 ui.push_id(k, |ui| {
                     if self.native {
@@ -1082,7 +1089,6 @@ impl Studio {
     fn tools_panel(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
             ui.label(title("Coordination tools", 17.));
-            ui.small("The runtime also supports image, decision, team-builder and browser tools. Tools vary by role and permissions.");
             ui.horizontal_wrapped(|ui| {
                 for t in items(&self.admin.value, "tools") {
                     if let Some(name) = t.as_str() {
