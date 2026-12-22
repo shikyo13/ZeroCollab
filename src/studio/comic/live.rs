@@ -4,7 +4,7 @@ use super::{
     super::{
         home::Art,
         pace::{Chart, Pace, timeline},
-        poses::Pose,
+        poses::{Pose, Robot},
         stage::{Act, Exchange, Seat, Show},
         story::{Beat, Event},
     },
@@ -361,6 +361,9 @@ fn turn_page(
 
 /// What one panel shows.
 struct Moment<'a> {
+    /// The agent shown, and whether it is at work now.
+    who: String,
+    busy: bool,
     look: Option<crew::Look>,
     other: Option<crew::Look>,
     pose: Pose,
@@ -388,6 +391,8 @@ struct Spots {
 impl<'a> Moment<'a> {
     fn of(s: &'a Seat, phase: f32) -> Self {
         Self {
+            who: s.id.clone(),
+            busy: s.running,
             look: Some(s.look),
             other: None,
             pose: s.pose,
@@ -411,6 +416,8 @@ impl<'a> Moment<'a> {
     fn passing(x: &Exchange, show: &Show) -> Self {
         let name = |id: &str| dashboard::sentence(id);
         Self {
+            who: x.from.clone(),
+            busy: true,
             look: Some(show.crew.look(&x.from)),
             other: Some(show.crew.look(&x.to)),
             pose: Pose::Toss,
@@ -444,6 +451,8 @@ impl<'a> Moment<'a> {
         let age = since(e.time);
         let handed = e.to.as_ref().filter(|_| !person);
         Self {
+            who: who.to_owned(),
+            busy: false,
             look: (!who.is_empty()).then(|| show.crew.look(who)),
             other: handed.map(|to| show.crew.look(to)),
             pose: e.beat.pose(),
@@ -503,6 +512,7 @@ fn scene(g: &Painter, r: Rect, m: &Moment, show: &Show, c: &Palette) -> Spots {
                 r,
                 r.lerp_inside(vec2(0.5, 0.6)),
                 SUNBURST,
+                show.art.clock * RAY_SPEED,
                 alpha(c.balloon, 90),
             );
         } else {
@@ -516,9 +526,16 @@ fn scene(g: &Painter, r: Rect, m: &Moment, show: &Show, c: &Palette) -> Spots {
             spots.robot = passing(g, r, (from, to), height, m, show, c);
         } else if let Some(look) = m.look {
             let x = r.left() + r.width() * if beside { 0.2 } else { 0.27 };
-            let sway = (m.phase * 3.2).sin().abs() * 4.;
-            let feet = pos2(x, r.bottom() - 4. - sway);
-            robot(g, m.pose, look, feet, height, false, &show.art);
+            let feet = pos2(x, r.bottom() - 4.);
+            let one = Robot {
+                pose: m.pose,
+                look,
+                feet,
+                height,
+                flip: false,
+                life: show.art.life(g.ctx(), &m.who, m.pose, m.busy),
+            };
+            robot(g, &one, &show.art);
             spots.robot = body(feet, height);
         }
         if m.other.is_none() {
@@ -552,21 +569,14 @@ fn body(feet: Pos2, height: f32) -> Rect {
     )
 }
 /// A robot over its shadow.
-pub fn robot(
-    g: &Painter,
-    pose: Pose,
-    look: crew::Look,
-    feet: Pos2,
-    height: f32,
-    flip: bool,
-    art: &Art,
-) {
+pub fn robot(g: &Painter, robot: &Robot, art: &Art) {
+    let (feet, height) = (robot.feet, robot.height);
     g.add(Shape::ellipse_filled(
         feet,
         vec2(height * 0.27, height * 0.03),
         alpha(C::BLACK, 70),
     ));
-    art.poses.draw(g, pose, look, feet, height, flip);
+    art.poses.draw(g, robot);
 }
 /// Two robots with a parcel on its way between them.
 fn passing(
@@ -585,9 +595,19 @@ fn passing(
     let left = pos2(r.left() + r.width() * a, floor);
     let right = pos2(r.left() + r.width() * b, floor);
     let caught = m.flight >= 1.;
-    robot(g, m.pose, from, left, height, false, &show.art);
+    let one = |look, pose, feet, flip, who: &str| Robot {
+        pose,
+        look,
+        feet,
+        height,
+        flip,
+        life: show.art.life(g.ctx(), who, pose, true),
+    };
+    let giver = format!("{} gives", m.who);
+    robot(g, &one(from, m.pose, left, false, &giver), &show.art);
     let pose = if caught { Pose::Cheer } else { Pose::Look };
-    robot(g, pose, to, right, height, true, &show.art);
+    let taker = format!("{} takes", m.who);
+    robot(g, &one(to, pose, right, true, &taker), &show.art);
 
     if !caught {
         let hand = height * 0.42;
@@ -664,7 +684,7 @@ fn speak(
         (x, r.bottom() - 40. - top, Tail::Left)
     } else {
         let x = r.left() + r.width() * 0.24;
-        (x, r.bottom() - height - 12. - top, Tail::DownLeft)
+        (x, r.bottom() - height - 12. - top, Tail::Down)
     };
     let mut width = r.right() - 14. - x;
     if let Some(picture) = m.picture {
@@ -709,10 +729,20 @@ fn speak(
     }
     let rows = ((room - 26.) / BALLOON_LINE).max(1.) as usize;
     let rows = if m.silent { rows.min(2) } else { rows };
+    let from = motion::mark(g);
     spots.balloon = balloon_rows(g, pos2(x, top), &m.words, width.min(520.), rows, tail, c);
     if m.silent {
         let at = pos2(spots.balloon.right() - 34., spots.balloon.bottom());
         hopping_dots(g, at, m.phase, c);
+    }
+    // New words pop out of the speaker's mouth. A running clock is not news.
+    let said: String = m.words.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if let Some((_, since)) = motion::changed(g.ctx(), egui::Id::new(("says", &m.who)), said) {
+        let mouth = match tail {
+            Tail::Down => spots.balloon.left_bottom(),
+            _ => spots.balloon.left_center(),
+        };
+        motion::pop(g, from, mouth, since);
     }
 }
 /// A turn's figures over its timeline, in an inked box.

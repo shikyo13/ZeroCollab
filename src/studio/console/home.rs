@@ -15,8 +15,11 @@ const GAP: f32 = 12.;
 const STRIP_HEIGHT: f32 = 428.;
 /// Height of the owner's module when it sits above the strips.
 const MASTER_ALONE: f32 = 380.;
-/// Height of the list under the strips.
-const LISTS: (f32, f32) = (140., 330.);
+/// Least and greatest height of the list under the strips: four rows, or as
+/// many as the window has room for.
+const LISTS: (f32, f32) = (150., 330.);
+/// Room under the list for the project keys.
+const PROJECT_KEYS: f32 = 56.;
 /// Room between a module's edge and its parts.
 const PAD: f32 = 20.;
 const LOG_ROW: f32 = 20.;
@@ -31,7 +34,7 @@ pub fn draw(
     p: Paint,
 ) -> Option<Choice> {
     let width = ui.available_width();
-    let tall = ui.available_height() - 66.;
+    let tall = ui.available_height() - PROJECT_KEYS;
     let start = ui.cursor().min;
     let n = home.crew.len().max(1);
     let master = (width * 0.29).clamp(MASTER.0, MASTER.1);
@@ -262,11 +265,6 @@ fn portrait(
         design::glow(g, at, EYE * 0.45, m.look.hue(false), 60);
     }
     let awake = m.working && art.moving;
-    let frame = if awake {
-        32 + (art.clock * 24.) as usize % 32
-    } else {
-        0
-    };
     // A working head nods gently.
     let nod = if awake {
         (art.clock * 2. + i as f32).sin() * EYE * 0.015
@@ -274,7 +272,8 @@ fn portrait(
         0.
     };
     let head = at + vec2(0., nod);
-    m.look.draw(g, art.cast.frame(frame), head, EYE * 0.8);
+    m.look
+        .draw(g, art.head(&m.name, m.working), head, EYE * 0.8);
     if m.stopped {
         g.circle_filled(at, EYE * 0.44, C::from_black_alpha(120));
     }
@@ -313,7 +312,8 @@ fn work(ui: &egui::Ui, g: &Painter, r: Rect, i: usize, m: &Member, p: Paint) -> 
     }
     let rows = ((end - y) / 16.) as usize;
     if rows > 0 && !m.says.is_empty() {
-        design::text_rect(g, line(y, end - y), &m.says, mono(12.), DISPLAY_DIM, rows);
+        let said = motion::typed(ui.ctx(), egui::Id::new(("home says", &m.name)), &m.says);
+        design::text_rect(g, line(y, end - y), &said, mono(12.), DISPLAY_DIM, rows);
     }
     choice
 }

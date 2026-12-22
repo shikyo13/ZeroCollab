@@ -5,7 +5,7 @@ use super::{
     dashboard::sentence,
     design::Cast,
     pace::Pace,
-    poses::{Pose, Poses},
+    poses::{Life, Pose, Poses, rig::LANDING},
     story::{Event, plain, pose},
     *,
 };
@@ -104,6 +104,41 @@ pub struct Art<'a> {
     pub cast: &'a Cast,
     pub clock: f32,
     pub moving: bool,
+}
+impl Art<'_> {
+    /// The clock of one agent, so that they do not all move as one.
+    fn own_clock(&self, who: &str) -> f32 {
+        /// Seconds a letter of the name sets it apart.
+        const APART: f32 = 0.37;
+        self.clock + who.bytes().map(f32::from).sum::<f32>() * APART % 100.
+    }
+    /// The console's head of `who`: turned to its work, or looking about.
+    pub fn head(&self, who: &str, busy: bool) -> Option<super::design::Tiles> {
+        /// Pictures a second, pictures of a clip, and those from one look
+        /// around to the next.
+        const RATE: f32 = 24.;
+        const CLIP: usize = 32;
+        const APART: usize = 137;
+        let at = (self.own_clock(who) * RATE) as usize;
+        self.cast.frame(match at % APART {
+            _ if !self.moving => 0,
+            _ if busy => CLIP + at % CLIP,
+            at if at < CLIP => at,
+            _ => 0,
+        })
+    }
+    /// How the robot of `who` moves now. It lands anew in every new pose.
+    pub fn life(&self, ctx: &egui::Context, who: &str, pose: Pose, busy: bool) -> Life {
+        let id = egui::Id::new(("pose", who));
+        let landed = motion::changed(ctx, id, pose)
+            .map(|(_, since)| since)
+            .filter(|since| motion::runs(ctx, *since, LANDING));
+        Life {
+            clock: self.moving.then(|| self.own_clock(who)),
+            busy,
+            landed,
+        }
+    }
 }
 
 impl Studio {
@@ -336,10 +371,11 @@ impl Studio {
                 });
                 ui.collapsing("Open another team folder", |ui| self.saved_room(ui, p));
             });
-        if home.crew.iter().any(|m| m.working) {
+        if self.moving() && !home.crew.is_empty() {
+            ui.ctx().request_repaint_after(FRAME);
+        } else if home.crew.iter().any(|m| m.working) {
             // The clock on each turn moves even when nothing else does.
-            let wait = if self.moving() { FRAME } else { TICK };
-            ui.ctx().request_repaint_after(wait);
+            ui.ctx().request_repaint_after(TICK);
         }
         if let Some(choice) = choice {
             self.choose(choice, &home);

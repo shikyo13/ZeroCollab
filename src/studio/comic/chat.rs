@@ -77,6 +77,7 @@ pub fn post(ui: &mut Ui, m: &Post, p: Paint) -> Option<Tap> {
     } else {
         top.x + SPEAKER
     };
+    let from = motion::mark(ui.painter());
     let back = ui.painter().add(Shape::Noop);
     let inside = Rect::from_min_size(
         pos2(left + PAD.x, top.y + PAD.y),
@@ -125,6 +126,10 @@ pub fn post(ui: &mut Ui, m: &Post, p: Paint) -> Option<Tap> {
             &c,
         ),
     }
+    if let Some(since) = m.fresh {
+        let mouth = pos2(if m.mine { r.right() } else { r.left() }, r.top() + 20.);
+        motion::pop(ui.painter(), from, mouth, since);
+    }
     let bottom = r.bottom().max(at.y + MUG / 2.) + 7.;
     ui.advance_cursor_after_rect(Rect::from_min_max(top, pos2(top.x + room, bottom)));
     shown.inner
@@ -134,9 +139,11 @@ pub fn typing(ui: &mut Ui, t: &Typing, clock: f32, p: Paint) {
     let c = Palette::new(p.look);
     let r = design::block(ui, MUG + 12.);
     let g = ui.painter();
+    let from = motion::mark(g);
+    let nod = (clock * 5.).sin() * 1.5;
     mug(
         g,
-        r.left_center() + vec2(MUG / 2. + 2., 0.),
+        r.left_center() + vec2(MUG / 2. + 2., nod),
         MUG,
         t.look,
         p,
@@ -146,4 +153,6 @@ pub fn typing(ui: &mut Ui, t: &Typing, clock: f32, p: Paint) {
     let at = pos2(r.left() + SPEAKER, r.top() + 5.);
     let said = balloon(g, at, &words, r.width() - SPEAKER - 90., Tail::Left, &c);
     live::hopping_dots(g, said.right_center() + vec2(40., 0.), clock, &c);
+    let since = motion::appeared(ui.ctx(), egui::Id::new(("answers", &t.who)));
+    motion::pop(g, from, said.left_center(), since);
 }

@@ -169,7 +169,8 @@ fn scope(ui: &egui::Ui, r: Rect, s: &Seat, p: Paint) -> Option<Act> {
     let body = Rect::from_min_max(text.min + vec2(0., 17.), text.max);
     let rows = (body.height() / 17.) as usize;
     let colour = if s.sealed { AMBER } else { DISPLAY_INK };
-    design::text_rect(&g, body, &s.says, mono(12.5), colour, rows);
+    let said = motion::typed(ui.ctx(), egui::Id::new(("live says", &s.id)), &s.says);
+    design::text_rect(&g, body, &said, mono(12.5), colour, rows);
     let about = format!("Read @{}'s full response", s.id);
     if hit(ui, words, &about, ("say", &s.id))
         .on_hover_text(&s.says)

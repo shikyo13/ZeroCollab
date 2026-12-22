@@ -1,10 +1,7 @@
 //! Files in the comic: manila folders, a starburst score, and changes as a
 //! list with green and red blocks.
 use super::{
-    super::{
-        files::{Access, Folder, Mark, Marks, Row, Score},
-        home::Art,
-    },
+    super::files::{Access, Folder, Mark, Marks, Row, Score},
     *,
 };
 use design::{alpha, hit, rect};
@@ -14,14 +11,11 @@ const MANILA: C = C::from_rgb(0xec, 0xc9, 0x8a);
 const TAB: Vec2 = vec2(140., 22.);
 const BODY: f32 = 96.;
 const SHADOW: f32 = 4.;
-/// Seconds the stamp takes to come down, and how large it starts.
-const SLAM: f64 = 0.22;
-const SLAM_FROM: f32 = 1.8;
 const STAMP: f32 = 21.;
 
 /// A manila folder with a stamp for what the team may do in it. Returns
 /// whether the stamp was pressed.
-pub fn folder(ui: &mut Ui, f: &Folder, free: bool, why: &str, art: &Art, p: Paint) -> bool {
+pub fn folder(ui: &mut Ui, f: &Folder, free: bool, why: &str, p: Paint) -> bool {
     let c = Palette::new(p.look);
     let r = design::block(ui, TAB.y + BODY + SHADOW + 6.);
     let r = Rect::from_min_max(r.min, r.max - vec2(SHADOW + 1., SHADOW + 6.));
@@ -91,7 +85,7 @@ pub fn folder(ui: &mut Ui, f: &Folder, free: bool, why: &str, art: &Art, p: Pain
             Stroke::NONE,
         ));
     }
-    let scale = slam(ui, &f.path, word, art.moving);
+    let scale = motion::slam(ui.ctx(), egui::Id::new(("slam", &f.path)), word);
     stamp(&g, place.center(), word, STAMP * scale, hue, STAMP_TILT);
     res.clicked() && free
 }
@@ -107,23 +101,6 @@ fn tilted(r: Rect, tilt: f32) -> Vec<Pos2> {
     .map(|p| r.center() + turn * (p - r.center()))
     .to_vec()
 }
-/// How large the stamp is while it comes down after its word changed.
-fn slam(ui: &Ui, place: &str, word: &'static str, moving: bool) -> f32 {
-    let id = egui::Id::new(("slam", place));
-    let now = ui.input(|i| i.time);
-    let (last, since) = ui
-        .data(|d| d.get_temp::<(&'static str, f64)>(id))
-        .unwrap_or((word, f64::NEG_INFINITY));
-    let since = if last == word { since } else { now };
-    ui.data_mut(|d| d.insert_temp(id, (word, since)));
-    let left = 1. - ((now - since) / SLAM).min(1.) as f32;
-    if !moving || left <= 0. {
-        return 1.;
-    }
-    ui.ctx().request_repaint();
-    1. + (SLAM_FROM - 1.) * left * left
-}
-
 /// Tests that passed and failed, each in a starburst.
 pub fn score(ui: &mut Ui, s: &Score, p: Paint) {
     const HEIGHT: f32 = 158.;

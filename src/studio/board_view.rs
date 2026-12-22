@@ -73,7 +73,7 @@ fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a
         look: (!owner.is_empty()).then(|| crew.look(owner)),
         hint: if done { "" } else { card_hint(item, false) },
         trouble: t["job"]["state"] == "failed",
-        priority: (!done && item.priority <= 2).then_some(item.priority as u64),
+        priority: (!done && item.priority <= 2).then_some(item.priority),
         age: age(t["updated"].as_f64().unwrap_or(0.)),
         waits: awaits_owner(item),
         doing: at_work(t).then(|| activity_words(field(&t["job"], "tool"), field(&t["job"], "phase"))),

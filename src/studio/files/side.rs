@@ -104,9 +104,8 @@ impl Studio {
             } else {
                 (open.ready && !open.dirty, "Work in this folder")
             };
-            let art = self.art();
             let pressed = match p.look.style {
-                Style::Comic => comic::files::folder(ui, f, free, why, &art, p),
+                Style::Comic => comic::files::folder(ui, f, free, why, p),
                 Style::Console => console::files::folder(ui, f, free, why, p),
             };
             if pressed {

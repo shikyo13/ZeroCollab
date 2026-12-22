@@ -1,6 +1,9 @@
 use super::{design::*, *};
 use egui::{FontId, Painter, Rect, Shape, StrokeKind, Ui, pos2, vec2};
 use std::f32::consts::TAU;
+/// The dark panel behind the crew in the comic, and its printed dots.
+const NIGHT: C = C::from_rgb(0x1e, 0x1c, 0x32);
+const NIGHT_DOTS: C = C::from_rgb(0x2f, 0x2b, 0x4f);
 pub(super) fn stats(s: &V) -> Option<(u64, u64)> {
     Some((
         s["tested"].as_u64()? + s["private"].as_u64()?,
@@ -35,48 +38,6 @@ fn beam(g: &Painter, a: egui::Pos2, b: egui::Pos2, c: C, phase: f32, travel: boo
     let at = pos(if travel { (phase * 0.67).fract() } else { 0.5 });
     glow(g, at, 10., c, 107);
     g.circle_filled(at, 2.35, C::WHITE);
-}
-fn sky(g: &Painter, r: Rect, phase: f32) {
-    let mut base = egui::Mesh::default();
-    for (pt, col) in [
-        (r.left_top(), 0x222039),
-        (r.right_top(), 0x272447),
-        (r.right_bottom(), 0x15192e),
-        (r.left_bottom(), 0x19182c),
-    ] {
-        base.colored_vertex(pt, rgb(col));
-    }
-    base.add_triangle(0, 1, 2);
-    base.add_triangle(0, 2, 3);
-    g.add(base);
-    let h = r.height();
-    for k in 0..128 {
-        let frac = |salt: u32| ((k as u32 * salt + 17) % 997) as f32 / 997.;
-        let x = r.left() + r.width() * (0.18 + 0.82 * frac(389));
-        let y = r.top() + h * frac(659);
-        let size = if k % 11 == 0 { 1.2 } else { 0.68 };
-        g.circle_filled(
-            pos2(x, y),
-            size,
-            alpha(rgb(0xd7d4ff), if k % 6 == 0 { 125 } else { 54 }),
-        );
-    }
-    for l in 0..22 {
-        let z = l as f32 / 21.;
-        let color = if l < 11 { rgb(0x987fff) } else { rgb(0x687cef) };
-        let mut wave = Vec::with_capacity(97);
-        for k in 0..=96 {
-            let u = k as f32 / 96.;
-            let x = r.left() + u * r.width();
-            let y = r.top()
-                + h * (0.85 - (u * 4.0 + z * 0.7 + phase * 0.035).sin() * 0.10
-                    + (u * 8.2 + z * 1.3 + phase * 0.052).sin() * u * 0.27
-                    + z * 0.21
-                    - 0.21 * u);
-            wave.push(pos2(x, y));
-        }
-        g.add(Shape::line(wave, (0.85, alpha(color, 39))));
-    }
 }
 impl Studio {
     pub(super) fn play_run(&mut self) {
@@ -182,7 +143,12 @@ impl Studio {
                 let v = moment as usize % 137;
                 if v < 32 { v } else { 0 }
             };
-            portrait(&g, self.cast.frame(clip), point, size, i);
+            let face = if p.comic() {
+                self.large_faces()
+            } else {
+                self.cast.frame(clip)
+            };
+            portrait(&g, face, point, size, i);
             let y = center_at.y + unit * 0.56 + 14.;
             center(
                 &g,
@@ -264,12 +230,14 @@ impl Studio {
         let origin = r.min;
         let x = origin.x + if narrow { 20. } else { 29. };
         let y = origin.y;
-        g.rect_filled(r, 18., rgb(0x1e1c32));
-        sky(
-            &g,
-            r.shrink(1.),
-            if self.reduced { 0. } else { self.clock as f32 },
-        );
+        if p.comic() {
+            let ink = comic::Palette::new(p.look).ink;
+            g.rect_filled(r, 0., NIGHT);
+            comic::halftone(&g, r, NIGHT_DOTS);
+            g.rect_stroke(r, 0., (3., ink), StrokeKind::Inside);
+        } else {
+            console::display(&g, r, p);
+        }
         let area = if narrow {
             rect(r.left() + 4., y + 139., r.width() - 8., 203.)
         } else {
@@ -480,6 +448,11 @@ impl Studio {
             self.page = Page::Live;
             self.replay = None;
         }
+        if p.comic() {
+            // A panel of the page: square corners and an ink edge.
+            g.rect_stroke(r, 0., (3., p.ink), egui::StrokeKind::Inside);
+            return;
+        }
         let mut mask = egui::Mesh::default();
         for (k, corner) in [
             r.left_top(),
@@ -504,7 +477,6 @@ impl Studio {
             }
         }
         g.add(mask);
-        g.rect_stroke(r, 18., (1., rgb(0x454068)), StrokeKind::Inside);
     }
 }
 

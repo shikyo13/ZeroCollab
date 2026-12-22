@@ -3,7 +3,7 @@ use super::{
     super::{
         crew,
         home::Art,
-        poses::Pose,
+        poses::{Pose, Robot},
         team::{Act, Grid, Mate, Setup, effort_name},
         turning::turned,
     },
@@ -109,10 +109,25 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
         let g = g.with_clip_rect(picture.intersect(g.clip_rect()));
         g.rect_filled(picture, FRAME_ROUND, c.wash(hue));
         let rays_ink = alpha(C::WHITE, if c.day() { RAY_INK } else { RAY_INK / 4 });
-        rays(&g, picture, picture.center(), RAYS, rays_ink);
+        rays(
+            &g,
+            picture,
+            picture.center(),
+            RAYS,
+            art.clock * RAY_SPEED,
+            rays_ink,
+        );
         let pose = [Pose::Idea, Pose::Cheer, Pose::Check][usize::from(mate.look.shape()).min(2)];
         let feet = pos2(picture.center().x - 8., picture.bottom() + 4.);
-        art.poses.draw(&g, pose, mate.look, feet, ROBOT, false);
+        let robot = Robot {
+            pose,
+            look: mate.look,
+            feet,
+            height: ROBOT,
+            flip: false,
+            life: art.life(g.ctx(), &mate.name, pose, mate.working),
+        };
+        art.poses.draw(&g, &robot);
     }
     g.hline(picture.x_range(), picture.bottom(), (3., c.ink));
     g.rect_stroke(frame, FRAME_ROUND, (3., c.ink), StrokeKind::Inside);

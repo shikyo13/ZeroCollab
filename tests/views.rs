@@ -529,7 +529,18 @@ fn change_review() -> serde_json::Value {
 }
 /// The app in a window of `size` with its art loaded.
 fn ready(app: Studio, pictures: bool, size: eframe::egui::Vec2) -> Harness<'static, Studio> {
-    let build = Harness::builder().with_size(size);
+    /// Long enough for small movements to end within a few frames.
+    const LONG: f32 = 0.25;
+    paced(app, pictures, size, LONG)
+}
+/// The same with `pace` seconds from one frame to the next.
+fn paced(
+    app: Studio,
+    pictures: bool,
+    size: eframe::egui::Vec2,
+    pace: f32,
+) -> Harness<'static, Studio> {
+    let build = Harness::builder().with_size(size).with_step_dt(pace);
     let build = if pictures {
         build.renderer(as_app())
     } else {
@@ -755,6 +766,71 @@ fn comic_tasks_and_dialogs() {
 fn console_tasks_and_dialogs() {
     tasks_and_dialogs("console", look(Style::Console, true, false));
 }
+/// Opens the windows that Chat and Settings keep, then the personal
+/// workspace, which has no room behind it.
+fn windows_and_workspace(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    app.settings["materials"] = json!([
+        {"post":12,"name":"cold-trace.txt","channel":"General","size":18_240,"notes":2},
+        {"post":9,"name":"layout.png","channel":"General","size":240_500,"notes":0}]);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(8);
+        if let Some(dir) = &save {
+            let file = format!("{name}-window-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    h.get_by_label("Chat").click();
+    h.run_steps(4);
+    for (entry, state) in [
+        ("Attachments", "files"),
+        ("Shared browser", "browser"),
+        ("Web research", "web"),
+    ] {
+        h.get_by_label("More").click();
+        h.run_steps(4);
+        h.get_by_label(entry).click();
+        shot(&mut h, state);
+        h.get_by_label("Done").click();
+        h.run_steps(4);
+    }
+    #[cfg(windows)]
+    {
+        h.get_by_label("Voice").click();
+        shot(&mut h, "voice");
+        h.get_by_label("Back to draft").click();
+        h.run_steps(4);
+    }
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Connections").click();
+    h.run_steps(4);
+    h.get_by_label("Pop out live status").click();
+    shot(&mut h, "monitor");
+    let folder = std::env::temp_dir().join(format!("zerocollab-{name}-{}", std::process::id()));
+    let mut app = Studio::new(Source::Local(folder.join("Workspace.zcwork")));
+    app.preview = true;
+    app.set_appearance(look);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    shot(&mut h, "own-overview");
+    for page in ["Live", "Board", "Journal", "Crew"] {
+        h.get_by_label(page).click();
+        shot(&mut h, &format!("own-{}", page.to_lowercase()));
+    }
+}
+#[test]
+fn comic_windows_and_workspace() {
+    windows_and_workspace("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_windows_and_workspace() {
+    windows_and_workspace("console", look(Style::Console, true, false));
+}
 fn every_page(name: &str, look: Appearance) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let mut app = example();
@@ -821,4 +897,140 @@ fn console_pages() {
 #[test]
 fn console_black_pages() {
     every_page("console-black", look(Style::Console, false, false));
+}
+
+/// Frames a second of the pictures taken of something that moves.
+const RATE: f32 = 60.;
+/// Keeps every `every`th of the next `frames` frames.
+fn film(h: &mut Harness<'_, Studio>, name: &str, frames: usize, every: usize) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    for i in 0..frames {
+        h.step();
+        if let Some(dir) = save.as_ref().filter(|_| i % every == 0) {
+            let file = format!("film-{name}-{:03}.png", i / every);
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    }
+}
+/// The app with its motion on and nothing it sends going anywhere.
+fn lively(look: Appearance) -> Harness<'static, Studio> {
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    let pictures = std::env::var_os("ZC_NATIVE_PICTURES").is_some();
+    let size = eframe::egui::vec2(1370., 860.);
+    let mut h = paced(app, pictures, size, 1. / RATE);
+    h.state_mut().detach();
+    h
+}
+const COMIC: Appearance = Appearance {
+    style: Style::Comic,
+    light: false,
+    night: false,
+};
+const CONSOLE: Appearance = Appearance {
+    style: Style::Console,
+    light: true,
+    night: false,
+};
+/// Turns to a page and watches it for a while.
+fn turning(name: &str, look: Appearance, page: &str) {
+    let mut h = lively(look);
+    h.run_steps(60);
+    let place = format!("{name}-{}", page.to_lowercase());
+    h.get_by_label(page).click();
+    film(&mut h, &format!("{place}-turn"), 40, 4);
+    film(&mut h, &place, 100, 5);
+}
+/// Prints how long the app takes to lay out and draw a frame while everything
+/// moves. The graphics card's own time is not in it.
+#[test]
+#[ignore = "A measurement: run it alone, in the release profile"]
+fn frame_times() {
+    for (name, look) in [("comic", COMIC), ("console", CONSOLE)] {
+        for page in ["Home", "Live", "Team", "Chat"] {
+            let mut h = lively(look);
+            h.run_steps(60);
+            h.get_by_label(page).click();
+            let mut time = |frames: usize| {
+                let mut ms: Vec<f64> = (0..frames)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        h.step();
+                        start.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                (ms[frames / 2], ms[frames - 1])
+            };
+            let (turn, after) = (time(36), time(300));
+            println!(
+                "{name} {page}: turning {:.2} median {:.2} worst, then {:.2} median {:.2} worst ms",
+                turn.0, turn.1, after.0, after.1
+            );
+        }
+    }
+}
+/// A message comes in, and then work is approved.
+fn news(name: &str, look: Appearance) {
+    let mut h = lively(look);
+    h.get_by_label("Chat").click();
+    h.run_steps(60);
+    let text = "The poster now says **31% fewer records on a cold start**. The old line was wrong.";
+    h.state_mut().live.chat(
+        json!({"id":99,"channel":"team","sender":"opus","text":text,"time":since_epoch()}),
+    );
+    film(&mut h, &format!("{name}-news"), 40, 3);
+    h.get_by_label_contains("old line was wrong");
+    h.state_mut().congratulate();
+    film(&mut h, &format!("{name}-approved"), 110, 8);
+}
+/// A dialog opens over the page.
+fn dialog(name: &str, look: Appearance) {
+    let mut h = lively(look);
+    h.get_by_label("Chat").click();
+    h.run_steps(60);
+    // "Attach file" would open the system's own file window.
+    h.get_by_label("More").click();
+    h.run_steps(20);
+    h.get_by_label("Attachments").click();
+    film(&mut h, &format!("{name}-dialog"), 30, 3);
+    // A field still answers where it is drawn once the dialog is in place.
+    h.get_by_label("Web research").click();
+    h.run_steps(3);
+    h.get_by_label("Done").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Done").is_none());
+}
+#[test]
+fn comic_dialog_moves() {
+    dialog("comic", COMIC);
+}
+#[test]
+fn console_dialog_moves() {
+    dialog("console", CONSOLE);
+}
+#[test]
+fn comic_home_moves() {
+    turning("comic", COMIC, "Home");
+}
+#[test]
+fn comic_live_moves() {
+    turning("comic", COMIC, "Live");
+}
+#[test]
+fn comic_team_moves() {
+    turning("comic", COMIC, "Team");
+}
+#[test]
+fn comic_news_moves() {
+    news("comic", COMIC);
+}
+#[test]
+fn console_home_moves() {
+    turning("console", CONSOLE, "Home");
+}
+#[test]
+fn console_news_moves() {
+    news("console", CONSOLE);
 }

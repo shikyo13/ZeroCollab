@@ -17,17 +17,6 @@ pub enum Beat {
     Ask,
 }
 impl Beat {
-    pub const ALL: [Beat; 9] = [
-        Beat::Start,
-        Beat::Work,
-        Beat::Find,
-        Beat::Handoff,
-        Beat::Review,
-        Beat::Change,
-        Beat::Approve,
-        Beat::Blocked,
-        Beat::Ask,
-    ];
     fn of(kind: &str) -> Self {
         match kind {
             "create" | "claim" | "accept" | "resume" | "goal" => Beat::Start,

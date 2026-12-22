@@ -3,6 +3,7 @@ use super::{
     super::{
         dashboard::sentence,
         home::{Art, Choice, Home, Member, Waiting, latest},
+        poses::Robot,
         story::Event,
     },
     *,
@@ -138,12 +139,21 @@ fn sky(night: bool) -> (C, C) {
         (rgb(0xffcb62), rgb(0xffdf98))
     }
 }
+/// How far the burst of the cover swells and shrinks, points.
+const SWELL: f32 = 2.5;
 fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) -> Option<Choice> {
     let mut choice = None;
     let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     let (ground, ray) = sky(p.look.night);
     g.rect_filled(r, 0., ground);
-    rays(&g, r, r.lerp_inside(vec2(0.5, 0.62)), SUNBURST, ray);
+    rays(
+        &g,
+        r,
+        r.lerp_inside(vec2(0.5, 0.62)),
+        SUNBURST,
+        art.clock * RAY_SPEED,
+        ray,
+    );
     let tone = rect(
         r.left(),
         r.lerp_inside(vec2(0., 0.7)).y,
@@ -205,7 +215,8 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
         ),
         burst_size,
     );
-    burst(&g, spot, c.yellow, c);
+    let swell = (art.clock * 2.2).sin() * SWELL;
+    burst(&g, spot.expand(swell), c.yellow, c);
     let (figure, about, more) = figures(home);
     design::center(
         &g,
@@ -354,8 +365,15 @@ fn robot(
         vec2(height * 0.26, 7.),
         design::alpha(C::BLACK, 60),
     ));
-    art.poses
-        .draw(g, m.pose, m.look, feet - vec2(0., hop), height, i % 2 == 1);
+    let robot = Robot {
+        pose: m.pose,
+        look: m.look,
+        feet: feet - vec2(0., hop),
+        height,
+        flip: i % 2 == 1,
+        life: art.life(g.ctx(), &m.name, m.pose, m.working),
+    };
+    art.poses.draw(g, &robot);
     // A plate at its feet says what it is doing.
     let mut job = lettered(&m.title(), 15., c.words, 0.02);
     job.append(

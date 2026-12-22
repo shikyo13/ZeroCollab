@@ -72,7 +72,7 @@ fn chart(ui: &mut Ui, r: Rect, past: &Past, c: &Palette) -> Option<Act> {
                 g,
                 inner.left() - 9.,
                 y,
-                &n.to_string(),
+                n.to_string(),
                 lettering(17.),
                 c.words,
             );
@@ -171,7 +171,7 @@ fn card(ui: &Ui, r: Rect, e: &Event, past: &Past, on: bool, p: Paint, c: &Palett
         g,
         face.right() - 9.,
         plate.center().y,
-        &past.when(e),
+        past.when(e),
         hand(15.),
         ink,
     );

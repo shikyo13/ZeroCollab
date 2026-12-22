@@ -1,13 +1,16 @@
 //! Comic poses for each robot shell, drawn at any size and recoloured with
 //! the agent's finish. Art decodes off the UI thread and uploads as it lands.
-#![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
 use super::{
     crew::Look,
     design::{Tiles, split_pixel},
     *,
 };
 use egui::{Painter, Pos2, Rect, TextureHandle, pos2, vec2};
+use rig::Bent;
 use std::sync::mpsc;
+
+pub mod rig;
+pub use rig::Life;
 
 /// What a robot is doing in a comic panel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,45 +230,110 @@ impl Poses {
             }
         }
     }
-    /// The drawn heads, once they are decoded.
-    pub fn faces(&self, looks: [Look; 3]) -> Option<Tiles> {
+    /// The drawn heads, once they are decoded. They blink by `clock`.
+    pub fn faces(&self, looks: [Look; 3], clock: Option<f32>) -> Option<Tiles> {
         let [large, half] = self.heads.as_ref()?;
         Some(Tiles {
             texture: large.id(),
             half: Some(half.id()),
             full: true,
             looks,
+            clock,
         })
     }
+    #[cfg(feature = "preview")]
     pub fn ready(&self) -> usize {
         self.art.iter().flatten().count()
     }
-    /// Draws a robot standing on `feet`, `height` points tall from feet to
-    /// antenna, facing the other way when `flip`. Returns where it was drawn.
-    pub fn draw(
-        &self,
-        g: &Painter,
-        pose: Pose,
-        look: Look,
-        feet: Pos2,
-        height: f32,
-        flip: bool,
-    ) -> Option<Rect> {
-        let shell = usize::from(look.shape()).min(2);
-        let index = shell * Pose::ALL.len() + Pose::ALL.iter().position(|p| *p == pose)?;
-        let tex = self.art.get(index)?.as_ref()?;
+    /// Draws a robot. Returns where it stands.
+    pub fn draw(&self, g: &Painter, robot: &Robot) -> Option<Rect> {
+        let shell = usize::from(robot.look.shape()).min(2);
+        let pose = Pose::ALL.iter().position(|p| *p == robot.pose)?;
+        let tex = self.art.get(shell * Pose::ALL.len() + pose)?.as_ref()?;
         let [w, h] = tex.size().map(|v| v as f32);
-        let size = vec2(w, h / 3.) * (height / ROBOT_PX);
-        let at = Rect::from_min_size(feet - vec2(size.x / 2., size.y), size);
-        let (left, right) = if flip { (1., 0.) } else { (0., 1.) };
-        let band =
-            |row: f32| Rect::from_min_max(pos2(left, row / 3.), pos2(right, (row + 1.) / 3.));
-        if let Some(finish) = look.pigment() {
-            g.image(tex.id(), at, band(1.), C::WHITE);
-            g.image(tex.id(), at, band(2.), finish);
+        let size = vec2(w, h / 3.) * (robot.height / ROBOT_PX);
+        let at = Rect::from_min_size(robot.feet - vec2(size.x / 2., size.y), size);
+        let grid = Bent::new(shell, robot.pose, size, robot.life).map(|bent| {
+            let (xs, ys) = bent.lines();
+            Grid::new(&xs, &ys, |u, v| {
+                let to = bent.place(u, v);
+                let x = if robot.flip { size.x - to.x } else { to.x };
+                at.min + vec2(x, to.y)
+            })
+        });
+        let layer = |row: usize, tint: C| {
+            let (top, bottom) = (row as f32 / 3., (row + 1) as f32 / 3.);
+            let band = |left, right| Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+            match &grid {
+                Some(grid) => {
+                    g.add(grid.mesh(tex.id(), band(0., 1.), tint));
+                }
+                None if robot.flip => {
+                    g.image(tex.id(), at, band(1., 0.), tint);
+                }
+                None => {
+                    g.image(tex.id(), at, band(0., 1.), tint);
+                }
+            }
+        };
+        if let Some(finish) = robot.look.pigment() {
+            layer(1, C::WHITE);
+            layer(2, finish);
         } else {
-            g.image(tex.id(), at, band(0.), C::WHITE);
+            layer(0, C::WHITE);
         }
         Some(at)
+    }
+}
+/// A robot to draw.
+pub struct Robot {
+    pub pose: Pose,
+    pub look: Look,
+    /// Where it stands, and its height from there to its antenna.
+    pub feet: Pos2,
+    pub height: f32,
+    /// It faces the other way.
+    pub flip: bool,
+    pub life: Life,
+}
+/// A picture drawn on a grid whose lines need not be straight. Every layer
+/// of the art is drawn on the same one.
+pub struct Grid {
+    /// Where each crossing is drawn, and its place in the picture.
+    places: Vec<(Pos2, Pos2)>,
+    columns: u32,
+}
+impl Grid {
+    fn new(xs: &[f32], ys: &[f32], place: impl Fn(f32, f32) -> Pos2) -> Self {
+        let crossings = ys.iter().flat_map(|v| xs.iter().map(move |u| (*u, *v)));
+        Self {
+            places: crossings.map(|(u, v)| (place(u, v), pos2(u, v))).collect(),
+            columns: xs.len() as u32,
+        }
+    }
+    /// Stretches a grid that was laid out on a unit square over `r`.
+    pub fn over(mut self, r: Rect) -> Self {
+        for (at, _) in &mut self.places {
+            *at = r.lerp_inside(at.to_vec2());
+        }
+        self
+    }
+    /// The part `uv` of a texture on this grid.
+    pub fn mesh(&self, texture: egui::TextureId, uv: Rect, tint: C) -> egui::Mesh {
+        let mut mesh = egui::Mesh::with_texture(texture);
+        let vertex = |&(pos, at): &(Pos2, Pos2)| egui::epaint::Vertex {
+            pos,
+            uv: uv.lerp_inside(at.to_vec2()),
+            color: tint,
+        };
+        mesh.vertices = self.places.iter().map(vertex).collect();
+        let n = self.columns;
+        for i in 0..self.places.len() as u32 - n {
+            if i % n + 1 < n {
+                mesh.add_triangle(i, i + 1, i + n);
+                mesh.add_triangle(i + 1, i + n, i + n + 1);
+            }
+        }
+        mesh
     }
 }

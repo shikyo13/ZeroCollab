@@ -13,7 +13,6 @@ const GAP: f32 = 14.;
 /// Least width of a panel, and heights they may have.
 const PANEL: f32 = 280.;
 const TALL: (f32, f32) = (196., 250.);
-/// Room between a panel's edge and its contents, and under its caption.
 
 pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let c = Palette::new(p.look);

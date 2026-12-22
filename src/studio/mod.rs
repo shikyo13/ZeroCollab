@@ -2,10 +2,9 @@ mod activity;
 mod board_motion;
 mod board_view;
 mod chat;
+mod cheer;
 mod clock;
 mod comic;
-#[cfg(all(test, feature = "preview"))]
-mod comic_specimen;
 mod console;
 mod crew;
 mod dashboard;
@@ -20,12 +19,15 @@ mod home;
 #[cfg(test)]
 mod interaction_tests;
 mod looks;
+mod monitor;
+mod motion;
 mod pace;
+mod page_turn;
 pub use looks::{Appearance, Style};
 mod poses;
-mod queue;
 mod preferences;
 mod prose;
+mod queue;
 mod resources;
 mod rooms;
 mod shell;
@@ -34,8 +36,8 @@ mod story;
 mod task;
 mod task_form;
 mod team;
-mod turn_log;
 mod tools;
+mod turn_log;
 mod turning;
 pub(crate) use tools::saved_plugin;
 mod views;
@@ -165,6 +167,8 @@ pub struct Studio {
     native: bool,
     desk: workbench::Desk,
     views: views::Views,
+    page_turn: page_turn::PageTurn,
+    cheer: cheer::Cheer,
     motion: board_motion::Motion,
     finder: finder::Finder,
     appearance: Appearance,
@@ -267,6 +271,8 @@ impl Studio {
             desk: workbench::Desk::default(),
             views: views::Views::default(),
             motion: board_motion::Motion::default(),
+            page_turn: Default::default(),
+            cheer: Default::default(),
             finder: finder::Finder::default(),
             appearance: Appearance::default(),
             configured: None,
@@ -341,6 +347,10 @@ impl Studio {
     pub fn detach(&mut self) {
         self.source = None;
         self.preview = false;
+    }
+    #[cfg(feature = "preview")]
+    pub fn congratulate(&mut self) {
+        self.cheer.say("Approved!");
     }
     #[cfg(feature = "preview")]
     pub fn art_ready(&self) -> bool {
@@ -710,10 +720,8 @@ impl Studio {
             }
             "live" => match field(&data, "kind") {
                 "agent" => self.live.person(data["agent"].clone()),
-                "interaction" => {
-                    if self.live.link(data["interaction"].clone()) {
-                        self.link_time = self.clock
-                    }
+                "interaction" if self.live.link(data["interaction"].clone()) => {
+                    self.link_time = self.clock;
                 }
                 _ => {}
             },
@@ -880,6 +888,15 @@ impl Studio {
                     "move_card" | "delete_card" => {
                         if let Some(u) = self.motion.undo.as_mut() {
                             u.confirmed = true;
+                            if let Some(c) = self.board.all.get(&u.task)
+                                && u.to == 4
+                            {
+                                self.cheer.say(if board_view::approves_on_move(c, u.to) {
+                                    "Approved!"
+                                } else {
+                                    "Done!"
+                                });
+                            }
                         }
                     }
                     "undo_move" => self.receipt = "Undone".into(),
@@ -1024,6 +1041,9 @@ impl Studio {
                         self.review_digest.clear();
                     }
                 }
+                if v["action"] == "approve" {
+                    self.cheer.say("Approved!");
+                }
                 self.receipt = if self.hosted {
                     match field(&v, "action") {
                         "file_task" => "Change queued",
@@ -1080,14 +1100,14 @@ impl Studio {
                     .iter()
                     .any(|s| s["id"] == v["channel"]))
     }
-    /// Reloads faces and widget colours when the look changes.
     /// Faces for places that show them large.
     fn large_faces(&self) -> Option<design::Tiles> {
         match self.appearance.style {
-            Style::Comic => self.poses.faces(self.cast.looks),
+            Style::Comic => self.poses.faces(self.cast.looks, self.beat()),
             Style::Console => self.cast.frame(0),
         }
     }
+    /// Reloads faces and widget colours when the look changes.
     fn theme(&mut self, ctx: &egui::Context, p: Paint) {
         if self.configured != Some(self.appearance) {
             looks::theme(ctx, p);
@@ -1104,6 +1124,23 @@ impl Studio {
         }
     }
 
+    /// Seconds that small movements go by, unless motion is off.
+    fn beat(&self) -> Option<f32> {
+        self.moving().then_some(self.clock as f32)
+    }
+    /// Where the open page is among the pages, in the order of the keys.
+    fn place(&self) -> usize {
+        match self.page {
+            Page::Overview => 0,
+            Page::Board => 1,
+            Page::Chat => 2,
+            Page::Live => 3,
+            Page::Files => 4,
+            Page::Crew => 5,
+            Page::Rooms if self.showing(Page::Rooms, "History") => 6,
+            Page::Rooms => 7,
+        }
+    }
     fn set_motion(&mut self, on: bool) {
         self.reduced = !on;
         if !self.preview
@@ -1257,7 +1294,7 @@ impl Studio {
         match self.appearance.style {
             Style::Comic => {
                 self.poses.prepare(ctx);
-                p.face = self.poses.faces(self.cast.looks);
+                p.face = self.poses.faces(self.cast.looks, self.beat());
             }
             Style::Console => {
                 p.face = self.cast.icon();
@@ -1368,7 +1405,9 @@ impl Studio {
                     self.task_column(ui, p, task::Place::Beside)
                 });
         }
-        egui::CentralPanel::default()
+        let first = motion::mark(&under);
+        console::warm::begin(ctx, self.place());
+        let page = egui::CentralPanel::default()
             .frame(self.sheet(p, wide))
             .show(ctx, |ui| {
                 if !p.comic() && !self.bare() {
@@ -1415,11 +1454,20 @@ impl Studio {
                     let g = ui.painter().with_clip_rect(sheet);
                     comic::curl(&g, sheet, &comic::Palette::new(p.look));
                 }
+                ui.max_rect() + self.sheet(p, wide).inner_margin
             });
+        let turns = p.comic() && self.moving();
+        let paper = turns.then(|| comic::Palette::new(p.look));
+        self.page_turn
+            .show(ctx, first, page.inner, self.place(), paper.as_ref());
+        if !p.comic() {
+            console::warm::finish(ctx, page.inner);
+        }
+        self.cheer.show(ctx, p);
         if self.native {
             self.tools.poll();
             #[cfg(windows)]
-            self.speech_panel(ctx);
+            self.speech_panel(ctx, p);
             self.materials(ctx, p);
             self.monitor(ctx, p);
         }
@@ -1428,14 +1476,17 @@ impl Studio {
             self.compose(ctx, p);
         }
         if let Some(tex) = &self.zoom {
-            let mut open = true;
-            egui::Window::new("Preview")
-                .open(&mut open)
-                .resizable(true)
-                .show(ctx, |ui| {
-                    ui.add(egui::Image::new(tex).max_size(ctx.content_rect().size() * 0.82));
-                });
-            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            /// Share of the window an enlarged picture may fill.
+            const FILL: f32 = 0.82;
+            let most = ctx.content_rect().size() * FILL;
+            let full = tex.size_vec2();
+            let size = full * (most / full).min_elem().min(1.);
+            let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            design::dialog(ctx, p, "Preview", size.x, |ui| {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+                close |= ui.button("Close").clicked();
+            });
+            if close {
                 self.zoom = None;
             }
         }

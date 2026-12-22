@@ -154,6 +154,8 @@ pub fn card(
         }
     }
     let mut edge = right;
+    let id = egui::Id::new(("done", text.title, &text.who));
+    let scale = motion::slam(g.ctx(), id, face.done);
     if text.waits {
         edge -= needs_you(g, right + PAD + 1., y - 3., p);
     } else if face.done {
@@ -161,7 +163,7 @@ pub fn card(
             g,
             pos2(right - 22., y),
             "Done!",
-            16.,
+            16. * scale,
             alpha(c.green, 217),
             STAMP_TILT,
         );

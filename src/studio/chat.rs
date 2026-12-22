@@ -81,6 +81,30 @@ const DECISION: usize = 3;
 fn after_send(editor: egui::Id) -> egui::Id {
     editor.with("after-send")
 }
+/// Lets the messages drawn since `from` move up by the `height` that new ones
+/// take: in one glide in the comic, line by line out of the console's printer.
+fn make_room(g: &egui::Painter, from: egui::layers::ShapeIdx, height: f32, since: f32, p: Paint) {
+    /// Seconds of a glide.
+    const GLIDE: f32 = 0.25;
+    /// Seconds the printer takes for a line, a line's height, and the longest
+    /// it may take for everything.
+    const LINE: f32 = 0.05;
+    const FEED: f32 = 18.;
+    const MOST: f32 = 0.7;
+    let lines = (height / FEED).ceil().max(1.);
+    let each = LINE.min(MOST / lines);
+    let length = if p.comic() { GLIDE } else { lines * each };
+    // The page scrolls to its new end one frame after the message is added.
+    if !motion::runs(g.ctx(), since, length) || since == 0. {
+        return;
+    }
+    let left = if p.comic() {
+        height * (1. - motion::ease_out(since / GLIDE))
+    } else {
+        (height - (since / each).floor() * FEED).max(0.)
+    };
+    motion::lower(g, from, left);
+}
 /// One message, ready to draw.
 pub struct Post<'a> {
     pub who: &'a str,
@@ -97,6 +121,8 @@ pub struct Post<'a> {
     pub can_quote: bool,
     pub can_task: bool,
     pub can_open: bool,
+    /// Seconds since it came in, while it still arrives.
+    pub fresh: Option<f32>,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rest {
@@ -849,8 +875,16 @@ impl Studio {
             .show(ui, |ui| {
                 let rows = self.chat_rows();
                 let mut shown = false;
+                let newest = rows.iter().filter_map(|r| r["id"].as_i64()).max();
+                let watch = egui::Id::new(("newest post", &self.channel));
+                let news = motion::changed(ui.ctx(), watch, newest);
+                let first = motion::mark(ui.painter());
+                let mut arrival = None;
                 for row in &rows {
-                    let post = self.post(row);
+                    let mut post = self.post(row);
+                    if let Some((before, since)) = news {
+                        post.fresh = (row["id"].as_i64() > before).then_some(since);
+                    }
                     if !self.chat_filter.is_empty()
                         && !post.who.to_lowercase().contains(&self.chat_filter)
                         && !post.text.to_lowercase().contains(&self.chat_filter)
@@ -858,6 +892,12 @@ impl Studio {
                         continue;
                     }
                     shown = true;
+                    if let Some(since) = post.fresh
+                        && arrival.is_none()
+                    {
+                        let from = motion::mark(ui.painter());
+                        arrival = Some((from, ui.cursor().top(), since));
+                    }
                     let tap = if p.comic() {
                         comic::chat::post(ui, &post, p)
                     } else {
@@ -867,6 +907,7 @@ impl Studio {
                         tapped = Some((tap, post.id, post.text.to_owned(), post.more));
                     }
                 }
+                let added = arrival.map(|(_, top, _)| ui.cursor().top() - top);
                 let typing = self.typing();
                 if self.history_page.is_null() {
                     for t in &typing {
@@ -887,6 +928,12 @@ impl Studio {
                 }
                 if !shown && typing.is_empty() {
                     self.no_messages(ui, p);
+                }
+                if let (Some((from, _, since)), Some(height)) = (arrival, added) {
+                    // Older messages make room when they fill the page.
+                    let full = ui.min_rect().height() > ui.clip_rect().height();
+                    let from = if full { first } else { from };
+                    make_room(ui.painter(), from, height, since, p);
                 }
                 if to_end {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -958,6 +1005,7 @@ impl Studio {
             can_quote: self.native && self.available(),
             can_task: self.available() && !self.busy() && !text.trim().is_empty(),
             can_open: self.available() && self.resources.note.is_empty(),
+            fresh: None,
         }
     }
     fn act_on_post(

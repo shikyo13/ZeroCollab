@@ -122,7 +122,7 @@ fn chart(ui: &Ui, r: Rect, past: &Past, p: Paint) -> Option<Act> {
         g.vline(x, inner.y_range(), (5_f32, design::alpha(ORANGE, 60)));
         g.vline(x, inner.y_range(), (1.5_f32, ORANGE));
     }
-    for (width, strength) in [(9., 22), (5., 60), (2.5, 255)] {
+    for (width, strength) in [(9f32, 22), (5., 60), (2.5, 255)] {
         let beam = Stroke::new(width, design::alpha(DISPLAY_INK, strength));
         g.add(Shape::line(plot.line.clone(), beam));
     }

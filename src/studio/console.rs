@@ -17,6 +17,7 @@ pub mod settings;
 pub mod sheet;
 pub mod task;
 pub mod team;
+pub mod warm;
 pub use sheet::{Hardware, Kit};
 
 /// Glass, lit text and unlit text of a display.
@@ -79,8 +80,6 @@ fn mix(a: C, b: C, t: f32) -> C {
 pub struct Metal {
     pub top: C,
     pub bottom: C,
-    pub seam: C,
-    pub shine: C,
 }
 impl Metal {
     pub fn new(light: bool) -> Self {
@@ -88,15 +87,11 @@ impl Metal {
             Self {
                 top: rgb(0xeaebed),
                 bottom: rgb(0xd6d8db),
-                seam: rgb(0x8f9196),
-                shine: C::from_white_alpha(230),
             }
         } else {
             Self {
                 top: rgb(0x2f3035),
                 bottom: rgb(0x232428),
-                seam: rgb(0x0c0c0e),
-                shine: C::from_white_alpha(28),
             }
         }
     }
@@ -239,11 +234,18 @@ pub const READOUT: f32 = 48.;
 /// Most segments of a tally. More tasks than this share them.
 const SEGMENTS_MOST: usize = 16;
 /// A column with one segment for each task, lit from below as they finish.
+/// Seconds the segments of a tally take to reach a new count.
+const TALLY_TIME: f32 = 0.5;
 pub fn tally(g: &Painter, r: Rect, done: usize, of: usize, c: C, p: Paint) {
     display(g, r, p);
     let inner = r.shrink(6.);
     let n = of.clamp(1, SEGMENTS_MOST);
     let on = if of > n { done * n / of } else { done };
+    let id = egui::Id::new(("tally", r.left() as i32, r.top() as i32));
+    let on = g
+        .ctx()
+        .animate_value_with_time(id, on as f32, TALLY_TIME)
+        .round() as usize;
     let step = inner.height() / n as f32;
     for i in 0..n {
         let top = inner.bottom() - (i + 1) as f32 * step + 1.;
@@ -328,6 +330,7 @@ pub fn display(g: &Painter, r: Rect, p: Paint) {
     let mut parts = Vec::with_capacity(1);
     well(&mut parts, r, p);
     g.extend(parts);
+    warm::note(g, r);
 }
 
 /// How far a key sinks when it is held down or switched on.
@@ -476,14 +479,6 @@ pub fn digits(g: &Painter, at: Pos2, height: f32, text: &str, c: C) -> f32 {
         x += CELL.x;
     }
     x * k
-}
-
-/// One line of dot-matrix lettering, cut to `width`.
-pub fn matrix(g: &Painter, at: Pos2, width: f32, size: f32, text: &str, c: C) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), design::dots(size), c);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
-    let words = g.layout_job(job);
-    g.galley(at - vec2(0., words.size().y / 2.), words, c);
 }
 
 /// Turn of a knob from its lowest to its highest setting, radians.

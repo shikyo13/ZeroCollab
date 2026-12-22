@@ -2,8 +2,8 @@
 //! Loading and decoding stay off the UI thread. Idle pages need no timer.
 use super::{looks::Press, *};
 use egui::{
-    FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    emath::TSTransform, pos2, vec2,
 };
 use std::sync::mpsc;
 pub const IDS: [&str; 3] = ["codex", "gemini", "opus"];
@@ -50,7 +50,11 @@ pub struct Tiles {
     pub half: Option<egui::TextureId>,
     pub full: bool,
     pub looks: [super::crew::Look; 3],
+    /// Seconds the drawn heads blink by, unless nothing moves.
+    pub clock: Option<f32>,
 }
+/// Size from which a face blinks, points.
+const BLINKS: f32 = 30.;
 /// Pixels a face may cover while it is drawn from the smaller picture.
 const HALF_FACE: f32 = 50.;
 impl Tiles {
@@ -63,22 +67,45 @@ impl Tiles {
             Some(half) if size * g.pixels_per_point() <= HALF_FACE => half,
             _ => self.texture,
         };
+        let bent = self
+            .clock
+            .filter(|_| size >= BLINKS)
+            .and_then(|t| blinking(g, t, look))
+            .map(|grid| grid.over(d));
+        let paint = |uv: Rect, tint: C| match &bent {
+            Some(grid) => {
+                g.add(grid.mesh(texture, uv, tint));
+            }
+            None => {
+                g.image(texture, d, uv, tint);
+            }
+        };
         let shape = look.shape() as f32;
         let h = if self.full { 1. / 3. } else { 2. / 3. };
         if let Some(hue) = look.pigment() {
             let w = if self.full { 1. / 3. } else { 1. / 6. };
             let v = 2. / 3.;
-            g.image(texture, d, rect(shape * w, h, w, 1. / 3.), C::WHITE);
-            g.image(
-                texture,
-                d,
-                rect(shape * w + if self.full { 0. } else { 0.5 }, v, w, 1. / 3.),
-                hue,
-            );
+            paint(rect(shape * w, h, w, 1. / 3.), C::WHITE);
+            let paints = shape * w + if self.full { 0. } else { 0.5 };
+            paint(rect(paints, v, w, 1. / 3.), hue);
         } else {
-            g.image(texture, d, rect(shape / 3., 0., 1. / 3., h), C::WHITE);
+            paint(rect(shape / 3., 0., 1. / 3., h), C::WHITE);
         }
     }
+}
+/// The head of `look` while its eyes close and open. Asks for the frames that
+/// needs, and for one when the next blink begins.
+fn blinking(g: &Painter, clock: f32, look: super::crew::Look) -> Option<poses::Grid> {
+    /// Seconds between the blinks of one finish and the next.
+    const APART: f32 = 1.3;
+    let finish = look
+        .pigment()
+        .map_or(0, |c| u32::from(c.r()) + u32::from(c.b()));
+    let t = clock + (finish + u32::from(look.shape())) as f32 * APART;
+    let wait = std::time::Duration::from_secs_f32(poses::rig::until_blink(t));
+    g.ctx().request_repaint_after(wait);
+    wait.is_zero()
+        .then(|| poses::rig::head(look.shape().into(), poses::rig::blink(t)))
 }
 pub(super) fn split_pixel(c: C) -> (C, C) {
     let [r, g, b, a] = c.to_array();
@@ -244,6 +271,7 @@ impl Cast {
             half: None,
             full: true,
             looks: self.looks,
+            clock: None,
         })
     }
     pub fn frame(&self, n: usize) -> Option<Tiles> {
@@ -253,6 +281,7 @@ impl Cast {
             half: None,
             full: i == 0,
             looks: self.looks,
+            clock: None,
         })
     }
     #[cfg(feature = "preview")]
@@ -793,7 +822,7 @@ pub fn dialog(
         0.,
         C::from_black_alpha(110),
     );
-    egui::Window::new(name)
+    let shown = egui::Window::new(name)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -805,6 +834,29 @@ pub fn dialog(
             ui.add_space(4.);
             contents(ui);
         });
+    if let Some(shown) = shown {
+        arrive(ctx, shown.response.layer_id, shown.response.rect, p);
+    }
+}
+/// Lets a dialog that just opened spring up in the comic, or slide down into
+/// place on the console.
+fn arrive(ctx: &egui::Context, layer: egui::LayerId, r: Rect, p: Paint) {
+    /// Size the comic's dialog starts at.
+    const SMALL: f32 = 0.86;
+    /// Points the console's dialog slides, and the seconds it takes.
+    const DROP: f32 = 28.;
+    const SLIDE: f32 = 0.22;
+    let since = motion::appeared(ctx, egui::Id::new(("dialog", layer)));
+    let by = if p.comic() && motion::runs(ctx, since, motion::SETTLE) {
+        let scale = SMALL + (1. - SMALL) * motion::settle(since);
+        motion::scaled(r.center(), scale)
+    } else if !p.comic() && motion::runs(ctx, since, SLIDE) {
+        let left = 1. - motion::ease_out(since / SLIDE);
+        TSTransform::from_translation(vec2(0., -DROP * left))
+    } else {
+        TSTransform::IDENTITY
+    };
+    ctx.set_transform_layer(layer, by);
 }
 /// A captioned panel or module at `r`. Returns the room inside it.
 pub fn captioned(ui: &Ui, r: Rect, name: &str, p: Paint) -> Rect {
@@ -1062,6 +1114,7 @@ mod palette_tests {
             texture: egui::TextureId::Managed(19),
             half: None,
             looks: super::super::crew::DEFAULTS,
+            clock: None,
             full: false,
         };
         let regular = crew.look("codex");

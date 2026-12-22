@@ -45,7 +45,8 @@ pub fn unit(ui: &Ui, r: Rect, n: usize, mate: &Mate, art: &Art, p: Paint) -> Opt
 
     let lens = pos2(inner.center().x, inner.top() + 27. + LENS / 2.);
     eye(g, lens, LENS, mate.look.hue(false), mate.working, p);
-    mate.look.draw(g, art.cast.frame(0).or(p.face), lens, FACE);
+    mate.look
+        .draw(g, art.head(&mate.name, mate.working).or(p.face), lens, FACE);
 
     let mut y = lens.y + LENS / 2. + 9.;
     let glass = rect(inner.left(), y, inner.width(), LINE * 7. + 16.);

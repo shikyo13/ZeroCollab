@@ -2,7 +2,6 @@
 //! speech balloons, caption boxes, starbursts, sound-effect lettering,
 //! rubber stamps and hard-shadow buttons. Measurements follow the comic
 //! demo the look was chosen from, in points.
-#![allow(dead_code, reason = "The pages adopt these pieces after 1.0 ships")]
 use super::{design::rgb, looks::Press, *};
 use egui::{
     Align2, FontId, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
@@ -35,9 +34,7 @@ const DOT_RADIUS: f32 = 1.15;
 const DOT_EDGE: f32 = 0.45;
 /// Opacity of halftone ink over a panel (16%).
 pub const TONE: u8 = 41;
-/// Width of a ray and the angle from one to the next, in degrees: ink lines
-/// behind action, and the broad rays of a sunburst.
-const SPEED: (f32, f32) = (4., 11.);
+/// Width of a sunburst's ray and the angle from one to the next, in degrees.
 pub const SUNBURST: (f32, f32) = (7.5, 15.);
 /// Clear space around the point the rays leave from.
 const RAY_START: f32 = 16.;
@@ -49,6 +46,8 @@ const BALLOON_PAD: Vec2 = vec2(16., 10.);
 const BALLOON_LINE: f32 = 24.;
 /// Room between a caption's border and its words.
 const CAPTION_PAD: Vec2 = vec2(10., 4.);
+/// How fast the rays behind a scene turn, degrees a second.
+pub const RAY_SPEED: f32 = 2.;
 /// Offset of the hard drop shadow under buttons and bursts.
 const HARD_SHADOW: f32 = 4.;
 /// Corner radius of buttons.
@@ -111,8 +110,7 @@ pub fn lettered(text: &str, size: f32, color: C, spacing: f32) -> LayoutJob {
 /// The printed page and the app chrome around it.
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Paper the comic is printed on, and its shaded edge and page curl.
-    pub paper: C,
+    /// The shaded edge of the paper, and its page curl.
     pub paper_edge: C,
     /// Line art, and lettering on bright colours.
     pub ink: C,
@@ -149,14 +147,13 @@ impl Palette {
             [0x151a24, 0x1d2431, 0x283143, 0x0c1017, 0xeef1f7, 0x9aa4b8]
         }
         .map(rgb);
-        let [paper, paper_edge, ink, words, balloon] = if look.night {
-            [0x222937, 0x3a465e, 0x0c1017, 0xeef1f7, 0x2e384c]
+        let [paper_edge, ink, words, balloon] = if look.night {
+            [0x3a465e, 0x0c1017, 0xeef1f7, 0x2e384c]
         } else {
-            [0xfbf5e6, 0xe6dcc3, 0x16130f, 0x16130f, 0xfffdf7]
+            [0xe6dcc3, 0x16130f, 0x16130f, 0xfffdf7]
         }
         .map(rgb);
         Self {
-            paper,
             paper_edge,
             ink,
             words,
@@ -230,17 +227,13 @@ pub fn halftone(g: &Painter, r: Rect, c: C) {
     g.add(tone(g.ctx(), r, c));
 }
 
-/// Rays from the centre of `r`, as behind an action panel.
-pub fn speed_lines(g: &Painter, r: Rect, c: C) {
-    rays(g, r, r.center(), SPEED, c);
-}
 /// Rays over `r` that leave from `at`.
-pub fn rays(g: &Painter, r: Rect, at: Pos2, (width, step): (f32, f32), c: C) {
+pub fn rays(g: &Painter, r: Rect, at: Pos2, (width, step): (f32, f32), turn: f32, c: C) {
     let g = g.with_clip_rect(r.intersect(g.clip_rect()));
     let reach = r.size().length();
     let mut a = 0f32;
     while a < 360. {
-        let [from, to] = [a, a + width].map(|d| Vec2::angled(d.to_radians()));
+        let [from, to] = [a + turn, a + turn + width].map(|d| Vec2::angled(d.to_radians()));
         g.add(Shape::convex_polygon(
             vec![
                 at + from * RAY_START,
@@ -259,9 +252,8 @@ pub fn rays(g: &Painter, r: Rect, at: Pos2, (width, step): (f32, f32), c: C) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tail {
     None,
-    /// Down, from near the left or right end of the bottom edge.
-    DownLeft,
-    DownRight,
+    /// Down, from near the left end of the bottom edge.
+    Down,
     /// Sideways, from near the top of the left or right edge.
     Left,
     Right,
@@ -282,20 +274,14 @@ pub fn balloon_parts(r: Rect, tail: Tail, p: &Palette) -> Shape {
     let inner = r.shrink(LINE_INK);
     let wedges: Option<([Pos2; 3], [Pos2; 3])> = match tail {
         Tail::None => None,
-        Tail::DownLeft | Tail::DownRight => {
-            let flip = if tail == Tail::DownLeft { 1. } else { -1. };
-            let x = if tail == Tail::DownLeft {
-                inner.left() + 26.
-            } else {
-                inner.right() - 26.
-            };
-            let y = inner.bottom();
+        Tail::Down => {
+            let (x, y) = (inner.left() + 26., inner.bottom());
             Some((
-                [pos2(x, y), pos2(x + 16. * flip, y), pos2(x, y + 21.)],
+                [pos2(x, y), pos2(x + 16., y), pos2(x, y + 21.)],
                 [
-                    pos2(x + 3.5 * flip, y - 0.5),
-                    pos2(x + 13.5 * flip, y - 0.5),
-                    pos2(x + 3.5 * flip, y + 14.),
+                    pos2(x + 3.5, y - 0.5),
+                    pos2(x + 13.5, y - 0.5),
+                    pos2(x + 3.5, y + 14.),
                 ],
             ))
         }
@@ -568,7 +554,15 @@ pub fn told(ui: &Ui, r: Rect, t: &Teller, art: &super::home::Art, c: &Palette) -
         match t.look {
             Some(look) => {
                 let feet = pos2(middle + 4., r.bottom() - 10.);
-                live::robot(g, t.pose, look, feet, tall, false, art);
+                let robot = poses::Robot {
+                    pose: t.pose,
+                    look,
+                    feet,
+                    height: tall,
+                    flip: false,
+                    life: art.life(g.ctx(), t.who, t.pose, false),
+                };
+                live::robot(g, &robot, art);
             }
             None => you(g, pos2(middle, r.center().y), tall.min(104.), t.who, c),
         }
@@ -760,12 +754,6 @@ pub fn button(parts: &mut Vec<Shape>, r: Rect, fill: C, press: Press, edge: Stro
         edge.color,
     ));
     parts.push(egui::epaint::RectShape::new(r, KEY_ROUND, fill, edge, StrokeKind::Inside).into());
-}
-/// A button face in a colour of its own.
-pub fn key_face(g: &Painter, r: Rect, fill: C, press: Press, p: &Palette) {
-    let mut parts = Vec::with_capacity(2);
-    button(&mut parts, r, fill, press, Stroke::new(KEY_INK, p.ink));
-    g.extend(parts);
 }
 /// Draws a button face for a page that lays out its own buttons.
 pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {

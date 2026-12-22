@@ -37,7 +37,6 @@ pub const KNOB: Part = part((208., 256.), (64., 64.), 12., 0.);
 pub const LEVER: Part = part((296., 256.), (24., 48.), 4., 0.);
 pub const THUMB: Part = part((328., 256.), (20., 24.), 4., 0.);
 pub const RIVET: Part = part((356., 256.), (12., 12.), 4., 0.);
-pub const DISH: Part = part((376., 256.), (28., 28.), 4., 0.);
 /// Size of the whole sheet in points.
 const SHEET: Vec2 = vec2(512., 416.);
 /// Width of one stroke and its gap in the brushed grain, in points.

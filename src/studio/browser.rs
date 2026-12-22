@@ -118,7 +118,7 @@ impl Panel {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        design::row(ui, |ui| {
             if running {
                 for (label, action) in [
                     ("Back", "back"),
@@ -130,11 +130,9 @@ impl Panel {
                     }
                 }
             }
-            let address = ui.add(
-                TextEdit::singleline(&mut self.address)
-                    .hint_text("Web address")
-                    .desired_width((ui.available_width() - 60.).max(100.)),
-            );
+            let width = (ui.available_width() - 60.).max(100.);
+            let field = TextEdit::singleline(&mut self.address).hint_text("Web address");
+            let address = design::row_field(ui, width, field);
             if (address.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 || ui.button("Go").clicked()
             {

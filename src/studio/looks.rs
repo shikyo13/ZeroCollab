@@ -154,9 +154,6 @@ impl Paint {
             Style::Console => 0xff6a1a,
         })
     }
-    pub fn brand(self) -> C {
-        self.accent()
-    }
     pub fn high(self) -> C {
         self.stages[4]
     }

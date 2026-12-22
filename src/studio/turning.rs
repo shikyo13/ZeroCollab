@@ -37,12 +37,7 @@ pub fn turned<T>(ui: &mut Ui, r: Rect, angle: f32, draw: impl FnOnce(&mut Ui) ->
         }
         taken
     });
-    let density = ctx.pixels_per_point();
-    for part in ctx.tessellate(shapes, density) {
-        let Primitive::Mesh(mesh) = part.primitive else {
-            continue;
-        };
-        let mut mesh = cut(mesh, part.clip_rect);
+    for mut mesh in flat(&ctx, shapes, Rect::EVERYTHING) {
         for v in &mut mesh.vertices {
             let across = v.pos.x - r.center().x;
             let near = EYE / (EYE + across * angle.sin());
@@ -56,6 +51,19 @@ pub fn turned<T>(ui: &mut Ui, r: Rect, angle: f32, draw: impl FnOnce(&mut Ui) ->
     out
 }
 
+/// The drawing as triangles, without what its clipping or `area` hides.
+pub fn flat(ctx: &egui::Context, shapes: Vec<ClippedShape>, area: Rect) -> Vec<Mesh> {
+    let density = ctx.pixels_per_point();
+    let parts = ctx.tessellate(shapes, density).into_iter();
+    parts
+        .filter_map(|part| match part.primitive {
+            Primitive::Mesh(mesh) => Some(cut(mesh, part.clip_rect.intersect(area))),
+            Primitive::Callback(_) => None,
+        })
+        .filter(|mesh| !mesh.is_empty())
+        .collect()
+}
+
 /// The part of `mesh` inside `clip`. A turned card cannot be clipped by an
 /// upright rectangle, so it is cut before it turns.
 fn cut(mesh: Mesh, clip: Rect) -> Mesh {
@@ -63,7 +71,7 @@ fn cut(mesh: Mesh, clip: Rect) -> Mesh {
         return mesh;
     }
     let mut out = Mesh::with_texture(mesh.texture_id);
-    for t in mesh.indices.chunks_exact(3) {
+    for t in mesh.indices.as_chunks::<3>().0 {
         let mut shape: Vec<Vertex> = t.iter().map(|i| mesh.vertices[*i as usize]).collect();
         // How far a point is inside each of the four edges.
         let edges: [fn(&Vertex, Rect) -> f32; 4] = [
@@ -84,7 +92,7 @@ fn cut(mesh: Mesh, clip: Rect) -> Mesh {
     out
 }
 /// The part of a convex shape where `inside` is not negative.
-fn trim(shape: &[Vertex], inside: impl Fn(&Vertex) -> f32) -> Vec<Vertex> {
+pub fn trim(shape: &[Vertex], inside: impl Fn(&Vertex) -> f32) -> Vec<Vertex> {
     let mut kept = Vec::with_capacity(shape.len() + 1);
     for (i, b) in shape.iter().enumerate() {
         let a = &shape[(i + shape.len() - 1) % shape.len()];

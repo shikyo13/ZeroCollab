@@ -28,8 +28,6 @@ pub struct Seat {
     pub id: String,
     pub look: Look,
     pub state: String,
-    /// What it is doing, in a word or two.
-    pub activity: String,
     /// The task, or the model when there is none.
     pub title: String,
     pub says: String,
@@ -309,11 +307,6 @@ impl Studio {
             } else {
                 "offline".into()
             },
-            activity: if sealed {
-                "Content hidden".into()
-            } else {
-                first([activity, field(who, "reason"), ""])
-            },
             title: if sealed {
                 "Private decision".into()
             } else {
@@ -395,7 +388,8 @@ impl Studio {
             crew: &self.crew,
             art,
         };
-        let moves = show.art.moving && (show.flight < 1. || show.seats.iter().any(|s| s.running));
+        let moves = show.art.moving
+            && (p.comic() || show.flight < 1. || show.seats.iter().any(|s| s.running));
         let mut leaf = self.leaf;
         let running = show.seats.iter().any(|s| s.running);
         let mut work = None;
