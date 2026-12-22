@@ -172,7 +172,7 @@ fn wait_for_exit(pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(path: &Path, id: &str, pid: u32) -> Result<()> {
+fn install_queued(path: &Path, id: &str, pid: u32) -> Result<()> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let store = Store::open(&db)?;
     let queued = store.get(id, "deployment")?;
@@ -181,24 +181,27 @@ pub fn apply(path: &Path, id: &str, pid: u32) -> Result<()> {
         "No such installation is pending"
     );
     wait_for_exit(pid)?;
-    let attempt = || -> Result<()> {
-        let installing = store.change(&queued, "installing", json!({}))?;
-        match switch(&store, &db, &installing) {
-            Ok(()) => {
-                store.change(
-                    &installing,
-                    "installed",
-                    json!({"installed_at":now(&store.db)?}),
-                )?;
-            }
-            Err(e) => {
-                fail(&store, &installing, &e)?;
-                return Err(e);
-            }
+    let installing = store.change(&queued, "installing", json!({}))?;
+    match switch(&store, &db, &installing) {
+        Ok(()) => {
+            store.change(
+                &installing,
+                "installed",
+                json!({"installed_at":now(&store.db)?}),
+            )?;
+            Ok(())
         }
-        Ok(())
-    };
-    let result = attempt();
+        Err(e) => {
+            fail(&store, &installing, &e)?;
+            Err(e)
+        }
+    }
+}
+
+pub fn apply(path: &Path, id: &str, pid: u32) -> Result<()> {
+    // The desktop has already exited for this update, so reopen it whatever
+    // happened, including a cancelled request.
+    let result = install_queued(path, id, pid);
     let app = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing user profile")?)
         .join("Programs/ZeroCollab/ZeroCollab.exe");
     Command::new(app)

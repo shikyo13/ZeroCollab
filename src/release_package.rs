@@ -266,11 +266,13 @@ pub(super) fn rehearse(root: &Path, package: &V, stop: &AtomicBool) -> Result<V>
     let path = validated(root, package)?;
     let isolated = tempfile::tempdir()?;
     let dir = isolated.path();
+    use std::os::windows::process::CommandExt;
     let mut msi = Command::new("msiexec.exe");
+    // msiexec reads PROPERTY="value"; a quoted whole token is not a property.
     msi.arg("/a")
         .arg(&path)
         .args(["/qn", "/norestart"])
-        .arg(format!("TARGETDIR={}", dir.display()));
+        .raw_arg(format!("TARGETDIR=\"{}\"", dir.display()));
     run(msi, dir, vec![], stop)?;
     let folder = extracted(dir)?.context("Installer did not extract ZeroCollab")?;
     ensure!(

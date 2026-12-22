@@ -180,6 +180,9 @@ pub(super) struct Desk {
     running: Option<Running>,
     finished: Option<(Request, V)>,
     stop: Arc<AtomicBool>,
+    // Set when a turn ended during its own action. Cancelling that action
+    // must not close the browser the owner and other agents are using.
+    turn_cancelled: bool,
 }
 
 impl Drop for Desk {
@@ -221,6 +224,7 @@ impl Desk {
             if !run.thread.is_finished() {
                 if !run.request.token.is_empty() && !active(db, &run.request.token)? {
                     self.stop.store(true, Ordering::Release);
+                    self.turn_cancelled = true;
                 }
                 return Ok(());
             }
@@ -231,6 +235,13 @@ impl Desk {
                 .unwrap_or_else(|_| (Session::default(), json!({"error":"Browser action failed"})));
             self.session = session;
             self.finished = Some((run.request, reply));
+            // Stale replies to the cancelled command are ignored by id, so the
+            // connection stays usable. A Stop from the owner still resets it.
+            if std::mem::take(&mut self.turn_cancelled)
+                && !self.queue.iter().any(|r| r.args["action"] == "stop")
+            {
+                self.stop.store(false, Ordering::Release);
+            }
         }
         if let Some((request, answer)) = &self.finished {
             let mut result = answer.clone();
@@ -295,6 +306,58 @@ impl Desk {
         self.running = Some(Running { request, thread });
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Uses an installed Chromium browser and a temporary room"]
+fn a_turn_ending_mid_action_keeps_the_shared_page() -> Result<()> {
+    use super::tests::{home, send};
+    let (dir, mut room) = home();
+    let page = dir.path().join("slow.html");
+    // The click handler blocks the page for three seconds.
+    fs::write(
+        &page,
+        r#"<title>Slow</title><button onclick="const t=Date.now();while(Date.now()-t<3000){}">Wait</button>"#,
+    )?;
+    let url = format!("file:///{}", page.to_string_lossy().replace('\\', "/"));
+    for owner in ["codex", "opus"] {
+        let id = send(&mut room, json!({"action":"create","owner":owner,"title":owner}))?;
+        send(&mut room, json!({"action":"update","task_id":id,"start":true,"direct":true}))?;
+    }
+    send(&mut room, json!({"action":"resume"}))?;
+    let first = scheduler::claim(&mut room.data.db, 0)?.context("First turn")?;
+    let second = scheduler::claim(&mut room.data.db, 0)?.context("Second turn")?;
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let client = |who: &V, args: V| -> Result<thread::JoinHandle<Result<V>>> {
+        let (key, path) = (text(who, "key").to_owned(), path.clone());
+        let arguments = crate::protocol::arguments("room_browser", args)?;
+        Ok(thread::spawn(move || agent::call(&path, &key, "room_browser", &arguments)))
+    };
+    let wait = |job: thread::JoinHandle<Result<V>>, room: &mut Room| -> Result<V> {
+        while !job.is_finished() || room.workers.browser.pending() {
+            room.workers.browser.tick(&mut room.data.db, &room.stream, &|_| Ok(()))?;
+            thread::park_timeout(POLL);
+        }
+        job.join().unwrap()
+    };
+    let start = wait(client(&first, json!({"action":"open","url":url}))?, &mut room)?;
+    let refs = wait(client(&first, json!({"action":"inspect"}))?, &mut room)?["elements"].clone();
+    let click = client(&first, json!({"action":"click","ref":refs[0]["ref"]}))?;
+    while !room.workers.browser.pending() {
+        room.workers.browser.tick(&mut room.data.db, &room.stream, &|_| Ok(()))?;
+        thread::park_timeout(POLL);
+    }
+    room.data.db.execute(
+        "UPDATE jobs SET state='failed' WHERE token=?1",
+        [text(&first, "key")],
+    )?;
+    assert!(wait(click, &mut room).is_err());
+    let after = wait(client(&second, json!({"action":"inspect"}))?, &mut room)?;
+    assert_eq!(after["page"], start["page"], "{after}");
+    assert!(text(&after, "title").contains("Slow") || after.to_string().contains("Slow"));
+    wait(client(&second, json!({"action":"stop"}))?, &mut room)?;
+    Ok(())
 }
 
 #[cfg(all(test, windows))]
