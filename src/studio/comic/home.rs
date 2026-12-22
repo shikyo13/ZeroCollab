@@ -123,7 +123,10 @@ fn next_up(ui: &mut Ui, home: &Home, c: &Palette, p: Paint) -> Option<Choice> {
             if let Some(m) = home.crew.iter().find(|m| m.name == t.owner) {
                 mug(g, pos2(r.right() - 15., r.center().y), 28., m.look, p, c);
             }
-            if res.on_hover_text(&t.why).clicked() {
+            if res
+                .on_hover_text(format!("{}\n{}", t.title, t.why).trim())
+                .clicked()
+            {
                 choice = Some(Choice::Task(t.id.clone()));
             }
         }
@@ -483,11 +486,10 @@ fn needs_you(ui: &mut Ui, w: &Waiting, reviews: usize, c: &Palette) -> Option<Ch
         } else {
             format!("{}: {}\n{}", sentence(&w.who), w.title, w.said)
         };
-        let short: String = words.chars().take(210).collect();
         let r = balloon(
             ui.painter(),
             at,
-            &short,
+            &short(&words, 210),
             ui.available_width(),
             Tail::None,
             c,

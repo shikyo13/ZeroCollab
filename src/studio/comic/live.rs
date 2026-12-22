@@ -206,7 +206,8 @@ impl Sheet {
                     spots.push(scene(g, at, &Moment::passing(x, show), show, c));
                 }
                 Some(Newest::Told(e)) => {
-                    spots.push(scene(g, at, &Moment::told(e, show), show, c));
+                    let told = Moment::told(e, LATEST.into(), show);
+                    spots.push(scene(g, at, &told, show, c));
                 }
                 None => {}
             }
@@ -311,7 +312,8 @@ fn past<'a>(
                     h,
                 )
             };
-            scene(g, at, &Moment::told(e, show), show, c);
+            let told = Moment::told(e, format!("event {}", e.id), show);
+            scene(g, at, &told, show, c);
             (e, at)
         })
         .collect()
@@ -359,10 +361,14 @@ fn turn_page(
     g.add(mesh);
 }
 
+/// Motion key of the panel with the newest event, whoever it is about.
+const LATEST: &str = "latest event";
 /// What one panel shows.
 struct Moment<'a> {
     /// The agent shown, and whether it is at work now.
     who: String,
+    /// Sets this panel's motion apart from another panel of the same agent.
+    key: String,
     busy: bool,
     look: Option<crew::Look>,
     other: Option<crew::Look>,
@@ -389,9 +395,15 @@ struct Spots {
     picture: Option<Rect>,
 }
 impl<'a> Moment<'a> {
+    /// Whether the words go beside the robot in a panel `r`, not over it.
+    fn beside(&self, r: Rect) -> bool {
+        let shared = self.pace.is_some() || self.picture.is_some();
+        r.width() > r.height() * WIDE && (!shared || r.width() > THREE_ACROSS)
+    }
     fn of(s: &'a Seat, phase: f32) -> Self {
         Self {
             who: s.id.clone(),
+            key: s.id.clone(),
             busy: s.running,
             look: Some(s.look),
             other: None,
@@ -417,6 +429,7 @@ impl<'a> Moment<'a> {
         let name = |id: &str| dashboard::sentence(id);
         Self {
             who: x.from.clone(),
+            key: LATEST.into(),
             busy: true,
             look: Some(show.crew.look(&x.from)),
             other: Some(show.crew.look(&x.to)),
@@ -438,7 +451,7 @@ impl<'a> Moment<'a> {
             pace: None,
         }
     }
-    fn told(e: &Event, show: &Show) -> Self {
+    fn told(e: &Event, key: String, show: &Show) -> Self {
         // The owner has no robot, so the agent whose work it is reacts.
         let owner = show.board.all.get(&e.task).map_or("", |card| card.owner());
         let person = matches!(e.who.as_str(), "user" | "you" | "room" | "system");
@@ -452,6 +465,7 @@ impl<'a> Moment<'a> {
         let handed = e.to.as_ref().filter(|_| !person);
         Self {
             who: who.to_owned(),
+            key,
             busy: false,
             look: (!who.is_empty()).then(|| show.crew.look(who)),
             other: handed.map(|to| show.crew.look(to)),
@@ -492,6 +506,8 @@ fn since(time: f64) -> String {
 /// Share of a panel's height a robot takes, beside its words and under them.
 const TALL: f32 = 0.84;
 const SHORT: f32 = 0.55;
+/// Width of a panel with room for a robot, its words and a chart in a row.
+const THREE_ACROSS: f32 = 560.;
 /// Width of a robot for its height.
 const BUILD: f32 = 0.72;
 
@@ -518,10 +534,12 @@ fn scene(g: &Painter, r: Rect, m: &Moment, show: &Show, c: &Palette) -> Spots {
         } else {
             halftone(g, r, alpha(c.ink, 30));
         }
-        let beside = r.width() > r.height() * WIDE;
-        let height = (r.height() * if beside { TALL } else { SHORT })
-            .min(r.width() * if beside { 0.4 } else { 0.62 } / BUILD);
+        let beside = m.beside(r);
         spots.caption = caption(g, r.min, &short(&m.caption, 88), r.width() * 0.72, false, c);
+        // The caption stays readable above the robot.
+        let height = (r.height() * if beside { TALL } else { SHORT })
+            .min(r.width() * if beside { 0.4 } else { 0.62 } / BUILD)
+            .min(r.bottom() - spots.caption.bottom());
         if let (Some(from), Some(to)) = (m.look, m.other) {
             spots.robot = passing(g, r, (from, to), height, m, show, c);
         } else if let Some(look) = m.look {
@@ -533,7 +551,7 @@ fn scene(g: &Painter, r: Rect, m: &Moment, show: &Show, c: &Palette) -> Spots {
                 feet,
                 height,
                 flip: false,
-                life: show.art.life(g.ctx(), &m.who, m.pose, m.busy),
+                life: show.art.life(g.ctx(), &m.key, m.pose, m.busy),
             };
             robot(g, &one, &show.art);
             spots.robot = body(feet, height);
@@ -737,7 +755,7 @@ fn speak(
     }
     // New words pop out of the speaker's mouth. A running clock is not news.
     let said: String = m.words.chars().filter(|c| !c.is_ascii_digit()).collect();
-    if let Some((_, since)) = motion::changed(g.ctx(), egui::Id::new(("says", &m.who)), said) {
+    if let Some((_, since)) = motion::changed(g.ctx(), egui::Id::new(("says", &m.key)), said) {
         let mouth = match tail {
             Tail::Down => spots.balloon.left_bottom(),
             _ => spots.balloon.left_center(),
@@ -813,11 +831,4 @@ fn name_tag(g: &Painter, r: Rect, text: &str, c: &Palette) {
     let at = Rect::from_min_size(r.max - size - Vec2::splat(9.), size);
     g.rect(at, 0., c.balloon, (2.5, c.ink), StrokeKind::Inside);
     g.galley(at.min + vec2(8., 2.5), words, c.words);
-}
-/// The first `most` characters of a title.
-fn short(text: &str, most: usize) -> String {
-    if text.chars().count() <= most {
-        return text.into();
-    }
-    text.chars().take(most).chain(['…']).collect()
 }

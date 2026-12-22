@@ -77,11 +77,12 @@ fn chart(ui: &mut Ui, r: Rect, past: &Past, c: &Palette) -> Option<Act> {
                 c.words,
             );
         }
-        g.hline(inner.x_range(), plot.all, (3., green));
-        let all = format!("All {} tasks", past.total);
-        let words = g.layout_job(lettered(&all, 20., green, 0.04));
+        if plot.whole {
+            g.hline(inner.x_range(), plot.top, (3., green));
+        }
+        let words = g.layout_job(lettered(&plot.heading, 20., green, 0.04));
         g.galley(
-            pos2(inner.left() + 4., plot.all - words.size().y - 1.),
+            pos2(inner.left() + 4., plot.top - words.size().y - 1.),
             words,
             green,
         );
@@ -98,7 +99,7 @@ fn chart(ui: &mut Ui, r: Rect, past: &Past, c: &Palette) -> Option<Act> {
             if at.x > free {
                 let done = format!("{n} done");
                 let words = g.layout_job(lettered(&done, 19., c.words, 0.03));
-                let x = (at.x - words.size().x - 6.).max(r.left() + 8.);
+                let x = (at.x - words.size().x - 6.).max(inner.left() + 10.);
                 free = at.x + words.size().x;
                 g.galley(pos2(x, at.y - words.size().y - 5.), words, c.words);
             }

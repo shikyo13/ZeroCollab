@@ -294,11 +294,7 @@ fn work(ui: &egui::Ui, g: &Painter, r: Rect, i: usize, m: &Member, p: Paint) -> 
     let text = r.shrink2(vec2(13., 10.));
     let mut y = text.top();
     let line = |y: f32, h: f32| rect(text.left(), y, text.width(), h);
-    let title = if m.task.is_some() {
-        "Task:"
-    } else {
-        "No task:"
-    };
+    let title = if m.task.is_some() { "Task:" } else { "Now:" };
     y += lit_text(g, line(y, 18.), title, 13., DISPLAY_INK, 1);
     y += lit_text(g, line(y, 40.), &m.doing, 13., AMBER, 2) + 5.;
     let c = if m.stopped { RED } else { DISPLAY_INK };

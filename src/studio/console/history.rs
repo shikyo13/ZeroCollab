@@ -107,14 +107,15 @@ fn chart(ui: &Ui, r: Rect, past: &Past, p: Paint) -> Option<Act> {
             DISPLAY_DIM,
         );
     }
-    g.hline(inner.x_range(), plot.all, (6., design::alpha(GREEN, 40)));
-    g.hline(inner.x_range(), plot.all, (2., GREEN));
-    let all = format!("ALL {} TASKS", past.total);
+    if plot.whole {
+        g.hline(inner.x_range(), plot.top, (6., design::alpha(GREEN, 40)));
+        g.hline(inner.x_range(), plot.top, (2., GREEN));
+    }
     lit(
         g,
-        pos2(inner.left() + 2., plot.all - 12.),
+        pos2(inner.left() + 2., plot.top - 12.),
         left,
-        &all,
+        &plot.heading.to_uppercase(),
         13.,
         GREEN,
     );

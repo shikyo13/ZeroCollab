@@ -14,6 +14,8 @@ const THEMES: [(&str, &[Beat]); 6] = [
 ];
 /// Lines across the chart between nothing and every task, at most.
 const GRID: usize = 4;
+/// The chart reaches up to every task once one in this many is finished.
+const FLAT: usize = 8;
 
 /// What the owner looks at on the page.
 #[derive(Default)]
@@ -54,7 +56,11 @@ pub struct Plot {
     pub dots: Vec<(Pos2, usize)>,
     /// Heights of the lines across, and what each stands for.
     pub grid: Vec<(f32, usize)>,
-    pub all: f32,
+    /// The chart's top, and what it says there.
+    pub top: f32,
+    pub heading: String,
+    /// Whether the top stands for every task.
+    pub whole: bool,
     /// When the chosen event happened.
     pub mark: Option<f32>,
 }
@@ -70,8 +76,12 @@ impl Past<'_> {
     }
     pub fn plot(&self, r: Rect) -> Plot {
         let x = |t: f64| egui::lerp(r.x_range(), self.across(t));
-        let whole = self.total.max(1);
-        let y = |n: usize| egui::lerp(r.bottom()..=r.top(), n as f32 / whole as f32);
+        let total = self.total.max(1);
+        let done = self.finished.len();
+        // A few finished tasks of very many would lie flat along the bottom.
+        let whole = done * FLAT >= total;
+        let most = if whole { total } else { (done * 2).max(GRID) };
+        let y = |n: usize| egui::lerp(r.bottom()..=r.top(), n as f32 / most as f32);
         let mut line = vec![pos2(r.left(), y(0))];
         let mut dots = Vec::with_capacity(self.finished.len());
         for (n, f) in self.finished.iter().enumerate() {
@@ -79,14 +89,20 @@ impl Past<'_> {
             line.extend([pos2(x, y(n)), pos2(x, y(n + 1))]);
             dots.push((pos2(x, y(n + 1)), n + 1));
         }
-        line.push(pos2(r.right(), y(self.finished.len())));
-        let step = whole.div_ceil(GRID);
+        line.push(pos2(r.right(), y(done)));
+        let step = most.div_ceil(GRID);
         Plot {
             line,
             dots,
-            // The line for every task has a name of its own.
-            grid: (0..whole).step_by(step).map(|n| (y(n), n)).collect(),
-            all: y(whole),
+            // The chart's top has words of its own.
+            grid: (0..most).step_by(step).map(|n| (y(n), n)).collect(),
+            top: r.top(),
+            heading: if whole {
+                format!("All {} tasks", self.total)
+            } else {
+                format!("{done} of {} tasks done", self.total)
+            },
+            whole,
             mark: self.event().map(|e| x(e.time)),
         }
     }

@@ -263,6 +263,12 @@ impl Studio {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let resting = match state {
+            "idle" => "Last turn completed",
+            "stopped" => "Stopped",
+            "failed" => "Needs attention",
+            _ => "Waiting for activity",
+        };
         // An old answer says nothing about the work in hand.
         let current = self.native
             && !sealed
@@ -272,7 +278,7 @@ impl Studio {
         } else if current && running {
             activity.to_owned()
         } else if current {
-            field(who, "reason").to_owned()
+            first([field(who, "reason"), resting, ""])
         } else if let Some(s) = voice {
             if s.draft {
                 plain(tail(&s.text, DRAFT))
@@ -280,12 +286,6 @@ impl Studio {
                 plain(&s.text[..s.text.floor_char_boundary(s.text.len().min(ANSWER))])
             }
         } else {
-            let resting = match state {
-                "idle" => "Last turn completed",
-                "stopped" => "Stopped",
-                "failed" => "Needs attention",
-                _ => "Waiting for activity",
-            };
             first([field(who, "reason"), activity, resting])
         };
         let card = self.board.all.get(field(who, "task_id"));
