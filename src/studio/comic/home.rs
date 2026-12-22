@@ -489,7 +489,7 @@ fn needs_you(ui: &mut Ui, w: &Waiting, reviews: usize, c: &Palette) -> Option<Ch
         let r = balloon(
             ui.painter(),
             at,
-            &short(&words, 210),
+            &design::short(&words, 210),
             ui.available_width(),
             Tail::None,
             c,

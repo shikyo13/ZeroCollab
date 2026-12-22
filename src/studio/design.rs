@@ -443,6 +443,13 @@ pub fn page_title(p: Paint, name: &str, size: f32) -> T {
 pub fn title(s: impl Into<String>, size: f32) -> T {
     T::new(s).font(bold(size))
 }
+/// The first `most` characters of a text.
+pub fn short(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.into();
+    }
+    text.chars().take(most).chain(['…']).collect()
+}
 /// The heading of a part of a page, with a quiet note after it.
 pub fn section(ui: &mut Ui, p: Paint, name: &str, note: &str) {
     match p.look.style {

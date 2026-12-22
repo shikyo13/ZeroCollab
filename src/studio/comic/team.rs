@@ -143,10 +143,17 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
         pos2(frame.left() + PAD, picture.bottom() + 28.),
         frame.max - Vec2::splat(10.),
     );
+    // Every row has a line. Long values take a second one while the card has
+    // room left over, so that the last row stays on it.
+    let lines = 2 + usize::from(mate.turns.is_some()) + if mate.setup.is_some() { 5 } else { 0 };
+    let mut spare = area.height() - lines as f32 * (LINE + AFTER);
     let mut y = area.top();
     let mut row = |label: &str, value: &str| {
         let at = pos2(area.left(), y);
-        y += stat(g, at, area.width(), label, value, 2, p, c) + AFTER;
+        let rows = if spare < LINE { 1 } else { 2 };
+        let tall = stat(g, at, area.width(), label, value, rows, p, c);
+        spare -= tall - LINE;
+        y += tall + AFTER;
         y
     };
     row("Now", if mate.stopped { "Stopped" } else { &mate.now });
@@ -159,7 +166,7 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
         row("Account", &setup.account);
         row("Skills", &setup.skills());
         y = row("Model", &setup.model);
-        y += effort(g, pos2(area.left(), y), setup, hue, p, c) + AFTER;
+        y += effort(g, pos2(area.left(), y), area.width(), setup, hue, p, c) + AFTER;
     }
     if mate.setup.is_some() {
         let words = if mate.role.is_empty() {
@@ -217,32 +224,45 @@ fn stat(
     height
 }
 /// Effort as boxes filled up to the chosen level. Returns its height.
-fn effort(g: &Painter, at: Pos2, setup: &Setup, hue: C, p: Paint, c: &Palette) -> f32 {
-    const BOX: Vec2 = vec2(12., 12.);
-    let word = effort_name(&setup.effort);
+fn effort(g: &Painter, at: Pos2, width: f32, setup: &Setup, hue: C, p: Paint, c: &Palette) -> f32 {
+    /// A box with the gap after it: its usual width, and the least.
+    const STEP: (f32, f32) = (14., 7.);
+    const GAP: f32 = 2.;
+    const TALL: f32 = 12.;
+    /// Room between the boxes and the word.
+    const BESIDE: f32 = 5.;
+    let word = g.layout_no_wrap(effort_name(&setup.effort), hand(VALUE), c.words);
     let levels = setup.efforts().len() - 1;
     let y = at.y + LINE / 2.;
     let mut x = design::label(g, at.x, y, "EFFORT", lettering(LABEL), p.quiet) + 7.;
+    // The boxes give way to a long word on a narrow card.
+    let room = at.x + width - x - BESIDE - word.size().x;
+    let step = (room / levels.max(1) as f32).clamp(STEP.1, STEP.0);
     for i in 0..levels {
-        let r = rect(x, y - BOX.y / 2., BOX.x, BOX.y);
+        let r = rect(x, y - TALL / 2., step - GAP, TALL);
         let fill = if i < setup.level() { hue } else { c.balloon };
         g.rect(r, 0., fill, (2., c.ink), StrokeKind::Inside);
-        x += BOX.x + 2.;
+        x += step;
     }
-    let x = if levels == 0 { x } else { x + 5. };
-    design::label(g, x, y, word, hand(VALUE), c.words);
+    if levels > 0 {
+        x += BESIDE;
+    }
+    g.galley(pos2(x, y - word.size().y / 2.), word, c.words);
     LINE
 }
 /// What the agent is for, in a yellow box at the foot of the card.
 fn role(g: &Painter, area: Rect, from: f32, words: &str, c: &Palette) {
     const LINE: f32 = 20.;
     const INSIDE: Vec2 = vec2(10., 6.);
+    /// The lettering stands at the foot of its line. This centres it.
+    const RAISED: Vec2 = vec2(0., 3.);
     let rows = ((area.bottom() - from - INSIDE.y * 2.) / LINE).floor();
     if rows < 1. {
         return;
     }
     let width = area.width() + 4. - INSIDE.x * 2.;
     let mut job = LayoutJob::simple(words.into(), hand(VALUE - 0.5), c.ink, width);
+    job.sections[0].format.line_height = Some(LINE);
     job.wrap.max_rows = rows as usize;
     let words = g.layout_job(job);
     let height = words.size().y + INSIDE.y * 2.;
@@ -253,7 +273,7 @@ fn role(g: &Painter, area: Rect, from: f32, words: &str, c: &Palette) {
         height,
     );
     g.rect(r, 0., c.caption, (2.5, c.ink), StrokeKind::Inside);
-    g.galley(r.min + INSIDE, words, c.ink);
+    g.galley(r.min + INSIDE - RAISED, words, c.ink);
 }
 
 /// Lays small keys side by side and starts a new line when one does not fit.

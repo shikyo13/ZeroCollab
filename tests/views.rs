@@ -923,6 +923,47 @@ fn a_low_window_shows_the_submission() {
         assert!(text.top() + LINES < LOW.y, "{name}: {text:?}");
     }
 }
+/// The key that sends a message stays on the page, whoever it names.
+#[test]
+fn the_send_key_fits() {
+    /// Room beside the page in either look.
+    const BESIDE: f32 = 28.;
+    const USUAL: eframe::egui::Vec2 = eframe::egui::vec2(1360., 800.);
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
+        for size in [USUAL, MEDIUM, SMALL] {
+            let mut app = example();
+            app.set_appearance(look(style, false, false));
+            folders(&mut app);
+            chat(&mut app);
+            for who in ["codex", "gemini", "opus"] {
+                app.runtime["agents"][who]["paused"] = json!(false);
+            }
+            app.runtime["agents"]["the-longest-named"] = json!({"state":"stopped","paused":true});
+            let mut h = ready(app, save.is_some(), size);
+            h.get_by_label("Chat").click();
+            h.run_steps(4);
+            for (route, words, caption) in [
+                ("Team decision", "Do we ship it?", "Start · 3 agents"),
+                ("Ask team", " @the-longest-named", "Ask @the-longest-name…"),
+            ] {
+                h.get_by_label(route).click();
+                h.run_steps(4);
+                let message = h.get_by_label("Message");
+                message.focus();
+                message.type_text(words);
+                h.run_steps(4);
+                if let Some(dir) = &save {
+                    let file = format!("{name}-send-{}-{}.png", size.x, &route[..3]);
+                    h.render().unwrap().save(dir.join(file)).unwrap();
+                }
+                let key = h.get_by_label(caption).rect();
+                let edge = size.x - BESIDE;
+                assert!(key.right() <= edge, "{name} {size:?} {caption}: {key:?}");
+            }
+        }
+    }
+}
 #[test]
 fn comic_medium_pages() {
     every_page("comic-medium", look(Style::Comic, false, false), MEDIUM);
