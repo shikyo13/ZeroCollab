@@ -926,12 +926,15 @@ fn a_low_window_shows_the_submission() {
 /// The key that sends a message stays on the page, whoever it names.
 #[test]
 fn the_send_key_fits() {
-    /// Room beside the page in either look.
-    const BESIDE: f32 = 28.;
     const USUAL: eframe::egui::Vec2 = eframe::egui::vec2(1360., 800.);
+    /// What a medium window has room for at 150% zoom.
+    const ZOOMED: eframe::egui::Vec2 = eframe::egui::vec2(533., 507.);
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
-        for size in [USUAL, MEDIUM, SMALL] {
+        // Each window, and the room beside its page.
+        let frame = if style == Style::Comic { 52. } else { 32. };
+        let windows = [(USUAL, frame), (MEDIUM, 28.), (SMALL, 28.), (ZOOMED, 28.)];
+        for (size, beside) in windows {
             let mut app = example();
             app.set_appearance(look(style, false, false));
             folders(&mut app);
@@ -945,7 +948,7 @@ fn the_send_key_fits() {
             h.run_steps(4);
             for (route, words, caption) in [
                 ("Team decision", "Do we ship it?", "Start · 3 agents"),
-                ("Ask team", " @the-longest-named", "Ask @the-longest-name…"),
+                ("Ask team", " @the-longest-named", "Ask @the-longest-na…"),
             ] {
                 h.get_by_label(route).click();
                 h.run_steps(4);
@@ -958,7 +961,7 @@ fn the_send_key_fits() {
                     h.render().unwrap().save(dir.join(file)).unwrap();
                 }
                 let key = h.get_by_label(caption).rect();
-                let edge = size.x - BESIDE;
+                let edge = size.x - beside;
                 assert!(key.right() <= edge, "{name} {size:?} {caption}: {key:?}");
             }
         }

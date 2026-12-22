@@ -79,9 +79,9 @@ const LINES: usize = 2;
 const FIELD: f32 = 74.;
 /// Least room kept for the keys beside the field, and its least width.
 const KEYS: f32 = 110.;
-const NARROWEST: f32 = 150.;
+const NARROWEST: f32 = 100.;
 /// Letters of a name shown on the send key.
-const NAME: usize = 16;
+const NAME: usize = 14;
 /// Height of one line, and the window height below which the field starts
 /// with a single one.
 const LINE: f32 = 20.;
@@ -592,7 +592,7 @@ impl Studio {
                 ui.horizontal(|ui| {
                     // The send key is as wide as the name on it, which is
                     // known once it is laid out. The field gives way to it
-                    // from the next frame on.
+                    // in another pass, before the frame is shown.
                     let known = self.chat_editor_id().with("keys");
                     let keys = ui.data(|d| d.get_temp(known)).unwrap_or(KEYS);
                     let edit = self.message_field(ui, keys);
@@ -603,7 +603,8 @@ impl Studio {
                     let needs = (ui.min_rect().right() - from).ceil().max(KEYS);
                     if needs != keys {
                         ui.data_mut(|d| d.insert_temp(known, needs));
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_discard("the keys beside the message need other room");
                     }
                 });
             });
@@ -786,7 +787,11 @@ impl Studio {
             let words = design::title(&caption, 15.).color(p.on_accent());
             ui.add(Button::new(words).min_size(vec2(83., 35.)).fill(p.accent()))
         };
-        if ui.add_enabled_ui(ready, key).inner.clicked() || ready && enter {
+        let mut sent = ui.add_enabled_ui(ready, key).inner;
+        if caption.ends_with('…') {
+            sent = sent.on_hover_text(format!("Ask @{address}"));
+        }
+        if sent.clicked() || ready && enter {
             self.post_message(ui, edit, &address, &roster, panel);
         }
     }
