@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows tests and build
+    name: Windows tests
     runs-on: windows-2025
     defaults:
       run:
@@ -36,7 +36,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test ZeroCollab and build the Windows binaries
-        run: |
-          cargo test --release --locked
-          cargo test --release --locked --features preview --test views real_views -- --exact
+      # Libraries are compiled once and reused until their versions change.
+      - name: Restore compiled libraries
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> build/cargo
+
+      # One unoptimized build runs every test. The optimized build that ships
+      # is made with the installer.
+      - name: Test ZeroCollab
+        run: cargo test --locked --features preview
+
+      - name: Check the app without the test drawing
+        run: cargo check --locked
