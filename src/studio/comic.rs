@@ -347,14 +347,6 @@ pub fn balloon_rows(
     r
 }
 
-/// The first `most` characters of a text.
-pub fn short(text: &str, most: usize) -> String {
-    if text.chars().count() <= most {
-        return text.into();
-    }
-    text.chars().take(most).chain(['…']).collect()
-}
-
 /// A narrator's caption box with its top-left at `at`. A tag caption is a
 /// short label in lettering on the brighter yellow.
 pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Palette) -> Rect {

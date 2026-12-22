@@ -77,6 +77,11 @@ fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut Stri
 /// field's outline.
 const LINES: usize = 2;
 const FIELD: f32 = 74.;
+/// Least room kept for the keys beside the field, and its least width.
+const KEYS: f32 = 110.;
+const NARROWEST: f32 = 100.;
+/// Letters of a name shown on the send key.
+const NAME: usize = 14;
 /// Height of one line, and the window height below which the field starts
 /// with a single one.
 const LINE: f32 = 20.;
@@ -585,10 +590,22 @@ impl Studio {
                     self.routes(ui, p);
                 }
                 ui.horizontal(|ui| {
-                    let edit = self.message_field(ui);
+                    // The send key is as wide as the name on it, which is
+                    // known once it is laid out. The field gives way to it
+                    // in another pass, before the frame is shown.
+                    let known = self.chat_editor_id().with("keys");
+                    let keys = ui.data(|d| d.get_temp(known)).unwrap_or(KEYS);
+                    let edit = self.message_field(ui, keys);
+                    let from = ui.min_rect().right();
                     #[cfg(windows)]
                     self.voice_key(ui, &edit);
                     self.send_key(ui, &edit, p, available);
+                    let needs = (ui.min_rect().right() - from).ceil().max(KEYS);
+                    if needs != keys {
+                        ui.data_mut(|d| d.insert_temp(known, needs));
+                        ui.ctx()
+                            .request_discard("the keys beside the message need other room");
+                    }
                 });
             });
     }
@@ -625,8 +642,9 @@ impl Studio {
             self.attachment_controls(ui, p);
         });
     }
-    fn message_field(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let width = (ui.available_width() - if self.native { 184. } else { 110. }).max(150.);
+    /// The field for the message, which leaves `keys` free at its right.
+    fn message_field(&mut self, ui: &mut egui::Ui, keys: f32) -> egui::Response {
+        let width = (ui.available_width() - keys).max(NARROWEST);
         let hint = if self.native {
             "Message or @mention"
         } else if self.hosted {
@@ -746,7 +764,7 @@ impl Studio {
         } else if broadcast && roster.len() != 1 {
             format!("Ask {} agents", roster.len())
         } else if !unanswered && address != "manager" && !broadcast {
-            format!("Ask @{address}")
+            format!("Ask @{}", design::short(&address, NAME))
         } else if !unanswered {
             "Ask".into()
         } else if self.hosted {
@@ -769,7 +787,11 @@ impl Studio {
             let words = design::title(&caption, 15.).color(p.on_accent());
             ui.add(Button::new(words).min_size(vec2(83., 35.)).fill(p.accent()))
         };
-        if ui.add_enabled_ui(ready, key).inner.clicked() || ready && enter {
+        let mut sent = ui.add_enabled_ui(ready, key).inner;
+        if caption.ends_with('…') {
+            sent = sent.on_hover_text(format!("Ask @{address}"));
+        }
+        if sent.clicked() || ready && enter {
             self.post_message(ui, edit, &address, &roster, panel);
         }
     }

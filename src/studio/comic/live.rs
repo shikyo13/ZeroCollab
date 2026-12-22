@@ -536,7 +536,14 @@ fn scene(g: &Painter, r: Rect, m: &Moment, show: &Show, c: &Palette) -> Spots {
             halftone(g, r, alpha(c.ink, 30));
         }
         let beside = m.beside(r);
-        spots.caption = caption(g, r.min, &short(&m.caption, 88), r.width() * 0.72, false, c);
+        spots.caption = caption(
+            g,
+            r.min,
+            &design::short(&m.caption, 88),
+            r.width() * 0.72,
+            false,
+            c,
+        );
         // The caption stays readable above the robot.
         let height = (r.height() * if beside { TALL } else { SHORT })
             .min(r.width() * if beside { 0.4 } else { 0.62 } / BUILD)
