@@ -1,9 +1,79 @@
 #![cfg(feature = "preview")]
-use egui_kittest::{Harness, kittest::Queryable};
+use eframe::egui_wgpu;
+use egui_kittest::{
+    Harness,
+    kittest::Queryable,
+    wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup},
+};
 use serde_json::json;
-use zerocollab::{session::Source, studio::Studio};
+use zerocollab::{
+    session::Source,
+    studio::{Appearance, Studio, Style},
+};
 
+/// Task, agent, kind and text of the sample events, newest first.
+const HISTORY: [(usize, &str, &str, &str); 11] = [
+    (
+        3,
+        "gemini",
+        "progress",
+        "The second blind trial is running. Both arms have the same budget.",
+    ),
+    (
+        5,
+        "codex",
+        "handoff",
+        "@opus The cold trace is ready. A second pass reads the same records.",
+    ),
+    (
+        7,
+        "codex",
+        "submit",
+        "Forty paired runs agree. The compact layout reads 31% fewer records.",
+    ),
+    (
+        4,
+        "opus",
+        "review",
+        "Titles stay readable at 640 points. One label is cut off in the list.",
+    ),
+    (
+        6,
+        "gemini",
+        "blocker",
+        "Two sources have no licence on file.",
+    ),
+    (
+        5,
+        "codex",
+        "finding",
+        "Most of the start-up time is one file read twice.",
+    ),
+    (
+        8,
+        "opus",
+        "submit",
+        "The narrow layout keeps the poster's three sizes of type.",
+    ),
+    (9, "user", "approve", "approve"),
+    (
+        9,
+        "gemini",
+        "submit",
+        "The control sample matches its checksum.",
+    ),
+    (10, "codex", "progress", "Raw logs are copied and hashed."),
+    (0, "user", "create", "create"),
+];
+
+/// Seconds since 1970, as the room keeps time.
+fn since_epoch() -> f64 {
+    let now = std::time::SystemTime::now();
+    let past = now.duration_since(std::time::UNIX_EPOCH);
+    past.unwrap().as_secs_f64()
+}
 fn example() -> Studio {
+    let now = since_epoch();
     let mut ui = Studio::new(Source::Room {
         path: Default::default(),
         create: false,
@@ -92,12 +162,16 @@ fn example() -> Studio {
         "id":format!("{:08x}",i+22),"status":status,"title":title,"owner":owner,"next_action":next,
         "job":if *status=="working"{json!({"id":format!("run-{i}"),"state":"running","sealed":*owner=="opus","tool":if *owner=="codex"{"lw lines"}else{"Read manifest"},"draft":if *owner=="codex"{"A second pass reads the same records."}else{"Comparing the trial and control."}})}else{serde_json::Value::Null},
         "priority":priority,"details":"Preserve the same inputs and compare each run with its paired control.",
-        "paths":["study/measure.rs"],"updated":1024-i
+        "paths":["study/measure.rs"],"updated":now-240.*(i as f64+1.),
+        "reviewer":if *status=="review"{json!("user")}else{serde_json::Value::Null},
+        "submitted":if *status=="review"{json!("5f1c")}else{serde_json::Value::Null},
+        "evidence":if *status=="review"{json!("Forty paired runs agree. The compact layout reads 31% fewer records.")}else{serde_json::Value::Null},
+        "updates":HISTORY.iter().enumerate().filter(|(_,e)|e.0==i).map(|(n,(_,by,kind,text))|json!({"id":HISTORY.len()-n,"by":by,"kind":kind,"text":text,"time":now-300.*(n as f64+0.4)})).collect::<Vec<_>>()
     })).collect();
     ui.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":76,"tasks":tasks}}));
     ui.settings = json!({"project_id":"lab","project_name":"Studio trials","repository":"D:/Dev/Projects/Studio","sessions":[{"id":"team","title":"General"}]});
-    ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"running"}},
-        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":[]});
+    ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"working"}},
+        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":["0000001d","0000001e"]});
     ui.runtime["link"] = json!({"connected":true});
     ui.runtime["jobs"] = json!(
         ui.board.lanes[1]
@@ -139,7 +213,49 @@ fn example() -> Studio {
     ] {
         ui.live.say(&json!({"run":run,"message":"a","agent":agent,"text":body,"end":body.chars().count(),"draft":true,"sealed":agent=="opus"}),true);
         ui.live
-            .notice(json!({"agent":agent,"label":title,"status":"running"}));
+            .notice(json!({"agent":agent,"label":title,"status":"running","time":now-20.}));
+    }
+    for (agent, run, length, steps) in [
+        (
+            "codex",
+            "rs",
+            412.,
+            &[
+                "Read",
+                "Read",
+                "Grep",
+                "Read",
+                "Edit",
+                "cargo test",
+                "Read",
+                "Edit",
+                "Bash",
+                "cargo test",
+                "Read",
+            ][..],
+        ),
+        (
+            "gemini",
+            "gm",
+            95.,
+            &["Read", "Glob", "Read", "WebSearch"][..],
+        ),
+        ("opus", "ov", 1310., &[][..]),
+    ] {
+        let run = ui.runtime["runs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["id"] == run)
+            .unwrap();
+        run["started"] = json!(now - length);
+        run["steps"] = json!(steps.len());
+        run["step_at"] = json!(now - length * 0.05);
+        for (n, label) in steps.iter().enumerate() {
+            let at = now - length * (1. - 0.95 * (n as f64 + 0.6) / steps.len() as f64);
+            ui.live
+                .notice(json!({"agent":agent,"label":label,"status":"finished","time":at}));
+        }
     }
     for (n, id, name, activity, k) in [
         (0, "codex", "Codex", "Reading timing log", 5),
@@ -154,11 +270,28 @@ fn example() -> Studio {
     ui
 }
 
+/// Draws pictures with the app's own renderer settings. The harness reads
+/// textures in software by default, which ignores repeating ones such as the
+/// comic's halftone and the console's brushed grain.
+fn as_app() -> WgpuTestRenderer {
+    let state = create_render_state(default_wgpu_setup());
+    *state.renderer.write() = egui_wgpu::Renderer::new(
+        &state.device,
+        state.target_format,
+        egui_wgpu::RendererOptions::default(),
+    );
+    WgpuTestRenderer::from_render_state(state)
+}
+
 #[test]
 fn real_views() {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let build = Harness::builder().with_size(eframe::egui::vec2(1370., 810.));
-    let build = if save.is_some() { build.wgpu() } else { build };
+    let build = if save.is_some() {
+        build.renderer(as_app())
+    } else {
+        build
+    };
     let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), example());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
     while !h.state().art_ready() {
@@ -227,10 +360,11 @@ fn real_views() {
         );
     }
     h.run_steps(3);
-    for name in ["Team", "Customize curator", "Lynx", "Rose", "Apply style"] {
+    for name in ["Team", "Customize curator", "Sol for curator", "Cobalt for curator"] {
         h.get_by_label(name).click();
         h.run_steps(4);
     }
+    h.get_by_label("Cobalt for curator, chosen");
     h.get_by_label("Customize atlas");
     capture(&mut h, "crew");
     h.get_by_label("Live").click();
@@ -264,7 +398,7 @@ fn installed_run() {
     app.apply_preview(json!({"type":"project_state","data":state,"run":run}));
     let mut h = Harness::builder()
         .with_size(vec2(1390., 842.))
-        .wgpu()
+        .renderer(as_app())
         .build_state(|ctx, a: &mut Studio| a.draw(ctx), app);
     let save = std::path::PathBuf::from(std::env::var_os("ZC_NATIVE_PICTURES").unwrap());
     let shot = |h: &mut Harness<'_, Studio>, key: &str| {
@@ -288,8 +422,7 @@ fn installed_run() {
     for name in [
         "Crew",
         "Customize codex",
-        "Cobalt",
-        "Apply style",
+        "Cobalt for codex",
         "Overview",
     ] {
         h.get_by_label(name).click();
@@ -312,4 +445,690 @@ fn installed_run() {
     }
     h.set_size(vec2(640., 540.));
     shot(&mut h, "small");
+}
+
+/// Every page opens in a look with its controls in place. Set
+/// ZC_NATIVE_PICTURES to a folder to keep a picture of each.
+/// Two chats, with a conversation in the one on screen.
+fn chat(app: &mut Studio) {
+    let now = since_epoch();
+    let mut settings = app.settings.clone();
+    settings["last_session"] = json!("team");
+    settings["sessions"] =
+        json!([{"id":"team","title":"General"},{"id":"poster","title":"Poster wording"}]);
+    app.apply_preview(json!({"type":"settings","data":settings}));
+    for (n, (who, minutes, text)) in [
+        ("user", 34., "Does the compact layout read fewer records on a cold start too?"),
+        (
+            "codex",
+            31.,
+            "Yes. Forty paired runs agree:\n- Cold start: **31% fewer** records\n- Warm start: 29% fewer\n\nMost of the saving comes from `read_index()`, which no longer runs twice.",
+        ),
+        (
+            "gemini",
+            12.,
+            "I checked the control group. The saving holds when the task family changes.\n```\ntrial    612 records\ncontrol  887 records\n```",
+        ),
+        ("user", 3., "Good. @opus check the wording on the poster before we show this."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.live.chat(json!({"id":n+1,"channel":"team","sender":who,"text":text,"time":now-60.*minutes}));
+    }
+    app.runtime["jobs"].as_array_mut().unwrap().push(json!({
+        "agent":"opus","state":"running","chat":1,"title":"Answer in General","tool":"Read","phase":"project","started":now-48.
+    }));
+}
+/// How each agent runs, and what the room recorded about it.
+fn profiles(app: &mut Studio) {
+    let agents = [
+        ("codex", "codex", "high", "Finds where the time goes before anyone touches code. Measures every claim twice.",
+            json!([{"name":"evidence","phase":"review"},{"name":"benchmarks","phase":"project"}]), 42, 7_560_000),
+        ("gemini", "gemini", "medium", "Turns a finding into a tested change the same afternoon.", json!([]), 31, 4_030_000),
+        ("opus", "opus", "xhigh", "Reviews every change against a clean build and says plainly what is missing.",
+            json!([{"name":"code-review","phase":"review"}]), 18, 5_220_000),
+    ];
+    let mut usage = Vec::new();
+    for (name, engine, effort, role, skills, turns, ms) in agents {
+        app.runtime["agents"][name] = json!({"state":"working","engine":engine,"effort":effort,"role":role,"skills":skills});
+        usage.push(json!({"actor":name,"turns":turns,"ms":ms,"bytes":0,"reported":turns}));
+    }
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"usage":usage}}));
+}
+/// Folders of the project, and changes that some of its tasks made.
+fn folders(app: &mut Studio) {
+    app.settings["folders"] =
+        json!([{"path":"D:/Dev/Projects/Studio"},{"path":"D:/Dev/Projects/study-bench"}]);
+    let mut tasks: Vec<_> = app.board.all.values().map(|c| c.data.clone()).collect();
+    for t in &mut tasks {
+        let path = match t["id"].as_str().unwrap() {
+            "0000001d" => "src/index/read.rs",
+            "0000001e" => "poster/layout.css",
+            "0000001f" => "study/control.py",
+            _ => continue,
+        };
+        t["edit"] = json!({"task":t["id"],"base":"4f1c22d09a77","path":path,"published":null});
+    }
+    app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":77,"tasks":tasks}}));
+}
+/// A review of three files, one of them only for reading.
+fn change_review() -> serde_json::Value {
+    let source = "use std::fs;\n\n/// Records of one study, in the order they were written.\npub fn read_index(path: &Path) -> Result<Index> {\n    let bytes = fs::read(path)?;\n    let first = parse(&bytes)?;\n    let second = parse(&bytes)?;\n    Ok(Index { first, second })\n}\n";
+    let after = "use std::fs;\n\n/// Records of one study, in the order they were written.\npub fn read_index(path: &Path) -> Result<Index> {\n    let bytes = fs::read(path)?;\n    let records = parse(&bytes)?;\n    let count = records.len();\n    let keys = records.iter().map(|r| r.key).collect();\n    Ok(Index { records, keys, count })\n}\n";
+    json!({"kind":"review","task":"0000001d","base":"4f1c22d09a77","fingerprint":"f1","submitted":"5f1c",
+        "approved":null,"root":"D:/Dev/Projects/Studio",
+        "request":"Read the index once on a cold start.","editor":"codex","reviewer":"opus",
+        "proof":"Forty paired runs agree. The compact layout reads 31% fewer records.",
+        "versions":[
+            {"path":"src/index/read.rs","source":source,"candidate":after,"editable":true},
+            {"path":"src/index/cache.rs","source":"const LIMIT: usize = 64;\n","candidate":"const LIMIT: usize = 128;\nconst SHARDS: usize = 4;\n","editable":true},
+            {"path":"tests/read.rs","source":"#[test]\nfn reads() {}\n","candidate":"#[test]\nfn reads() {}\n","editable":false}],
+        "tests":{"suite":"cargo","comparable":true,"before":{"tests":212,"pass":212,"passed":true,"ms":8120},
+            "after":{"tests":212,"pass":212,"passed":true,"ms":7480,"log":"test result: ok. 212 passed"}}})
+}
+/// The app in a window of `size` with its art loaded.
+fn ready(app: Studio, pictures: bool, size: eframe::egui::Vec2) -> Harness<'static, Studio> {
+    /// Long enough for small movements to end within a few frames.
+    const LONG: f32 = 0.25;
+    paced(app, pictures, size, LONG)
+}
+/// The same with `pace` seconds from one frame to the next.
+fn paced(
+    app: Studio,
+    pictures: bool,
+    size: eframe::egui::Vec2,
+    pace: f32,
+) -> Harness<'static, Studio> {
+    let build = Harness::builder().with_size(size).with_step_dt(pace);
+    let build = if pictures {
+        build.renderer(as_app())
+    } else {
+        build
+    };
+    let mut h = build.build_state(|ctx, app: &mut Studio| app.draw(ctx), app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while !h.state().art_ready() {
+        h.step();
+        assert!(std::time::Instant::now() < deadline, "Art did not load");
+        std::thread::park_timeout(std::time::Duration::from_millis(3));
+    }
+    h
+}
+/// Reviews a change, then asks for one, with the controls live.
+fn files_at_work(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    folders(&mut app);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-files-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    let open = |h: &mut Harness<'_, Studio>, data| {
+        h.state_mut().preview = true;
+        h.state_mut()
+            .apply_preview(json!({"type":"files","stream":"preview","data":data}));
+        h.state_mut().detach();
+        h.run_steps(4);
+    };
+    open(&mut h, change_review());
+    h.get_by_label("Inspect  src/index/cache.rs").click();
+    h.run_steps(4);
+    h.get_by_label("Viewed  src/index/cache.rs");
+    h.get_by_label("Viewed  src/index/read.rs").click();
+    h.run_steps(4);
+    let note = h.get_by_label("Review note");
+    note.focus();
+    note.type_text("Counts match the trace.");
+    shot(&mut h, "review");
+    h.get_by_label("Compare tests").click();
+    h.run_steps(4);
+    h.get_by_label("Trust and run once");
+    shot(&mut h, "tests");
+
+    open(
+        &mut h,
+        json!({"kind":"list","base":"4f1c22d09a77","folder":"src","skipped":2,"entries":[
+            {"name":"index","path":"src/index","folder":true},
+            {"name":"lib.rs","path":"src/lib.rs","folder":false},
+            {"name":"study.rs","path":"src/study.rs","folder":false}]}),
+    );
+    open(
+        &mut h,
+        json!({"kind":"preview","path":"src/lib.rs","base":"4f1c22d09a77","blob":"b","mode":"100644",
+            "source":"//! Tools for running a paired study.\n\npub mod index;\npub mod study;\n\npub use study::Study;\n"}),
+    );
+    h.get_by_label("Add for editing").click();
+    h.run_steps(4);
+    let request = h.get_by_label("Change request");
+    request.focus();
+    request.type_text("Export the index too.");
+    shot(&mut h, "request");
+}
+#[test]
+fn comic_files() {
+    files_at_work("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_files() {
+    files_at_work("console", look(Style::Console, true, false));
+}
+/// Looks through the past and the settings, with the controls live.
+fn past_and_settings(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    app.runtime["limits"]["parallel_agents"] = json!(3);
+    let now = since_epoch();
+    app.runtime["jobs"].as_array_mut().unwrap().extend([
+        json!({"task_id":"00000017","agent":"codex","phase":"project","state":"queued",
+            "title":"Isolate the window resize cost","remaining":90}),
+        json!({"task_id":"0000001c","agent":"gemini","phase":"review","state":"failed",
+            "title":"Confirm the test corpus","reason":"The provider closed the connection."}),
+    ]);
+    app.apply_preview(json!({"type":"management","data":{
+        "audit":{"project_id":"lab","enabled":true,"config":{"interval_minutes":30}},
+        "usage":[
+            {"actor":"codex","turns":42,"ms":7_560_000,"bytes":812_400,"reported":42},
+            {"actor":"gemini","turns":31,"ms":4_030_000,"bytes":402_100,"reported":30},
+            {"actor":"opus","turns":18,"ms":5_220_000,"bytes":655_800,"reported":18}],
+        "projects":[{"id":"lab","name":"Studio trials"},{"id":"site","name":"Website"}],
+        "receipts":[
+            {"id":91,"attempt":91,"task":"0000001d","actor":"codex","phase":"work","reason":"assigned","bytes":18_240,"time":now-1_860.,
+                "reply":{"model":"gpt-6.3-astra","reported_model":"gpt-6.3-astra","ms":180_400,"tools":["Read","Bash"],
+                    "report":{"decision":"deliver","to":"opus","text":"The cold trace is ready. A second pass reads the same records."}}},
+            {"id":90,"attempt":90,"question":"Which layout reads fewer records?","actor":"opus","phase":"chat","reason":"question","bytes":4_120,"time":now-5_400.,
+                "reply":{"model":"claude-opus-5-5","ms":21_300,"report":{"decision":"answer","text":"The compact one, by 31%."}}}],
+        "records":[
+            {"id":1,"kind":"decision","actor":"user","time":now-9_000.,"state":"saved","pinned":1,"revision":"r71","text":"Compare layouts on forty paired runs, never on one."},
+            {"id":2,"kind":"memory","actor":"codex","time":now-90_000.,"state":"saved","pinned":0,"revision":"r64","text":"The corpus must carry a licence on file."},
+            {"id":3,"kind":"spec","actor":"user","time":now-200_000.,"state":"saved","pinned":1,"revision":"r12","text":"Both arms of a trial get the same budget."},
+            {"id":4,"kind":"request","actor":"gemini","time":now-600.,"state":"open","to":"user","revision":"r75","text":"May the trial use the second corpus?"}]}}));
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    h.get_by_label("History").click();
+    h.run_steps(4);
+    h.get_by_label("Earlier").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Handoff, ").click();
+    shot(&mut h, "past");
+    h.get_by_label_contains("Blockers").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Handoff, ").is_none());
+    h.get_by_label_contains("Blocked, ");
+    h.get_by_label("Open task").click();
+    h.run_steps(4);
+    h.get_by_label("Settings").click();
+    shot(&mut h, "choices");
+    h.get_by_label("Back up").click();
+    h.run_steps(4);
+    h.get_by_label("Create verified backup");
+    for (page, tabs) in [
+        (
+            "Settings",
+            &[
+                "Manager", "Goals", "Agents", "Limits", "Work queue", "Projects", "Backups",
+                "Connections", "Tools", "Server",
+            ][..],
+        ),
+        (
+            "History",
+            &["Activity", "Decisions", "Memory", "Spec", "Requests"],
+        ),
+    ] {
+        // The comic's page has its name as a title as well.
+        h.get_all_by_label(page).next().unwrap().click();
+        h.run_steps(4);
+        for tab in tabs {
+            h.get_all_by_label(tab).next().unwrap().click();
+            shot(&mut h, &tab.to_lowercase().replace(' ', "-"));
+        }
+    }
+}
+#[test]
+fn comic_past_and_settings() {
+    past_and_settings("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_past_and_settings() {
+    past_and_settings("console", look(Style::Console, true, false));
+}
+/// Opens tasks in every state, the task forms and the dialogs.
+fn tasks_and_dialogs(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(24);
+        if let Some(dir) = &save {
+            let file = format!("{name}-task-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    for (title, state) in [
+        ("Isolate the window resize cost", "open"),
+        ("Measure transfer to a new task", "working"),
+        ("Confirm the test corpus", "blocked"),
+        ("Compare memory layouts", "review"),
+        ("Preserve the raw logs", "done"),
+    ] {
+        h.get_all_by_label(title).next().unwrap().click();
+        shot(&mut h, state);
+        if state == "open" {
+            h.set_size(eframe::egui::vec2(640., 540.));
+            shot(&mut h, "narrow");
+            h.set_size(eframe::egui::vec2(1400., 860.));
+            h.run_steps(4);
+            h.get_by_label("Edit").click();
+            shot(&mut h, "edit");
+            h.get_by_label("Discard").click();
+            h.run_steps(4);
+        }
+        let back = h.query_by_label("All tasks").is_some();
+        if back {
+            h.get_by_label("All tasks").click();
+            h.run_steps(4);
+        }
+    }
+    h.get_by_label_contains("New task").click();
+    shot(&mut h, "new");
+    h.get_by_label("Discard").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Search").click();
+    shot(&mut h, "search");
+    h.key_press(eframe::egui::Key::Escape);
+    h.run_steps(4);
+    h.get_by_label("Team").click();
+    h.run_steps(4);
+    h.get_by_label("Add teammate").click();
+    shot(&mut h, "teammate");
+}
+#[test]
+fn comic_tasks_and_dialogs() {
+    tasks_and_dialogs("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_tasks_and_dialogs() {
+    tasks_and_dialogs("console", look(Style::Console, true, false));
+}
+/// Opens the windows that Chat and Settings keep, then the personal
+/// workspace, which has no room behind it.
+fn windows_and_workspace(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    app.settings["materials"] = json!([
+        {"post":12,"name":"cold-trace.txt","channel":"General","size":18_240,"notes":2},
+        {"post":9,"name":"layout.png","channel":"General","size":240_500,"notes":0}]);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        h.run_steps(8);
+        if let Some(dir) = &save {
+            let file = format!("{name}-window-{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    h.get_by_label("Chat").click();
+    h.run_steps(4);
+    for (entry, state) in [
+        ("Attachments", "files"),
+        ("Shared browser", "browser"),
+        ("Web research", "web"),
+    ] {
+        h.get_by_label("More").click();
+        h.run_steps(4);
+        h.get_by_label(entry).click();
+        shot(&mut h, state);
+        h.get_by_label("Done").click();
+        h.run_steps(4);
+    }
+    #[cfg(windows)]
+    {
+        h.get_by_label("Voice").click();
+        shot(&mut h, "voice");
+        h.get_by_label("Back to draft").click();
+        h.run_steps(4);
+    }
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Connections").click();
+    h.run_steps(4);
+    h.get_by_label("Pop out live status").click();
+    shot(&mut h, "monitor");
+    let folder = std::env::temp_dir().join(format!("zerocollab-{name}-{}", std::process::id()));
+    let mut app = Studio::new(Source::Local(folder.join("Workspace.zcwork")));
+    app.preview = true;
+    app.set_appearance(look);
+    let mut h = ready(app, save.is_some(), eframe::egui::vec2(1400., 860.));
+    shot(&mut h, "own-overview");
+    for page in ["Live", "Board", "Journal", "Crew"] {
+        h.get_by_label(page).click();
+        shot(&mut h, &format!("own-{}", page.to_lowercase()));
+    }
+}
+#[test]
+fn comic_windows_and_workspace() {
+    windows_and_workspace("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn console_windows_and_workspace() {
+    windows_and_workspace("console", look(Style::Console, true, false));
+}
+fn every_page(name: &str, look: Appearance, size: eframe::egui::Vec2) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(look);
+    app.runtime["goal"] = json!({"status":"active","id":"goal","owner":"codex",
+        "text":"Show whether memory carries over to a new kind of task"});
+    folders(&mut app);
+    chat(&mut app);
+    let mut h = ready(app, save.is_some(), size);
+    for (page, control) in [
+        ("Home", "Switch project"),
+        ("Board", "List"),
+        ("Chat", "Ask team"),
+        ("Live", "Tool activity"),
+        ("Files", "Browse files"),
+        ("Team", "Customize codex"),
+        ("History", "Refresh"),
+        ("Settings", "Refresh"),
+    ] {
+        if page == "Team" {
+            // The room's own record replaces the sample activity on Live.
+            profiles(h.state_mut());
+        }
+        h.get_by_label(page).click();
+        h.run_steps(4);
+        if let Some(dir) = &save {
+            let file = format!("{name}-{}.png", page.to_lowercase());
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+        assert!(
+            h.query_all_by_label(control).next().is_some(),
+            "{control} is missing from {page}"
+        );
+        if page == "Team" && look.style == Style::Comic {
+            h.get_by_label("Customize gemini").click();
+            h.run_steps(4);
+            h.get_by_label("High effort for gemini");
+            if let Some(dir) = &save {
+                let file = format!("{name}-team-back.png");
+                h.render().unwrap().save(dir.join(file)).unwrap();
+            }
+        }
+    }
+}
+fn look(style: Style, light: bool, night: bool) -> Appearance {
+    Appearance {
+        style,
+        light,
+        night,
+    }
+}
+/// The usual window, and the smallest the app allows.
+const WIDE: eframe::egui::Vec2 = eframe::egui::vec2(1400., 860.);
+const SMALL: eframe::egui::Vec2 = eframe::egui::vec2(620., 440.);
+/// A window between the two, where the frame leaves out some of its parts.
+const MEDIUM: eframe::egui::Vec2 = eframe::egui::vec2(800., 760.);
+#[test]
+fn comic_small_pages() {
+    every_page("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn console_small_pages() {
+    every_page("console-small", look(Style::Console, true, false), SMALL);
+}
+/// What came back for review can be read without scrolling, also on a low screen.
+#[test]
+fn a_low_window_shows_the_submission() {
+    const LOW: eframe::egui::Vec2 = eframe::egui::vec2(1264., 650.);
+    /// Room for the start of a longer submission.
+    const LINES: f32 = 200.;
+    const SAID: &str = "Forty paired runs agree. The compact layout reads 31% fewer records.";
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
+        let mut app = example();
+        app.set_appearance(look(style, false, false));
+        // The turn it came from, which the page tells about too.
+        app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"receipts":[
+            {"id":92,"run":"r92","task":"0000001d","actor":"codex","phase":"work","time":since_epoch(),
+                "reply":{"ms":71_400,"report":{"decision":"note","text":SAID}}}]}}));
+        let mut h = ready(app, save.is_some(), LOW);
+        let mut cards = h.get_all_by_label("Compare memory layouts");
+        cards.next().unwrap().click();
+        drop(cards);
+        h.run_steps(16);
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-low-review.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+        let text = h.get_by_label(SAID).rect();
+        assert!(text.top() + LINES < LOW.y, "{name}: {text:?}");
+    }
+}
+#[test]
+fn comic_medium_pages() {
+    every_page("comic-medium", look(Style::Comic, false, false), MEDIUM);
+}
+#[test]
+fn console_medium_pages() {
+    every_page("console-medium", look(Style::Console, false, false), MEDIUM);
+}
+#[test]
+fn comic_pages() {
+    every_page("comic", look(Style::Comic, false, false), WIDE);
+}
+#[test]
+fn comic_night_pages() {
+    every_page("comic-night", look(Style::Comic, false, true), WIDE);
+}
+#[test]
+fn console_pages() {
+    every_page("console", look(Style::Console, true, false), WIDE);
+}
+#[test]
+fn console_black_pages() {
+    every_page("console-black", look(Style::Console, false, false), WIDE);
+}
+
+/// Frames a second of the pictures taken of something that moves.
+const RATE: f32 = 60.;
+/// Keeps every `every`th of the next `frames` frames.
+fn film(h: &mut Harness<'_, Studio>, name: &str, frames: usize, every: usize) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    for i in 0..frames {
+        h.step();
+        if let Some(dir) = save.as_ref().filter(|_| i % every == 0) {
+            let file = format!("film-{name}-{:03}.png", i / every);
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    }
+}
+/// The app with its motion on and nothing it sends going anywhere.
+fn lively(look: Appearance) -> Harness<'static, Studio> {
+    let mut app = example();
+    app.set_appearance(look);
+    chat(&mut app);
+    let pictures = std::env::var_os("ZC_NATIVE_PICTURES").is_some();
+    let size = eframe::egui::vec2(1370., 860.);
+    let mut h = paced(app, pictures, size, 1. / RATE);
+    h.state_mut().detach();
+    h
+}
+const COMIC: Appearance = Appearance {
+    style: Style::Comic,
+    light: false,
+    night: false,
+};
+const CONSOLE: Appearance = Appearance {
+    style: Style::Console,
+    light: true,
+    night: false,
+};
+/// Turns to a page and watches it for a while.
+fn turning(name: &str, look: Appearance, page: &str) {
+    let mut h = lively(look);
+    h.run_steps(60);
+    let place = format!("{name}-{}", page.to_lowercase());
+    h.get_by_label(page).click();
+    film(&mut h, &format!("{place}-turn"), 40, 4);
+    film(&mut h, &place, 100, 5);
+}
+/// The middle and the longest of `frames` frames, in milliseconds. `change`
+/// runs before each one and counts towards it.
+fn timed(
+    h: &mut Harness<'_, Studio>,
+    frames: usize,
+    mut change: impl FnMut(&mut Studio, usize),
+) -> (f64, f64) {
+    let mut ms: Vec<f64> = (0..frames)
+        .map(|i| {
+            let start = std::time::Instant::now();
+            change(h.state_mut(), i);
+            h.step();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    (ms[frames / 2], ms[frames - 1])
+}
+/// Prints how long the app takes to lay out and draw a frame while everything
+/// moves. The graphics card's own time is not in it.
+#[test]
+#[ignore = "A measurement: run it alone, in the release profile"]
+fn frame_times() {
+    for (name, look) in [("comic", COMIC), ("console", CONSOLE)] {
+        for page in ["Home", "Live", "Team", "Chat"] {
+            let mut h = lively(look);
+            h.run_steps(60);
+            h.get_by_label(page).click();
+            let turn = timed(&mut h, 36, |_, _| {});
+            let after = timed(&mut h, 300, |_, _| {});
+            println!(
+                "{name} {page}: turning {:.2} median {:.2} worst, then {:.2} median {:.2} worst ms",
+                turn.0, turn.1, after.0, after.1
+            );
+        }
+    }
+}
+/// Prints how long a frame takes on a board of 500 tasks, at rest and when
+/// every frame brings a task that changed.
+#[test]
+#[ignore = "A measurement: run it alone, in the release profile"]
+fn large_board_times() {
+    const TASKS: usize = 500;
+    for (name, look) in [("comic", COMIC), ("console", CONSOLE)] {
+        let mut h = lively(look);
+        let kinds: Vec<_> = h
+            .state()
+            .board
+            .all
+            .values()
+            .map(|c| c.data.clone())
+            .collect();
+        let task = |id: usize, kind: usize| {
+            let mut t = kinds[kind % kinds.len()].clone();
+            t["id"] = json!(format!("{id:08x}"));
+            t
+        };
+        let tasks: Vec<_> = (0..TASKS).map(|k| task(k, k)).collect();
+        let base = h.state().board.revision + 1;
+        let full = json!({"stream_id":"preview","project_id":"lab","rev":base,"tasks":tasks});
+        h.state_mut().board.reset(full).unwrap();
+        assert_eq!(h.state().board.all.len(), TASKS);
+        // The sample opens on the board.
+        h.run_steps(60);
+        let rest = timed(&mut h, 120, |_, _| {});
+        let busy = timed(&mut h, 120, |app, i| {
+            let rev = base + i as i64;
+            let moved = task(i * 7 % TASKS, i * 7 + 1 + i);
+            app.board
+                .delta(json!({"stream_id":"preview","project_id":"lab","base":rev,"rev":rev + 1,
+                    "upsert":{"tasks":[moved]}}))
+                .unwrap();
+        });
+        println!(
+            "{name} board of {TASKS}: at rest {:.2} median {:.2} worst, changing {:.2} median {:.2} worst ms",
+            rest.0, rest.1, busy.0, busy.1
+        );
+    }
+}
+/// A message comes in, and then work is approved.
+fn news(name: &str, look: Appearance) {
+    let mut h = lively(look);
+    h.get_by_label("Chat").click();
+    h.run_steps(60);
+    let text = "The poster now says **31% fewer records on a cold start**. The old line was wrong.";
+    h.state_mut().live.chat(
+        json!({"id":99,"channel":"team","sender":"opus","text":text,"time":since_epoch()}),
+    );
+    film(&mut h, &format!("{name}-news"), 40, 3);
+    h.get_by_label_contains("old line was wrong");
+    h.state_mut().congratulate();
+    film(&mut h, &format!("{name}-approved"), 110, 8);
+}
+/// A dialog opens over the page.
+fn dialog(name: &str, look: Appearance) {
+    let mut h = lively(look);
+    h.get_by_label("Chat").click();
+    h.run_steps(60);
+    h.get_by_label("More").click();
+    h.run_steps(20);
+    h.get_by_label("Attachments").click();
+    film(&mut h, &format!("{name}-dialog"), 30, 3);
+    // A field still answers where it is drawn once the dialog is in place.
+    h.get_by_label("Web research").click();
+    h.run_steps(3);
+    h.get_by_label("Done").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Done").is_none());
+}
+#[test]
+fn comic_dialog_moves() {
+    dialog("comic", COMIC);
+}
+#[test]
+fn console_dialog_moves() {
+    dialog("console", CONSOLE);
+}
+#[test]
+fn comic_home_moves() {
+    turning("comic", COMIC, "Home");
+}
+#[test]
+fn comic_live_moves() {
+    turning("comic", COMIC, "Live");
+}
+#[test]
+fn comic_team_moves() {
+    turning("comic", COMIC, "Team");
+}
+#[test]
+fn comic_news_moves() {
+    news("comic", COMIC);
+}
+#[test]
+fn console_home_moves() {
+    turning("console", CONSOLE, "Home");
+}
+#[test]
+fn console_news_moves() {
+    news("console", CONSOLE);
 }

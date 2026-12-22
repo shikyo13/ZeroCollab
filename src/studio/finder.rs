@@ -1,19 +1,41 @@
-use super::{design::*, *};
-use egui::{Key, ScrollArea, TextEdit};
+//! Search: jumps to a task, a message, a note, a teammate or a page.
+use super::{board_view::approves_on_move, design::*, rooms::Tab, *};
+use crate::board::Card;
+use egui::{FontId, Key, ScrollArea, TextEdit, Ui};
+
+/// Most results of each kind.
+const TASKS: usize = 8;
+const MESSAGES: usize = 5;
+const NOTES: usize = 4;
+const AGENTS: usize = 4;
+/// Tasks listed before anything is typed.
+const AT_HAND: usize = 5;
+const ROW: f32 = 36.;
+/// Share of a row for what kind of thing it is.
+const KIND: f32 = 0.36;
+
 #[derive(Default)]
 pub(super) struct Finder {
     pub visible: bool,
     fresh: bool,
     query: String,
     index: usize,
-    rows: Vec<(String, String, Target)>,
+    rows: Vec<Row>,
     rev: i64,
+}
+struct Row {
+    name: String,
+    kind: String,
+    icon: &'static str,
+    target: Target,
 }
 #[derive(Clone)]
 enum Target {
     Task(String),
     Chat(String, String),
-    View(Page, u8),
+    Note(Tab),
+    Page(Page, &'static str),
+    Tab(Tab),
     Agent(String),
 }
 impl Finder {
@@ -23,123 +45,186 @@ impl Finder {
         self.index = 0;
         self.query.clear();
     }
-    fn update(&mut self, b: &Board, live: &Live, admin: &V) {
+    fn update(&mut self, b: &Board, live: &Live, admin: &V, pages: &[(Page, &'static str)]) {
         let q = self.query.trim().to_lowercase();
-        self.rows.clear();
         self.rev = b.revision;
-        if !q.is_empty() {
-            let mut matched: Vec<_> = b
-                .all
-                .values()
-                .filter(|t| t.matches(&q) || field(&t.data, "evidence").to_lowercase().contains(&q))
-                .collect();
-            matched.sort_unstable_by(|a, b| {
-                b.modified
-                    .total_cmp(&a.modified)
-                    .then_with(|| a.id().cmp(b.id()))
-            });
-            for t in matched.into_iter().take(8) {
-                self.rows.push((
-                    field(&t.data, "title").into(),
-                    format!(
-                        "{}   ·   {}   ·   #{}",
-                        crate::board::TITLES[t.lane],
-                        if t.owner().is_empty() {
-                            "Unassigned"
-                        } else {
-                            t.owner()
-                        },
-                        t.id()
-                    ),
-                    Target::Task(t.id().to_owned()),
-                ));
-            }
-            for r in live
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| field(m, "text").to_lowercase().contains(&q))
-                .take(5)
-            {
-                let channel = field(r, "channel").to_owned();
-                let from = field(r, "sender");
-                let text = field(r, "text");
-                self.rows.push((
-                    text.lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(90)
-                        .collect(),
-                    format!("Chat   ·   @{from}"),
-                    Target::Chat(channel, self.query.trim().into()),
-                ));
-            }
-            for r in items(admin, "records")
-                .iter()
-                .filter(|r| field(r, "text").to_lowercase().contains(&q))
-                .take(4)
-            {
-                let kind = field(r, "kind");
-                self.rows.push((
-                    field(r, "text").chars().take(90).collect(),
-                    format!("Project   ·   {kind}"),
-                    Target::View(
-                        Page::Rooms,
-                        match kind {
-                            "memory" => 7,
-                            "spec" => 8,
-                            "decision" => 6,
-                            _ => 9,
-                        },
-                    ),
-                ));
-            }
-            for name in live
-                .people
-                .keys()
-                .filter(|s| s.to_lowercase().contains(q.trim_start_matches('@')))
-                .take(4)
-            {
-                self.rows.push((
-                    format!("@{name}"),
-                    "Follow on Live".into(),
-                    Target::Agent(name.clone()),
-                ));
-            }
-        }
-        for (name, page, tab) in [
-            ("Work queue", Page::Rooms, 4),
-            ("Task board", Page::Board, 0),
-            ("Conversations", Page::Chat, 0),
-            ("Files and changes", Page::Files, 0),
-            ("Live stage", Page::Live, 0),
-            ("Agent appearance", Page::Crew, 0),
-            ("Project manager", Page::Rooms, 0),
-            ("Projects", Page::Rooms, 5),
-            ("Goals", Page::Rooms, 1),
-            ("Agents and roles", Page::Rooms, 2),
-            ("Work limits and usage", Page::Rooms, 3),
-            ("Decisions", Page::Rooms, 6),
-            ("Memory", Page::Rooms, 7),
-            ("Spec", Page::Rooms, 8),
-            ("Requests", Page::Rooms, 9),
-            ("Turn log", Page::Rooms, 10),
-            ("Room status", Page::Rooms, 11),
-        ] {
-            if name.to_lowercase().contains(&q) {
-                self.rows
-                    .push((name.into(), "Go to".into(), Target::View(page, tab)));
-            }
-        }
         self.index = 0;
+        self.rows = if q.is_empty() {
+            at_hand(b)
+        } else {
+            let mut rows = tasks(b, &q);
+            rows.extend(messages(live, &q, self.query.trim()));
+            rows.extend(notes(admin, &q));
+            rows.extend(agents(live, &q));
+            rows
+        };
+        for (page, name) in pages {
+            if name.to_lowercase().contains(&q) {
+                self.rows.push(Row {
+                    name: (*name).into(),
+                    kind: "Page".into(),
+                    icon: name,
+                    target: Target::Page(*page, name),
+                });
+            }
+        }
+        if q.is_empty() {
+            return;
+        }
+        for (section, tabs) in [
+            ("History", &Tab::PAST[..]),
+            ("Settings", &Tab::SETTINGS[..]),
+        ] {
+            for tab in tabs {
+                let words = format!("{} {}", tab.name(), tab.about()).to_lowercase();
+                if words.contains(&q) {
+                    self.rows.push(Row {
+                        name: tab.name().into(),
+                        kind: format!("In {section}"),
+                        icon: section,
+                        target: Target::Tab(*tab),
+                    });
+                }
+            }
+        }
     }
+}
+fn task_row(c: &Card, kind: String) -> Row {
+    Row {
+        name: field(&c.data, "title").into(),
+        kind,
+        icon: "Board",
+        target: Target::Task(c.id().to_owned()),
+    }
+}
+fn newest(mut cards: Vec<&Card>, most: usize) -> Vec<&Card> {
+    cards.sort_unstable_by(|a, b| {
+        let recent = b.modified.total_cmp(&a.modified);
+        recent.then_with(|| a.id().cmp(b.id()))
+    });
+    cards.truncate(most);
+    cards
+}
+fn owner(c: &Card) -> String {
+    match c.owner() {
+        "" => "Unassigned".into(),
+        name => dashboard::sentence(name),
+    }
+}
+/// What needs the owner, then what is being worked on.
+fn at_hand(b: &Board) -> Vec<Row> {
+    let all = |keep: &dyn Fn(&Card) -> bool| {
+        let cards = b.all.values().map(|c| &**c).filter(|c| keep(c));
+        newest(cards.collect(), AT_HAND)
+    };
+    let waiting = all(&|c| approves_on_move(c, 4));
+    let working = all(&|c| c.lane == 1);
+    let waiting = waiting.into_iter().map(|c| task_row(c, "Needs you".into()));
+    let working = working
+        .into_iter()
+        .map(|c| task_row(c, format!("Working, {}", owner(c))));
+    waiting.chain(working).take(AT_HAND).collect()
+}
+fn tasks(b: &Board, q: &str) -> Vec<Row> {
+    let hit = |c: &&Card| c.matches(q) || field(&c.data, "evidence").to_lowercase().contains(q);
+    let found = b.all.values().map(|c| &**c).filter(hit).collect();
+    let about = |c: &Card| format!("{}, {}", crate::board::TITLES[c.lane], owner(c));
+    let found = newest(found, TASKS);
+    found.into_iter().map(|c| task_row(c, about(c))).collect()
+}
+fn messages(live: &Live, q: &str, typed: &str) -> Vec<Row> {
+    let all = live.messages.iter().rev();
+    all.filter(|m| field(m, "text").to_lowercase().contains(q))
+        .take(MESSAGES)
+        .map(|m| Row {
+            name: field(m, "text").lines().next().unwrap_or_default().into(),
+            kind: format!("Chat, {}", dashboard::sentence(field(m, "sender"))),
+            icon: "Chat",
+            target: Target::Chat(field(m, "channel").to_owned(), typed.into()),
+        })
+        .collect()
+}
+fn notes(admin: &V, q: &str) -> Vec<Row> {
+    let all = items(admin, "records").iter();
+    all.filter(|r| field(r, "text").to_lowercase().contains(q))
+        .take(NOTES)
+        .map(|r| {
+            let tab = match field(r, "kind") {
+                "memory" => Tab::Memory,
+                "spec" => Tab::Spec,
+                "decision" => Tab::Decisions,
+                _ => Tab::Requests,
+            };
+            Row {
+                name: field(r, "text").lines().next().unwrap_or_default().into(),
+                kind: format!("In {}", tab.name()),
+                icon: "Memory",
+                target: Target::Note(tab),
+            }
+        })
+        .collect()
+}
+fn agents(live: &Live, q: &str) -> Vec<Row> {
+    let q = q.trim_start_matches('@');
+    let all = live.people.keys();
+    all.filter(|s| s.to_lowercase().contains(q))
+        .take(AGENTS)
+        .map(|name| Row {
+            name: dashboard::sentence(name),
+            kind: "Follow on Live".into(),
+            icon: "Live",
+            target: Target::Agent(name.clone()),
+        })
+        .collect()
+}
+/// One result. Returns whether it was pressed.
+fn result(ui: &mut Ui, i: usize, row: &Row, chosen: bool, seek: bool, p: Paint) -> bool {
+    let r = block(ui, ROW);
+    if chosen && seek {
+        ui.scroll_to_rect(r, None);
+    }
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
+    let res = hit(ui, r, &format!("Open {}", row.name), ("jump", i));
+    let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    if chosen || res.hovered() {
+        g.rect_filled(r, 3., alpha(p.accent(), if chosen { 60 } else { 30 }));
+    }
+    icon(
+        &g,
+        r.left_center() + egui::vec2(20., 0.),
+        row.icon,
+        p.quiet,
+        17.,
+    );
+    let split = r.right() - r.width() * KIND;
+    let font = |size| FontId::proportional(size);
+    line_in(
+        &g,
+        rect(r.left() + 40., r.top() + 8., split - r.left() - 48., 20.),
+        &row.name,
+        font(15.5),
+        p.ink,
+    );
+    let kind = rect(split, r.top(), r.right() - split - 10., r.height());
+    let g = g.with_clip_rect(kind.intersect(ui.clip_rect()));
+    right(
+        &g,
+        kind.right(),
+        r.center().y,
+        &row.kind,
+        font(13.5),
+        p.quiet,
+    );
+    res.clicked()
 }
 impl Studio {
     pub(super) fn find_work(&mut self, ctx: &egui::Context, p: Paint) {
         if !self.native || self.creating || self.zoom.is_some() {
             return;
         }
+        let pages = self.destinations();
         let f = &mut self.finder;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             if f.visible {
@@ -156,27 +241,24 @@ impl Studio {
             return;
         }
         let mut picked = None;
-        let mut open = true;
+        let window = ctx.content_rect();
         egui::Window::new("Search this project")
-            .open(&mut open)
+            .title_bar(false)
             .resizable(false)
-            .collapsible(false)
-            .default_width((ctx.content_rect().width() - 80.).clamp(270., 650.))
+            .default_size(egui::vec2(
+                (window.width() - 80.).clamp(270., 650.),
+                window.height() - 100.,
+            ))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 48.))
             .show(ctx, |ui| {
-                let lbl = ui.small("Tasks, recent messages, project notes and shortcuts");
-                let query = ui
-                    .add(
-                        TextEdit::singleline(&mut f.query)
-                            .hint_text("Search or jump to…")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(lbl.id);
+                let field = TextEdit::singleline(&mut f.query)
+                    .hint_text("Find a task, message, note, teammate or page");
+                let query = wide_field(ui, field);
                 if f.fresh {
                     query.request_focus();
                 }
                 if f.fresh || query.changed() || f.rev != self.board.revision {
-                    f.update(&self.board, &self.live, &self.admin.value);
+                    f.update(&self.board, &self.live, &self.admin.value, &pages);
                     f.fresh = false;
                 }
                 let press = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
@@ -192,64 +274,39 @@ impl Studio {
                     picked = Some(f.index);
                 }
                 if f.rows.is_empty() {
-                    ui.label("No matches in this project.");
+                    ui.label("Nothing in this project matches.");
                 }
-                ui.separator();
+                let seek = next || prev || query.changed();
                 ScrollArea::vertical()
                     .id_salt("jump")
-                    .max_height((ctx.content_rect().height() - 260.).clamp(90., 440.))
+                    .max_height((window.height() - 220.).clamp(90., 470.))
                     .show(ui, |ui| {
-                        for (i, (name, detail, _)) in f.rows.iter().enumerate() {
-                            let r = block(ui, 51.);
-                            if i == f.index && (next || prev || query.changed()) {
-                                ui.scroll_to_rect(r, None);
-                            }
-                            if !ui.is_rect_visible(r) {
-                                continue;
-                            }
-                            let a = hit(ui, r, &format!("Open {name}"), ("jump", i));
-                            let g = ui.painter().with_clip_rect(r);
-                            if i == f.index || a.hovered() {
-                                g.rect_filled(r, 9., alpha(p.accent(), 32));
-                            }
-                            text_rect(
-                                &g,
-                                rect(r.left() + 13., r.top() + 5., r.width() - 22., 22.),
-                                name,
-                                bold(15.),
-                                p.ink,
-                                1,
-                            );
-                            text_rect(
-                                &g,
-                                rect(r.left() + 13., r.top() + 28., r.width() - 22., 19.),
-                                detail,
-                                egui::FontId::proportional(13.),
-                                p.quiet,
-                                1,
-                            );
-                            if a.clicked() {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        for (i, row) in f.rows.iter().enumerate() {
+                            if result(ui, i, row, i == f.index, seek, p) {
                                 picked = Some(i);
                             }
                         }
                     });
-                ui.small("↑ ↓   Select       Enter   Open       Esc   Close");
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(p.quiet, "Up and Down choose, Enter opens, Esc closes");
+                });
             });
-        f.visible = open;
-        let Some((_, _, target)) = picked.and_then(|i| f.rows.get(i)).cloned() else {
+        let Some(target) = picked.and_then(|i| f.rows.get(i)).map(|r| r.target.clone()) else {
             return;
         };
         f.visible = false;
         match target {
             Target::Task(id) => self.open_task(&id, 0),
-            Target::View(page, tab) => {
+            Target::Page(page, name) => {
                 if page == Page::Board {
                     self.select("");
                 }
-                if page == Page::Rooms {
-                    self.admin.tab = tab;
-                }
-                self.page = page;
+                self.go(page, name);
+            }
+            Target::Note(tab) | Target::Tab(tab) => {
+                self.go(Page::Rooms, "Settings");
+                self.admin.tab = tab as u8;
             }
             Target::Agent(name) => {
                 self.focus = name;
@@ -258,7 +315,7 @@ impl Studio {
             Target::Chat(channel, query) => {
                 if self.channel != channel {
                     if !self.available() || self.dictating() {
-                        self.error = "Finish the current action before switching chats.".into();
+                        self.error = chat::SWITCH_LATER.into();
                         return;
                     }
                     self.control("use_channel", "", json!({"name":channel}));

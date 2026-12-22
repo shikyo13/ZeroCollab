@@ -7,7 +7,7 @@ ZeroCollab is a Windows desktop app for running research and development project
 ## Run a project
 
 1. Choose a project at the top of the board. **Home** shows the current task, queue and pending reviews. Use **Link folder** to connect a working directory. Linked folders and project history are available to the team. Switching projects keeps the previous team's work running.
-2. Sign in to the provider CLIs on this PC. ZeroCollab uses Codex (`codex`), Claude Code (`claude`) and Antigravity (`agy`). Choose roles, models and effort in **Settings → Agents**. You can also connect a local chat server.
+2. Sign in to the provider CLIs on this PC. ZeroCollab uses Codex (`codex`), Claude Code (`claude`) and Antigravity (`agy`). Choose provider and effort on each agent's card in **Team**, and roles and models in **Settings → Agents**. You can also connect a local chat server.
 3. Enter a goal at the bottom of **Board** and select **Start goal**. For an individual assignment, use **New task**. Agents run with their signed-in tools and can edit files, run commands, start other agents and use provider allowances. Choose **Separate Git worktree per agent** in **Settings → Projects** for persistent branches. Otherwise the team shares the selected folder.
 4. Open a card to inspect progress, steer the next turn, pause or retry. Delete removes a card from the queue and board. Use Undo to restore it with its dependencies. Use **History → Records** to search older decisions, notes and results. **History → Attempts** shows the prompts, public answers and tool records the CLI provided. A requested model can differ from what the provider reports. Missing provider metadata stays unverified.
 5. Closing the window during active or scheduled work minimizes ZeroCollab. To stop, use **Pause** or choose **Quit and interrupt work** in the project menu. A previously connected local team resumes its queue on restart. Check interrupted jobs for missing results before retrying.
@@ -23,6 +23,10 @@ Choose **Chat → More → Shared browser** to open a page with the team. Select
 Agents can navigate, inspect elements, enter text, operate controls and manage tabs with `room_browser`. Screenshots appear in project chat and include an `image_url` that works with `room_image` and `room_markup`.
 
 Use a team decision in **Chat** for independent positions, critiques, a proposal and votes. A project supervisor can also call a panel for a consequential decision. The room withholds each round's submissions until reveal. This separates ordinary delivery between participants sharing your account and files. Anyone with direct access to the local database can read its contents.
+
+## Looks
+
+ZeroCollab has two looks, **Comic** and **Console**. The key beside the light and motion keys switches between them: **Console look** in the comic and **Comic look** on the console. Each look has a light and a dark version. The motion key stops all animation, and ZeroCollab remembers it. Your projects, tasks and chats are the same in both looks.
 
 ## Existing projects
 
@@ -41,7 +45,7 @@ Use Rust 1.94 or later with the MSVC toolchain, Windows build tools, CMake and W
 ```powershell
 cargo test --locked --release
 cargo build --locked --release
-wix build -arch x64 -bindpath build/cargo/release -bindpath . -intermediatefolder build/cargo/wix -pdbtype none -o build/ZeroCollab-1.0.0-x64.msi installer.wxs
+wix build -arch x64 -bindpath build/cargo/release -bindpath . -intermediatefolder build/cargo/wix -pdbtype none -o build/ZeroCollab-1.1.0-x64.msi installer.wxs
 ```
 
 `cargo run --release --locked` starts the desktop during development. Build all binaries before using provider workers. Live account and installed UI checks are opt-in.

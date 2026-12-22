@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="ZeroCollab" Manufacturer="ZeroCollab" Language="1033"
-           Version="1.0.0.0" UpgradeCode="476E4DBC-3BCD-4AD5-AA3A-4BE88532E690"
+           Version="1.1.0.0" UpgradeCode="476E4DBC-3BCD-4AD5-AA3A-4BE88532E690"
            Scope="perUser" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer ZeroCollab is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -26,6 +26,18 @@
             <RegistryValue Root="HKCU" Key="Software\ZeroCollab" Name="RoomTool"
                            Type="string" Value="[#RoomTool]" KeyPath="yes" />
           </Component>
+          <Directory Id="FontLicences" Name="font-licences">
+            <Component Id="DesktopFontLicences" Guid="9B9DD3B5-4012-4AED-9F18-A368859E9283">
+              <File Id="LicenceArchivo" Source="src\studio\fonts\Archivo-OFL.txt"/>
+              <File Id="LicenceBangers" Source="src\studio\fonts\Bangers-OFL.txt"/>
+              <File Id="LicenceDoto" Source="src\studio\fonts\Doto-OFL.txt"/>
+              <File Id="LicenceIBMPlexMono" Source="src\studio\fonts\IBMPlexMono-OFL.txt"/>
+              <File Id="LicencePatrickHand" Source="src\studio\fonts\PatrickHand-OFL.txt"/>
+              <RegistryValue Root="HKCU" Key="Software\ZeroCollab" Name="FontLicences"
+                             Type="integer" Value="1" KeyPath="yes" />
+              <RemoveFolder Id="RemoveFontLicences" On="uninstall" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -49,6 +61,7 @@
       <ComponentRef Id="DesktopApp" />
       <ComponentRef Id="DesktopWorker" />
       <ComponentRef Id="DesktopRoomTool" />
+      <ComponentRef Id="DesktopFontLicences" />
       <ComponentRef Id="StartMenu" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>

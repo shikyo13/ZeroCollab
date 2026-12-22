@@ -16,7 +16,7 @@ pub(super) struct Resources {
     pub url: String,
     browser: browser::Panel,
     pub mini: bool,
-    last: Option<(i64, String)>,
+    pub last: Option<(i64, String)>,
     pub saved: V,
     restore: String,
     viewer: V,
@@ -29,7 +29,8 @@ pub(super) struct Resources {
     pub refresh: Option<i64>,
     pub devices: V,
 }
-#[cfg(windows)]
+/// Asks for a file in the system's own window.
+#[cfg(all(windows, not(feature = "preview")))]
 pub(super) fn choose() -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buf = vec![0u16; 32768];
@@ -50,7 +51,8 @@ pub(super) fn choose() -> Option<String> {
     }
     String::from_utf16(&buf[..buf.iter().position(|v| *v == 0)?]).ok()
 }
-#[cfg(not(windows))]
+/// Page tests run on a desktop someone is using, so they never open one.
+#[cfg(any(not(windows), feature = "preview"))]
 pub(super) fn choose() -> Option<String> {
     None
 }
@@ -237,40 +239,46 @@ impl Studio {
     pub(super) fn resource(&mut self, op: &str, b: V) {
         self.change(json!({"action":"resource","op":op,"body":b}));
     }
+    /// The keys for a file, in the row they are called from.
     pub(super) fn attachment_controls(&mut self, ui: &mut Ui, p: Paint) {
-        ui.horizontal_wrapped(|ui| {
-            if self.resources.draft.is_null() {
-                if ui
-                    .add_enabled(self.available(), Button::new("Attach file"))
-                    .clicked()
-                {
-                    if let Some(path) = choose() {
-                        self.resource("preview", json!({"path":path}));
-                    } else {
-                        self.resources.tab = 0;
-                        self.resources.drawer = true;
-                    }
-                }
+        if self.resources.draft.is_null() {
+            /// Window width below which the key is a single word.
+            const NARROW: f32 = 700.;
+            let word = if ui.ctx().content_rect().width() < NARROW {
+                "Attach"
             } else {
-                let a = &self.resources.draft;
-                ui.colored_label(
-                    p.high(),
-                    format!("{}   ·   {} B", field(a, "name"), a["size"]),
-                );
-                let can_share = a["kind"] == "text";
-                ui.add_enabled_ui(!self.pending, |ui| {
-                    if can_share {
-                        ui.checkbox(&mut self.resources.share, "Include text in question");
-                    }
-                    if !self.resources.share {
-                        ui.small("Local only");
-                    }
-                    if ui.button("Remove file").clicked() {
-                        self.resources.clear_draft();
-                    }
-                });
+                "Attach file"
+            };
+            if ui
+                .add_enabled(self.available(), Button::new(word))
+                .clicked()
+            {
+                if let Some(path) = choose() {
+                    self.resource("preview", json!({"path":path}));
+                } else {
+                    self.resources.tab = 0;
+                    self.resources.drawer = true;
+                }
             }
-        });
+        } else {
+            let a = &self.resources.draft;
+            ui.colored_label(
+                p.high(),
+                format!("{}, {}", field(a, "name"), design::amount(a["size"].as_u64().unwrap_or_default())),
+            );
+            let can_share = a["kind"] == "text";
+            ui.add_enabled_ui(!self.pending, |ui| {
+                if can_share {
+                    design::tick(ui, p, &mut self.resources.share, "Include text in question");
+                }
+                if !self.resources.share {
+                    ui.small("Local only");
+                }
+                if ui.button("Remove file").clicked() {
+                    self.resources.clear_draft();
+                }
+            });
+        }
     }
     pub(super) fn materials(&mut self, ctx: &egui::Context, p: Paint) {
         if self.available()
@@ -290,15 +298,15 @@ impl Studio {
             self.leave_browser();
             return;
         }
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("Project resources").id(egui::Id::new("resources")).default_width(640.).open(&mut open)
-        .max_width((ctx.content_rect().width()-50.).clamp(320.,920.)).show(ctx,|ui|{
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // A shared page needs room; the forms read better in a narrow column.
+        let width = if self.resources.tab == 3 { 920. } else { 640. };
+        design::dialog(ctx, p, "Project resources", width, |ui| {
             ui.horizontal_wrapped(|ui|{
-                ui.selectable_value(&mut self.resources.tab,0,"Shared files");
-                if !self.resources.viewer.is_null(){ui.selectable_value(&mut self.resources.tab,1,"Annotate");}
-                ui.selectable_value(&mut self.resources.tab,3,"Shared browser");
-                ui.selectable_value(&mut self.resources.tab,2,"Private window");
+                design::pick(ui, &mut self.resources.tab,0,"Shared files");
+                if !self.resources.viewer.is_null(){design::pick(ui, &mut self.resources.tab,1,"Annotate");}
+                design::pick(ui, &mut self.resources.tab,3,"Shared browser");
+                design::pick(ui, &mut self.resources.tab,2,"Web research");
             });
             ui.separator();
             ScrollArea::vertical().id_salt("resource-sheet").max_height(ctx.content_rect().height()*0.70).show(ui,|ui|{
@@ -308,8 +316,8 @@ impl Studio {
                         self.shared_page(body);
                     }
                 }else if self.resources.tab==2{
-                    let c=ui.strong("Web address");
-                    ui.add(TextEdit::singleline(&mut self.resources.url).hint_text("https://").desired_width(f32::INFINITY)).labelled_by(c.id);
+                    let c=design::subhead(ui, "Web address");
+                    design::wide_field(ui, TextEdit::singleline(&mut self.resources.url).hint_text("https://")).labelled_by(c.id);
                     ui.horizontal_wrapped(|ui|{
                         if ui.button("Open reference").clicked(){
                             match reference(self.resources.url.trim()){
@@ -325,10 +333,9 @@ impl Studio {
                     });
                 }else if self.resources.tab==0{
                     ui.label(title("Attach a file",19.));
-
-                    ui.horizontal_wrapped(|ui|{
+                    design::row(ui, |ui|{
                         let label=ui.label("File path");
-                        ui.add(TextEdit::singleline(&mut self.resources.path).desired_width(290.)).labelled_by(label.id);
+                        design::row_field(ui, (ui.available_width() - 290.).max(140.), TextEdit::singleline(&mut self.resources.path)).labelled_by(label.id);
                         if ui.button("Browse").clicked()&&let Some(path)=choose(){self.resources.path=path;}
                         if ui.add_enabled(self.available()&&!self.resources.path.is_empty()&&self.resources.draft.is_null(),Button::new("Add to draft")).clicked(){
                             self.page=Page::Chat;
@@ -338,13 +345,13 @@ impl Studio {
                     ui.add_space(14.);
                     let rows=items(&self.settings,"materials");
                     ui.label(title("Project attachments",18.));
-                    if rows.is_empty(){ui.colored_label(p.quiet,"No attachments");}
+                    if rows.is_empty(){ui.colored_label(p.quiet,"Files sent in Chat are kept here.");}
                     let mut show=None;
                     for v in rows{
                         ui.separator();
                         ui.horizontal_wrapped(|ui|{
                             if ui.add_enabled(self.available()&&self.resources.note.is_empty(),Button::new(field(v,"name"))).clicked(){show=Some(v["post"].clone());}
-                            ui.label(format!("{}  ·  #{}  ·  {} B  ·  {} notes",field(v,"channel"),v["post"],v["size"],v["notes"]));
+                            ui.colored_label(p.quiet, attachment_facts(v));
                         });
                     }
                     if let Some(id)=show{self.resource("open",json!({"post":id}));}
@@ -363,7 +370,7 @@ impl Studio {
                         });
                     }
                     ui.separator();
-                    let caption=ui.strong("Review note");
+                    let caption=design::subhead(ui, "Review note");
                     ui.add_enabled(!self.pending,TextEdit::multiline(&mut r.note).desired_rows(2).desired_width(f32::INFINITY)).labelled_by(caption.id);
                     let mut save=false;
                     ui.horizontal_wrapped(|ui|{
@@ -386,7 +393,7 @@ impl Studio {
             if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}
             if ui.button("Done").clicked(){close=true;}
         });
-        self.resources.drawer = open && !close;
+        self.resources.drawer = !close;
         if !self.resources.drawer || self.resources.tab != 3 {
             self.leave_browser();
         }
@@ -483,8 +490,7 @@ impl Studio {
             }
             ui.horizontal_wrapped(|ui| {
                 let mut on = self.settings["alerts"] != false;
-                if ui
-                    .checkbox(&mut on, "Flash taskbar for new reviews or stopped jobs")
+                if design::tick(ui, p, &mut on, "Flash taskbar for new reviews or stopped jobs")
                     .changed()
                 {
                     self.control("notifications", "", json!({"enabled":on}));
@@ -510,7 +516,7 @@ impl Studio {
                     if ui
                         .add_enabled(
                             self.runtime["paused"] == true,
-                            Button::selectable(current == mode, label),
+                            design::toggle(current == mode, label),
                         )
                         .clicked()
                         && current != mode
@@ -522,140 +528,19 @@ impl Studio {
             ui.small("Pause the project before changing permissions. Existing review history stays visible.");
         });
     }
-    pub(super) fn monitor(&mut self, ctx: &egui::Context, p: Paint) {
-        let reviews = items(&self.runtime, "approvals");
-        let jobs = items(&self.runtime, "jobs");
-        let blocked = jobs
-            .iter()
-            .filter(|j| matches!(field(j, "state"), "failed" | "interrupted" | "budget"))
-            .count();
-        let first = reviews.first().and_then(V::as_str).unwrap_or("");
-        let event = ((blocked + reviews.len()) as i64, first.to_owned());
-        if self.connected
-            && self
-                .resources
-                .last
-                .as_ref()
-                .is_some_and(|last| event.0 > last.0 || !first.is_empty() && last.1 != first)
-            && self.settings["alerts"] != false
-            && !self.preview
-            && !ctx.input(|i| i.focused)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
-        self.resources.last = Some(event);
-        if !self.resources.mini || self.preview {
-            return;
-        }
-        let mut close = false;
-        let mut jump = false;
-        let mut stop = false;
-        let key = first.to_string();
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("team-monitor"),
-            egui::ViewportBuilder::default()
-                .with_title("ZeroCollab • Team")
-                .with_always_on_top()
-                .with_inner_size([382., 270.])
-                .with_min_inner_size([310., 165.]),
-            |ctx, class| {
-                let mut body = |ui: &mut Ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(title(field(&self.settings, "project_name"), 18.));
-                        ui.colored_label(
-                            p.high(),
-                            if self.runtime["paused"] == true {
-                                "Paused"
-                            } else {
-                                field(&self.runtime["link"], "status")
-                            },
-                        );
-                    });
-                    ui.label(format!(
-                        "{} jobs   ·   {} reviews   ·   {blocked} stopped",
-                        jobs.len(),
-                        reviews.len()
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(if key.is_empty() {
-                                "Open queue"
-                            } else {
-                                "Review next"
-                            })
-                            .clicked()
-                        {
-                            jump = true;
-                        }
-                        if ui
-                            .add_enabled(self.runtime["paused"] == false, Button::new("Stop all"))
-                            .clicked()
-                        {
-                            stop = true;
-                        }
-                    });
-                    ui.separator();
-                    ScrollArea::vertical().show(ui, |ui| {
-                        if jobs.is_empty()
-                            && let Some(task) = self.board.all.get(&key)
-                        {
-                            ui.strong(field(&task.data, "title"));
-                        }
-                        if jobs.is_empty() && key.is_empty() {
-                            ui.small("No pending work");
-                        }
-                        for job in jobs {
-                            let name = field(job, "agent");
-                            ui.horizontal(|ui| {
-                                handoff::emblem(ui, p, &self.crew, name, 34.);
-                                ui.vertical(|ui| {
-                                    ui.strong(format!(
-                                        "@{name}    {}  ·  {}",
-                                        field(job, "phase"),
-                                        field(job, "state")
-                                    ));
-                                    ui.label(field(job, "title"));
-                                });
-                            });
-                        }
-                    });
-                };
-                if class == egui::ViewportClass::Embedded {
-                    egui::Window::new("Team monitor").show(ctx, |ui| {
-                        if ui.button("Close monitor").clicked() {
-                            close = true;
-                        }
-                        body(ui);
-                    });
-                } else {
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().fill(p.rail).inner_margin(14))
-                        .show(ctx, body);
-                    close = ctx.input(|i| i.viewport().close_requested());
-                }
-            },
-        );
-        if jump {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if key.is_empty() {
-                self.page = Page::Rooms;
-                self.admin.tab = 4;
-            } else {
-                self.open_task(&key, 6);
-            }
-        }
-        if stop {
-            self.send(json!({"action":"pause"}));
-        }
-        if close {
-            self.resources.mini = false;
-        }
-    }
 }
 
+/// Where an attachment was sent, its size and how many notes it has.
+fn attachment_facts(v: &V) -> String {
+    let size = design::amount(v["size"].as_u64().unwrap_or_default());
+    let mut facts = vec![format!("sent in {}", field(v, "channel")), size];
+    match v["notes"].as_u64().unwrap_or_default() {
+        0 => {}
+        1 => facts.push("1 note".into()),
+        n => facts.push(format!("{n} notes")),
+    }
+    facts.join(", ")
+}
 fn reference(url: &str) -> Result<()> {
     use std::{
         io::Write,

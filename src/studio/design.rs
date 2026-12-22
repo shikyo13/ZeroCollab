@@ -1,9 +1,9 @@
 //! Shared drawing primitives. One resident texture per actual Blender frame.
 //! Loading and decoding stay off the UI thread. Idle pages need no timer.
-use super::*;
+use super::{looks::Press, *};
 use egui::{
-    FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    emath::TSTransform, pos2, vec2,
 };
 use std::sync::mpsc;
 pub const IDS: [&str; 3] = ["codex", "gemini", "opus"];
@@ -36,37 +36,6 @@ impl Paint {
             [0x61efd1, 0xba99ff, 0xffb066, 0x91abff]
         }[i.min(3)])
     }
-    pub fn surface(self) -> C {
-        if self.light { C::WHITE } else { rgb(0x181a25) }
-    }
-    pub fn layer(self) -> C {
-        if self.light {
-            rgb(0xeef1f8)
-        } else {
-            rgb(0x202231)
-        }
-    }
-    pub fn accent(self) -> C {
-        if self.light {
-            rgb(0x6145d8)
-        } else {
-            rgb(0xb09cff)
-        }
-    }
-    pub fn brand(self) -> C {
-        if self.light {
-            rgb(0x664cdb)
-        } else {
-            rgb(0x805dea)
-        }
-    }
-    pub fn high(self) -> C {
-        if self.light {
-            rgb(0x0b9367)
-        } else {
-            rgb(0x62e6ad)
-        }
-    }
 }
 
 // The original Blender colors stay verbatim. Below the original are two
@@ -76,33 +45,69 @@ impl Paint {
 #[derive(Clone, Copy)]
 pub struct Tiles {
     pub texture: egui::TextureId,
+    /// The same picture at half the size, which small faces are drawn from:
+    /// the renderer skips pixels when it shrinks a picture further than that.
+    pub half: Option<egui::TextureId>,
     pub full: bool,
     pub looks: [super::crew::Look; 3],
+    /// Seconds the drawn heads blink by, unless nothing moves.
+    pub clock: Option<f32>,
 }
+/// Size from which a face blinks, points.
+const BLINKS: f32 = 30.;
+/// Pixels a face may cover while it is drawn from the smaller picture.
+const HALF_FACE: f32 = 50.;
 impl Tiles {
     pub fn draw(self, g: &Painter, at: Pos2, size: f32, look: super::crew::Look) {
         let d = Rect::from_center_size(at, Vec2::splat(size));
         if !d.intersects(g.clip_rect()) {
             return;
         }
+        let texture = match self.half {
+            Some(half) if size * g.pixels_per_point() <= HALF_FACE => half,
+            _ => self.texture,
+        };
+        let bent = self
+            .clock
+            .filter(|_| size >= BLINKS)
+            .and_then(|t| blinking(g, t, look))
+            .map(|grid| grid.over(d));
+        let paint = |uv: Rect, tint: C| match &bent {
+            Some(grid) => {
+                g.add(grid.mesh(texture, uv, tint));
+            }
+            None => {
+                g.image(texture, d, uv, tint);
+            }
+        };
         let shape = look.shape() as f32;
         let h = if self.full { 1. / 3. } else { 2. / 3. };
         if let Some(hue) = look.pigment() {
             let w = if self.full { 1. / 3. } else { 1. / 6. };
             let v = 2. / 3.;
-            g.image(self.texture, d, rect(shape * w, h, w, 1. / 3.), C::WHITE);
-            g.image(
-                self.texture,
-                d,
-                rect(shape * w + if self.full { 0. } else { 0.5 }, v, w, 1. / 3.),
-                hue,
-            );
+            paint(rect(shape * w, h, w, 1. / 3.), C::WHITE);
+            let paints = shape * w + if self.full { 0. } else { 0.5 };
+            paint(rect(paints, v, w, 1. / 3.), hue);
         } else {
-            g.image(self.texture, d, rect(shape / 3., 0., 1. / 3., h), C::WHITE);
+            paint(rect(shape / 3., 0., 1. / 3., h), C::WHITE);
         }
     }
 }
-fn split_pixel(c: C) -> (C, C) {
+/// The head of `look` while its eyes close and open. Asks for the frames that
+/// needs, and for one when the next blink begins.
+fn blinking(g: &Painter, clock: f32, look: super::crew::Look) -> Option<poses::Grid> {
+    /// Seconds between the blinks of one finish and the next.
+    const APART: f32 = 1.3;
+    let finish = look
+        .pigment()
+        .map_or(0, |c| u32::from(c.r()) + u32::from(c.b()));
+    let t = clock + (finish + u32::from(look.shape())) as f32 * APART;
+    let wait = std::time::Duration::from_secs_f32(poses::rig::until_blink(t));
+    g.ctx().request_repaint_after(wait);
+    wait.is_zero()
+        .then(|| poses::rig::head(look.shape().into(), poses::rig::blink(t)))
+}
+pub(super) fn split_pixel(c: C) -> (C, C) {
     let [r, g, b, a] = c.to_array();
     let lo = r.min(g).min(b);
     let diff = r.max(g).max(b) - lo;
@@ -263,16 +268,20 @@ impl Cast {
     pub fn icon(&self) -> Option<Tiles> {
         Some(Tiles {
             texture: self.small.as_ref()?.id(),
+            half: None,
             full: true,
             looks: self.looks,
+            clock: None,
         })
     }
     pub fn frame(&self, n: usize) -> Option<Tiles> {
         let i = if n < self.frames.len() { n } else { 0 };
         Some(Tiles {
             texture: self.frames.get(i)?.id(),
+            half: None,
             full: i == 0,
             looks: self.looks,
+            clock: None,
         })
     }
     #[cfg(feature = "preview")]
@@ -280,37 +289,114 @@ impl Cast {
         self.frames.len() == 96
     }
 }
-pub fn fonts(ctx: &egui::Context) {
+/// Bundled faces, all under the SIL Open Font License 1.1. The licences sit
+/// beside the font files.
+const BANGERS: &[u8] = include_bytes!("fonts/Bangers-Regular.ttf");
+const PATRICK_HAND: &[u8] = include_bytes!("fonts/PatrickHand-Regular.ttf");
+const PLEX_MONO: &[u8] = include_bytes!("fonts/IBMPlexMono-Medium.ttf");
+const ARCHIVO: &[u8] = include_bytes!("fonts/Archivo-Regular.ttf");
+const ARCHIVO_LEGEND: &[u8] = include_bytes!("fonts/Archivo-Legend.ttf");
+/// Families only the console prints with: quiet capitals, label tape, the
+/// maker's name, lit capitals and dot-matrix lettering.
+const CONSOLE_FACES: [(&str, &[u8]); 5] = [
+    (CAPTION, include_bytes!("fonts/Archivo-Caption.ttf")),
+    (TAPE, include_bytes!("fonts/Archivo-Tape.ttf")),
+    (NAMEPLATE, include_bytes!("fonts/Archivo-ExtraBold.ttf")),
+    (LIT, include_bytes!("fonts/IBMPlexMono-Lit.ttf")),
+    (DOTS, include_bytes!("fonts/Doto-Black.ttf")),
+];
+const CAPTION: &str = "Caption";
+const TAPE: &str = "Tape";
+const NAMEPLATE: &str = "Nameplate";
+const LIT: &str = "Lit";
+const DOTS: &str = "Dots";
+/// Windows' own interface faces, for the comic's chrome.
+const PLAIN: &str = "Plain";
+const PLAIN_BOLD: &str = "Plain bold";
+/// How much larger each small-bodied face is drawn, so one size reads the
+/// same in every look.
+const BANGERS_SCALE: f32 = 1.14;
+const PATRICK_HAND_SCALE: f32 = 1.2;
+/// Spaced capitals look larger than the mixed lettering sizes are chosen for.
+const LEGEND_SCALE: f32 = 0.88;
+/// Largest system font accepted.
+const SYSTEM_FONT_LIMIT: usize = 4 << 20;
+
+/// Draws a TrueType face larger at the same nominal size by lowering the
+/// number of font units per em in its `head` table.
+fn enlarged(face: &[u8], by: f32) -> Vec<u8> {
+    let mut data = face.to_vec();
+    let short = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+    let head = (0..usize::from(short(4)))
+        .map(|i| 12 + 16 * i)
+        .find(|&at| &data[at..at + 4] == b"head")
+        .map(|at| u32::from_be_bytes([data[at + 8], data[at + 9], data[at + 10], data[at + 11]]));
+    if let Some(head) = head {
+        let at = head as usize + 18;
+        let units = (f32::from(short(at)) / by).round() as u16;
+        data[at..at + 2].copy_from_slice(&units.to_be_bytes());
+    }
+    data
+}
+fn system_face(name: &str) -> Option<Vec<u8>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    let data = std::fs::read(dir.join(format!("{name}.ttf"))).ok()?;
+    (data.len() <= SYSTEM_FONT_LIMIT && data.starts_with(&[0, 1, 0, 0])).then_some(data)
+}
+/// Loads the faces of a look: body text, headings and buttons, and code.
+/// Windows' own faces stand behind them for characters they lack.
+pub fn fonts(ctx: &egui::Context, style: super::Style) {
     let mut defs = egui::FontDefinitions::default();
     let body = FontFamily::Proportional;
     let bold = FontFamily::Name("Display".into());
     defs.families
         .insert(bold.clone(), defs.families[&body].clone());
-    #[cfg(windows)]
-    if let Some(win) = std::env::var_os("WINDIR") {
-        let dir = std::path::PathBuf::from(win).join("Fonts");
-        let map = [
-            ("segoeui", body),
-            ("seguisb", bold),
-            ("consola", FontFamily::Monospace),
-        ];
-        let blobs = std::thread::scope(|s| {
-            let threads = map.map(|(name, family)| {
-                let path = dir.join(format!("{name}.ttf"));
-                (name, family, s.spawn(move || std::fs::read(path)))
-            });
-            threads.map(|(name, family, h)| (name, family, h.join()))
-        });
-        for (name, family, value) in blobs {
-            let Ok(Ok(data)) = value else { continue };
-            if data.len() <= 4 << 20 && data.starts_with(&[0, 1, 0, 0]) {
-                defs.font_data
-                    .insert(name.into(), egui::FontData::from_owned(data).into());
-                defs.families
-                    .get_mut(&family)
-                    .unwrap()
-                    .insert(0, name.into());
+    // Every family exists in both looks, since a page may still draw with the
+    // other look's lettering in the frame that switches.
+    for (name, _) in CONSOLE_FACES {
+        let like = if name == LIT {
+            &FontFamily::Monospace
+        } else {
+            &body
+        };
+        let list = defs.families[like].clone();
+        defs.families.insert(FontFamily::Name(name.into()), list);
+    }
+    let [plain, plain_bold] = [PLAIN, PLAIN_BOLD].map(|name| FontFamily::Name(name.into()));
+    for family in [&plain, &plain_bold] {
+        defs.families
+            .insert(family.clone(), defs.families[&body].clone());
+    }
+    let mut add = |family: &FontFamily, name: &str, data: Vec<u8>| {
+        defs.font_data
+            .insert(name.into(), egui::FontData::from_owned(data).into());
+        if let Some(list) = defs.families.get_mut(family) {
+            list.insert(0, name.into());
+        }
+    };
+    for (name, family) in [
+        ("segoeui", &body),
+        ("seguisb", &bold),
+        ("segoeui", &plain),
+        ("seguisb", &plain_bold),
+        ("consola", &FontFamily::Monospace),
+    ] {
+        if let Some(data) = system_face(name) {
+            add(family, name, data);
+        }
+    }
+    match style {
+        super::Style::Comic => {
+            add(&bold, "bangers", enlarged(BANGERS, BANGERS_SCALE));
+            add(&body, "patrick", enlarged(PATRICK_HAND, PATRICK_HAND_SCALE));
+        }
+        super::Style::Console => {
+            add(&bold, "legend", enlarged(ARCHIVO_LEGEND, LEGEND_SCALE));
+            add(&body, "archivo", ARCHIVO.to_vec());
+            for (name, data) in CONSOLE_FACES {
+                add(&FontFamily::Name(name.into()), name, data.to_vec());
             }
+            add(&FontFamily::Monospace, "plex", PLEX_MONO.to_vec());
         }
     }
     ctx.set_fonts(defs);
@@ -318,8 +404,61 @@ pub fn fonts(ctx: &egui::Context) {
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Display".into()))
 }
+fn family(name: &'static str, size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(name.into()))
+}
+/// Quiet printed capitals.
+pub fn caption(size: f32) -> FontId {
+    family(CAPTION, size * LEGEND_SCALE)
+}
+/// Embossed label tape.
+pub fn tape(size: f32) -> FontId {
+    family(TAPE, size)
+}
+/// The maker's name on the front panel.
+pub fn nameplate(size: f32) -> FontId {
+    family(NAMEPLATE, size)
+}
+/// Lit capitals on a display.
+pub fn lit(size: f32) -> FontId {
+    family(LIT, size)
+}
+/// Dot-matrix lettering.
+pub fn dots(size: f32) -> FontId {
+    family(DOTS, size)
+}
+/// Plain interface lettering, in either look.
+pub fn plain(size: f32) -> FontId {
+    family(PLAIN, size)
+}
+pub fn plain_bold(size: f32) -> FontId {
+    family(PLAIN_BOLD, size)
+}
+/// The name at the top of a page, `size` points on the console.
+pub fn page_title(p: Paint, name: &str, size: f32) -> T {
+    /// Lettering of a page's name in the comic.
+    const COMIC: f32 = 32.;
+    title(name, if p.comic() { COMIC } else { size })
+}
 pub fn title(s: impl Into<String>, size: f32) -> T {
     T::new(s).font(bold(size))
+}
+/// The heading of a part of a page, with a quiet note after it.
+pub fn section(ui: &mut Ui, p: Paint, name: &str, note: &str) {
+    match p.look.style {
+        super::Style::Comic => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(title(name, 21.));
+                if !note.is_empty() {
+                    ui.colored_label(p.quiet, note);
+                }
+            });
+        }
+        super::Style::Console => {
+            let r = block(ui, 26.);
+            super::console::heading(ui.painter(), r, ["", name, note], None, p);
+        }
+    }
 }
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w.max(0.), h.max(0.)))
@@ -329,7 +468,24 @@ pub fn block(ui: &mut Ui, h: f32) -> Rect {
         .0
 }
 pub fn panel(g: &Painter, r: Rect, p: Paint) {
-    g.rect(r, 15., p.surface(), (1., p.line), StrokeKind::Inside);
+    match p.look.style {
+        super::Style::Comic => super::comic::frame(g, r, p.surface(), p),
+        super::Style::Console => super::console::module(g, r, p),
+    }
+}
+/// A box around grouped controls, for content egui lays out.
+pub fn boxed(p: Paint, margin: i8) -> egui::Frame {
+    let frame = egui::Frame::new().inner_margin(margin);
+    match p.look.style {
+        super::Style::Comic => frame
+            .fill(p.surface())
+            .stroke((3., super::comic::Palette::new(p.look).ink))
+            .corner_radius(2),
+        super::Style::Console => {
+            // The look's skin turns this fill into a metal module.
+            frame.fill(super::console::Metal::new(p.light).top)
+        }
+    }
 }
 pub fn line(g: &Painter, a: Pos2, b: Pos2, c: C, w: f32) {
     g.line_segment([a, b], (w, c));
@@ -341,17 +497,26 @@ pub fn letter(
     font: FontId,
     c: C,
     anchor: egui::Align2,
-) {
-    g.text(point, anchor, s.to_string(), font, c);
+) -> Rect {
+    g.text(point, anchor, s.to_string(), font, c)
 }
-pub fn label(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::LEFT_CENTER)
+/// Text from `x` to the right. Returns where it ends.
+pub fn label(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) -> f32 {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::LEFT_CENTER).right()
 }
 pub fn center(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::CENTER_CENTER)
+    letter(g, pos2(x, y), s, font, c, egui::Align2::CENTER_CENTER);
 }
-pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) {
-    letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER)
+/// Text that ends at `x`. Returns where it starts.
+pub fn right(g: &Painter, x: f32, y: f32, s: impl ToString, font: FontId, c: C) -> f32 {
+    letter(g, pos2(x, y), s, font, c, egui::Align2::RIGHT_CENTER).left()
+}
+/// One line in the middle of `r`'s height, cut where the room ends.
+pub fn line_in(g: &Painter, r: Rect, s: &str, font: FontId, c: C) {
+    let mut job = egui::text::LayoutJob::simple_singleline(s.into(), font, c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(1.));
+    let words = g.layout_job(job);
+    g.galley(pos2(r.left(), r.center().y - words.size().y / 2.), words, c);
 }
 pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize) {
     let mut job = egui::text::LayoutJob::simple(
@@ -365,6 +530,15 @@ pub fn text_rect(g: &Painter, r: Rect, s: &str, font: FontId, c: C, rows: usize)
     let galley = g.layout_job(job);
     g.with_clip_rect(r).galley(r.min, galley, c);
 }
+/// Text wrapped to `width`, at most `rows` lines. Returns its height.
+pub fn passage(g: &Painter, at: Pos2, width: f32, s: &str, font: FontId, c: C, rows: usize) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(s.into(), font, c, width.max(1.));
+    job.wrap.max_rows = rows;
+    let galley = g.layout_job(job);
+    let height = galley.size().y;
+    g.galley(at, galley, c);
+    height
+}
 pub fn hit(ui: &Ui, r: Rect, name: &str, key: impl std::hash::Hash) -> Response {
     let response = ui
         .interact(r, ui.make_persistent_id(key), Sense::click())
@@ -374,6 +548,8 @@ pub fn hit(ui: &Ui, r: Rect, name: &str, key: impl std::hash::Hash) -> Response 
     });
     response
 }
+/// Page symbols are drawn on a 24 point grid, the others on one of 20.
+const GRID: f32 = 20. / 24.;
 pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
     let a = |x: f32, y: f32| at + vec2(x - 10., y - 10.) * (s / 20.);
     let pen = Stroke::new(1.65 * s / 20., c);
@@ -405,7 +581,24 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             path(&[(14., 3.), (16., 4.), (16., 8.), (14., 9.)]);
             path(&[(16., 11.), (19., 13.), (19., 17.)]);
         }
-        "Overview" | "Project settings" => {
+        "Overview" | "Home" => {
+            for (x, y, w, h) in [
+                (3., 3., 8., 8.),
+                (13., 3., 8., 5.),
+                (13., 10., 8., 11.),
+                (3., 13., 8., 8.),
+            ] {
+                boxy(x * GRID, y * GRID, (x + w) * GRID, (y + h) * GRID);
+            }
+        }
+        "Settings" => {
+            circ(10., 10., 2.7);
+            for i in 0..8 {
+                let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                line(g, at + v * s * 0.27, at + v * s * 0.39, c, pen.width);
+            }
+        }
+        "Project settings" => {
             for x in [2., 11.5] {
                 for y in [2., 11.5] {
                     boxy(x, y, x + 6.5, y + 6.5)
@@ -413,19 +606,25 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             }
         }
         "Board" | "Tasks" | "Columns" => {
-            boxy(1.8, 2.5, 18.2, 17.5);
-            path(&[(7.2, 3.), (7.2, 17.)]);
-            path(&[(12.8, 3.), (12.8, 17.)])
+            for (x, w, h) in [(3., 5., 16.), (10., 5., 11.), (17., 4., 7.)] {
+                boxy(x * GRID, 4. * GRID, (x + w) * GRID, (4. + h) * GRID);
+            }
         }
-        "Live" | "Live activity" => path(&[
-            (0.5, 10.),
-            (4.7, 10.),
-            (8., 2.5),
-            (12., 17.5),
-            (15., 10.),
-            (19.5, 10.),
-        ]),
-        "Rooms" | "Room" | "Home" => {
+        "Live" | "Live activity" => {
+            circ(10., 10., 1.9);
+            for (reach, half) in [(5., 0.785), (8.2, 0.785)] {
+                for side in [0., std::f32::consts::PI] {
+                    let arc = (0..=8)
+                        .map(|i| {
+                            let turn = side - half + half * 2. * i as f32 / 8.;
+                            at + Vec2::angled(turn) * reach * s / 20.
+                        })
+                        .collect();
+                    g.add(Shape::line(arc, pen));
+                }
+            }
+        }
+        "Rooms" | "Room" => {
             path(&[
                 (1., 9.),
                 (10., 2.),
@@ -536,7 +735,16 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             (4., 4.),
             (8., 2.),
         ]),
-        "Files" | "Projects" => {
+        "Files" => path(&[
+            (2.5, 5.),
+            (8.3, 5.),
+            (10., 6.7),
+            (17.5, 6.7),
+            (17.5, 15.8),
+            (2.5, 15.8),
+            (2.5, 5.),
+        ]),
+        "Document" | "Projects" => {
             path(&[
                 (3., 2.),
                 (12., 2.),
@@ -564,6 +772,11 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
             circ(8., 8., 6.6);
             path(&[(13., 13.), (18., 18.)])
         }
+        "Look" => {
+            boxy(2., 4., 13., 17.);
+            path(&[(7., 4.), (7., 2.), (18., 2.), (18., 13.), (13., 13.)]);
+            path(&[(5., 13.), (10., 8.)])
+        }
         "Close" => {
             path(&[(4., 4.), (16., 16.)]);
             path(&[(4., 16.), (16., 4.)])
@@ -573,33 +786,250 @@ pub fn icon(g: &Painter, at: Pos2, kind: &str, c: C, s: f32) {
         }
     }
 }
+/// A button face in the current look.
+pub fn key(g: &Painter, r: Rect, press: Press, p: Paint) {
+    match p.look.style {
+        super::Style::Comic => super::comic::key(g, r, press, p),
+        super::Style::Console => super::console::cap(g, r, press, p),
+    }
+}
+/// The rest of `ui` as a part of the page with an edge of its own.
+pub fn module(ui: &mut Ui, p: Paint) -> Ui {
+    match p.look.style {
+        super::Style::Comic => super::comic::inset(ui, &super::comic::Palette::new(p.look)),
+        super::Style::Console => super::console::inset(ui, p),
+    }
+}
+/// The name of a field or a fact, above it.
+pub fn subhead(ui: &mut Ui, name: &str) -> egui::Response {
+    // Nearer to what it names than to what is above.
+    ui.add_space(4.);
+    ui.label(title(name, 14.5))
+}
+/// A dialog in the middle of the window, with its name at the top.
+pub fn dialog(
+    ctx: &egui::Context,
+    p: Paint,
+    name: &str,
+    width: f32,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let window = ctx.content_rect();
+    let width = width.min(window.width() - 40.);
+    // The page steps back while the dialog is open.
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        window,
+        0.,
+        C::from_black_alpha(110),
+    );
+    let shown = egui::Window::new(name)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .default_size(vec2(width, window.height() - 60.))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            section(ui, p, name, "");
+            ui.add_space(4.);
+            contents(ui);
+        });
+    if let Some(shown) = shown {
+        arrive(ctx, shown.response.layer_id, shown.response.rect, p);
+    }
+}
+/// Lets a dialog that just opened spring up in the comic, or slide down into
+/// place on the console.
+fn arrive(ctx: &egui::Context, layer: egui::LayerId, r: Rect, p: Paint) {
+    /// Size the comic's dialog starts at.
+    const SMALL: f32 = 0.86;
+    /// Points the console's dialog slides, and the seconds it takes.
+    const DROP: f32 = 28.;
+    const SLIDE: f32 = 0.22;
+    let since = motion::appeared(ctx, egui::Id::new(("dialog", layer)));
+    let by = if p.comic() && motion::runs(ctx, since, motion::SETTLE) {
+        let scale = SMALL + (1. - SMALL) * motion::settle(since);
+        motion::scaled(r.center(), scale)
+    } else if !p.comic() && motion::runs(ctx, since, SLIDE) {
+        let left = 1. - motion::ease_out(since / SLIDE);
+        TSTransform::from_translation(vec2(0., -DROP * left))
+    } else {
+        TSTransform::IDENTITY
+    };
+    ctx.set_transform_layer(layer, by);
+}
+/// A captioned panel or module at `r`. Returns the room inside it.
+pub fn captioned(ui: &Ui, r: Rect, name: &str, p: Paint) -> Rect {
+    let g = ui.painter();
+    match p.look.style {
+        super::Style::Comic => {
+            let c = super::comic::Palette::new(p.look);
+            super::comic::panel(g, r, c.balloon, &c, |_| {});
+            super::comic::caption(g, r.min, name, r.width(), true, &c);
+            Rect::from_min_max(r.min + vec2(18., 46.), r.max - Vec2::splat(12.))
+        }
+        super::Style::Console => {
+            super::console::module(g, r, p);
+            super::console::screws(g, r, p);
+            let inner = r.shrink2(vec2(20., 14.));
+            super::console::heading(g, inner, ["", name, ""], None, p);
+            inner.with_min_y(inner.top() + 28.)
+        }
+    }
+}
+/// A button that stays down while it is on, for a row of an egui layout.
+pub fn toggle(on: bool, label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label.into()).selected(on)
+}
+/// One of a row of keys that chooses `value`.
+pub fn pick<T: PartialEq>(
+    ui: &mut Ui,
+    chosen: &mut T,
+    value: T,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let mut res = ui.add(toggle(*chosen == value, label));
+    if res.clicked() && *chosen != value {
+        *chosen = value;
+        res.mark_changed();
+    }
+    res
+}
+/// A choice that is on or off, with its name beside it: an inked box in the
+/// comic, a lever on the console.
+pub fn tick(ui: &mut Ui, p: Paint, on: &mut bool, name: impl Into<String>) -> egui::Response {
+    /// Room between the box or lever and its name.
+    const GAP: f32 = 10.;
+    let name = name.into();
+    let (size, font) = match p.look.style {
+        super::Style::Comic => (vec2(28., 28.), super::comic::hand(17.5)),
+        super::Style::Console => (vec2(18., 30.), egui::TextStyle::Body.resolve(ui.style())),
+    };
+    let room = ui.max_rect().width() - size.x - GAP - 4.;
+    let c = ui.visuals().text_color();
+    let words = ui.painter().layout(name.clone(), font, c, room.max(40.));
+    let whole = vec2(
+        size.x + GAP + words.size().x + 4.,
+        words.size().y.max(size.y) + 4.,
+    );
+    let (r, mut res) = ui.allocate_exact_size(whole, Sense::click());
+    if res.clicked() {
+        *on = !*on;
+        res.mark_changed();
+    }
+    let (kind, free) = (egui::WidgetType::Checkbox, ui.is_enabled());
+    res.widget_info(|| egui::WidgetInfo::selected(kind, free, *on, &name));
+    let spot = Rect::from_center_size(pos2(r.left() + size.x / 2. + 1., r.center().y), size);
+    let g = ui.painter();
+    match p.look.style {
+        super::Style::Comic => super::comic::tick_box(g, spot, *on, res.hovered(), p),
+        super::Style::Console => {
+            let up = ui.ctx().animate_bool_with_time(res.id, *on, 0.15);
+            super::console::lever(g, spot.center(), size.y, up, p);
+        }
+    }
+    let at = pos2(spot.right() + GAP, r.center().y - words.size().y / 2.);
+    g.galley(at, words, c);
+    if res.has_focus() {
+        g.rect_stroke(r.expand(2.), 3., (2., p.focus), StrokeKind::Outside);
+    }
+    res
+}
+/// A text field as wide as its place, with room for the edge the look draws
+/// around it.
+pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {
+    let room = egui::Margin::symmetric(4, 6);
+    egui::Frame::new()
+        .inner_margin(room)
+        .show(ui, |ui| ui.add(field.desired_width(ui.available_width())))
+        .inner
+}
+/// A menu that opens from a key, level with the keys beside it.
+pub fn dropdown<R>(
+    ui: &mut Ui,
+    menu: egui::ComboBox,
+    choices: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    // egui centres the menu's key by this height before it knows its own.
+    let least = ui.spacing().interact_size.y;
+    let words = ui.text_style_height(&egui::TextStyle::Button);
+    ui.spacing_mut().interact_size.y = words + 2. * ui.spacing().button_padding.y;
+    let shown = menu.show_ui(ui, |ui| {
+        ui.spacing_mut().interact_size.y = least;
+        choices(ui)
+    });
+    ui.spacing_mut().interact_size.y = least;
+    shown
+}
+/// Height of a row that holds a field, a tick box or a menu beside keys.
+const ROW: f32 = 34.;
+/// A row whose names, fields and keys all sit on one middle line.
+pub fn row<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    // egui centres an item in the height the row has when it is placed, so a
+    // row that grows later leaves its first items too high.
+    let least = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = ROW;
+    let shown = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = least;
+        contents(ui)
+    });
+    ui.spacing_mut().interact_size.y = least;
+    shown
+}
+/// A one-line field between keys in a row, level with them.
+pub fn row_field(ui: &mut Ui, width: f32, field: egui::TextEdit) -> egui::Response {
+    /// Height of the words in the row.
+    const WORDS: f32 = 20.;
+    /// Room at the ends for the edge the look draws around the field.
+    const EDGE: f32 = 4.;
+    let (r, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+    let inner = Rect::from_center_size(r.center(), vec2(width - 2. * EDGE, WORDS));
+    ui.put(inner, field.vertical_align(egui::Align::Center))
+}
+/// The main action of a page or dialog, for a row of an egui layout.
+pub fn main_key(p: Paint, label: &str) -> egui::Button<'static> {
+    egui::Button::new(title(label, 14.).color(p.on_accent()))
+        .min_size(vec2(116., 34.))
+        .fill(p.accent())
+}
+/// What a button drawn by `action` and its kin is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Plain,
+    /// The main action on the page.
+    Main,
+    /// Switched on, and stays down.
+    On,
+}
 pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) -> bool {
+    let purpose = if primary { Use::Main } else { Use::Plain };
+    button(ui, r, name, sym, p, purpose)
+}
+pub fn button(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, purpose: Use) -> bool {
     let res = hit(
         ui,
         r,
         name,
         (name, r.left().round() as i32, r.top().round() as i32),
     );
-    let (fill, c) = if primary {
-        (
-            if res.hovered() {
-                rgb(0x9172ff)
-            } else {
-                p.brand()
-            },
-            C::WHITE,
-        )
+    let press = match (purpose, res.is_pointer_button_down_on(), res.hovered()) {
+        (Use::Main, true, _) => Press::MainDown,
+        (Use::Main, _, true) => Press::MainHover,
+        (Use::Main, ..) => Press::Main,
+        (Use::On, ..) => Press::Chosen,
+        (_, true, _) => Press::Down,
+        (_, _, true) => Press::Hover,
+        _ => Press::Up,
+    };
+    // The comic's lettering sits low on its line, the console's capitals high.
+    let lift = if p.comic() { -1. } else { 0.5 };
+    let c = if purpose == Use::Main {
+        p.on_accent()
     } else {
-        (if res.hovered() { p.line } else { p.layer() }, p.ink)
+        p.ink
     };
     let g = ui.painter();
-    g.rect(
-        r,
-        9.,
-        fill,
-        (1., if primary { alpha(C::WHITE, 42) } else { p.line }),
-        StrokeKind::Inside,
-    );
+    key(g, r, press, p);
     let icon_only = r.width() < 51.;
     if !sym.is_empty() {
         icon(
@@ -618,7 +1048,7 @@ pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) 
         center(
             g,
             r.center().x + if sym.is_empty() { 0. } else { 10. },
-            r.center().y - 1.,
+            r.center().y + lift,
             name,
             bold(14.),
             c,
@@ -631,6 +1061,10 @@ pub fn action(ui: &Ui, r: Rect, name: &str, sym: &str, p: Paint, primary: bool) 
     }
 }
 pub fn glow(g: &Painter, at: Pos2, r: f32, c: C, opacity: u8) {
+    g.add(halo(at, r, c, opacity));
+}
+/// Light that fades out over `r` from its middle.
+pub fn halo(at: Pos2, r: f32, c: C, opacity: u8) -> Shape {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(at, alpha(c, opacity));
     for i in 0..=48 {
@@ -640,7 +1074,7 @@ pub fn glow(g: &Painter, at: Pos2, r: f32, c: C, opacity: u8) {
             mesh.add_triangle(0, i, i + 1)
         }
     }
-    g.add(mesh);
+    mesh.into()
 }
 pub fn portrait(g: &Painter, tex: Option<Tiles>, at: Pos2, size: f32, who: usize) {
     if let Some(t) = tex
@@ -650,12 +1084,22 @@ pub fn portrait(g: &Painter, tex: Option<Tiles>, at: Pos2, size: f32, who: usize
     }
 }
 pub fn duration(ms: u64) -> String {
-    if ms >= 60000 {
+    if ms >= 3_600_000 {
+        format!("{}h {:02}m", ms / 3_600_000, ms / 60000 % 60)
+    } else if ms >= 60000 {
         format!("{}m {:02}s", ms / 60000, ms / 1000 % 60)
     } else if ms >= 1000 {
         format!("{:.1}s", ms as f32 / 1000.)
     } else {
         format!("{ms} ms")
+    }
+}
+/// An amount of data in the unit people read it in.
+pub fn amount(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} bytes"),
+        1000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }
 #[cfg(test)]
@@ -668,7 +1112,9 @@ mod palette_tests {
         let crew = super::super::crew::Crew::default();
         let tile = Tiles {
             texture: egui::TextureId::Managed(19),
+            half: None,
             looks: super::super::crew::DEFAULTS,
+            clock: None,
             full: false,
         };
         let regular = crew.look("codex");

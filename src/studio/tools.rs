@@ -297,23 +297,41 @@ pub(crate) fn saved_plugin(args: &V, folder: &Path) -> Result<V> {
 
 fn plugin_action(saved: &[Preset], args: &V, folder: &Path) -> Result<V> {
     // Launch arguments may contain secrets. Only the saved preset id crosses the room.
-    let id = |p: &Preset| crate::providers::digest(&json!([p.path,p.flags,p.hash]).to_string());
+    let id = |p: &Preset| crate::providers::digest(&json!([p.path, p.flags, p.hash]).to_string());
     let action = field(args, "action");
     if action == "list" {
-        let servers: Vec<_> = saved.iter().map(|p| {
-            let name = Path::new(&p.path).file_stem().and_then(|s| s.to_str()).unwrap_or(&p.path);
-            json!({"id":id(p),"name":name})
-        }).collect();
+        let servers: Vec<_> = saved
+            .iter()
+            .map(|p| {
+                let name = Path::new(&p.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&p.path);
+                json!({"id":id(p),"name":name})
+            })
+            .collect();
         return Ok(json!({"servers":servers}));
     }
-    let p = saved.iter().find(|p| id(p) == field(args, "server"))
+    let p = saved
+        .iter()
+        .find(|p| id(p) == field(args, "server"))
         .context("Plugin changed or removed. List saved plugins again.")?;
     let (name, input) = match action {
         "tools" => ("", V::Bool(true)),
-        "call" if !field(args, "tool").is_empty() => (field(args, "tool"), args["arguments"].clone()),
+        "call" if !field(args, "tool").is_empty() => {
+            (field(args, "tool"), args["arguments"].clone())
+        }
         _ => anyhow::bail!("Choose tools or provide a tool name to call"),
     };
-    verified_call(Path::new(&p.path), &p.flags, name, input, &AtomicBool::new(false), &p.hash, folder)
+    verified_call(
+        Path::new(&p.path),
+        &p.flags,
+        name,
+        input,
+        &AtomicBool::new(false),
+        &p.hash,
+        folder,
+    )
 }
 
 fn server_path(path: &Path, folder: &Path) -> Result<PathBuf> {
@@ -526,14 +544,14 @@ impl Studio {
                                     .and_then(|v| v.to_str())
                                     .unwrap_or("plugin");
                                 if ui
-                                    .small_button(format!("Load {name}"))
+                                    .button(format!("Load {name}"))
                                     .on_hover_text(format!("{}\n{}\n{}", s.path, s.flags, s.hash))
                                     .clicked()
                                 {
                                     choice = Some(s.clone());
                                 }
                                 if ui
-                                    .small_button("Forget")
+                                    .button("Forget")
                                     .on_hover_text("Remove this saved launch only")
                                     .clicked()
                                 {
@@ -557,10 +575,9 @@ impl Studio {
                     t.flags = s.flags.clone();
                     changed = true;
                 }
-                ui.horizontal_wrapped(|ui| {
+                design::row(ui, |ui| {
                     let cap = ui.strong("Executable");
-                    changed |= ui
-                        .add(TextEdit::singleline(&mut t.path).desired_width(390.))
+                    changed |= design::row_field(ui, 390., TextEdit::singleline(&mut t.path))
                         .labelled_by(cap.id)
                         .changed();
                     if ui.button("Choose").clicked()
@@ -604,7 +621,7 @@ impl Studio {
                             t.expected.get(..12).unwrap_or_default()
                         ))
                         .on_hover_text(&t.expected);
-                        if ui.small_button("Review as new").clicked() {
+                        if ui.button("Review as new").clicked() {
                             t.expected.clear();
                         }
                     });
@@ -660,7 +677,7 @@ impl Studio {
                         if n==PER_PAGE {more=true;break}
                         let name = field(item, "name");
                         if ui
-                            .selectable_label(name == t.selected, name)
+                            .add(design::toggle(name == t.selected, name))
                             .on_hover_ui(|ui|{ui.label(field(item,"description"));})
                             .clicked()
                         {
@@ -885,13 +902,30 @@ mod tests {
         let query = |v| crate::protocol::arguments("room_plugin", v);
         let list_saved = plugin_action(&plugins, &query(json!({}))?, folder)?;
         let server = &list_saved["servers"][0]["id"];
-        ensure!(server.is_string() && list_saved["servers"][0].get("flags").is_none() && list_saved["servers"][0].get("path").is_none());
-        let inventory = plugin_action(&plugins, &query(json!({"action":"tools","server":server}))?, folder)?;
-        ensure!(items(&inventory, "tools").iter().any(|v| v["name"] == "info"));
-        let args = query(json!({"action":"call","server":server,"tool":"info","arguments":{"path":"Cargo.toml"}}))?;
+        ensure!(
+            server.is_string()
+                && list_saved["servers"][0].get("flags").is_none()
+                && list_saved["servers"][0].get("path").is_none()
+        );
+        let inventory = plugin_action(
+            &plugins,
+            &query(json!({"action":"tools","server":server}))?,
+            folder,
+        )?;
+        ensure!(
+            items(&inventory, "tools")
+                .iter()
+                .any(|v| v["name"] == "info")
+        );
+        let args = query(
+            json!({"action":"call","server":server,"tool":"info","arguments":{"path":"Cargo.toml"}}),
+        )?;
         let answer = plugin_action(&plugins, &args, folder)?;
-        ensure!(answer["isError"] == false &&
-            field(&answer["content"][0], "text").contains(&folder.join("Cargo.toml").metadata()?.len().to_string()));
+        ensure!(
+            answer["isError"] == false
+                && field(&answer["content"][0], "text")
+                    .contains(&folder.join("Cargo.toml").metadata()?.len().to_string())
+        );
         ensure!(saved(&db, Some((&entry, true)))?.is_empty());
         assert!(plugin_action(&saved(&db, None)?, &args, folder).is_err());
         ensure!(

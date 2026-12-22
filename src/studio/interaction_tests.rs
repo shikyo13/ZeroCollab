@@ -127,7 +127,7 @@ fn home_and_project_settings_open_from_the_sidebar() {
     assert!(app.page == Page::Overview);
     click_at(&ctx, &mut app, settings.center(), &mut time);
     assert!(app.page == Page::Rooms);
-    assert_eq!(app.admin.tab, 0);
+    assert_eq!(app.admin.tab, rooms::Tab::General as u8);
 }
 
 #[test]

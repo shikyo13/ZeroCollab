@@ -1979,17 +1979,15 @@ impl Desktop {
             }
             "wardrobe" | "restyle" | "savedlook" => {
                 self.click("Crew")?;
-                self.find("Cobalt", None)?;
-                if phase != "savedlook" {
-                    self.click(if phase == "wardrobe" {
-                        "Cobalt"
-                    } else {
-                        "Reset"
-                    })?;
-                    self.click("Apply style")?;
-                    self.find("Style saved", None)?;
+                self.click("Customize codex")?;
+                if phase == "restyle" {
+                    self.click("Original for codex")?;
+                    self.find("Original for codex, chosen", None)?;
                 } else {
-                    self.find("Current finish Cobalt", None)?;
+                    if phase == "wardrobe" {
+                        self.click("Cobalt for codex")?;
+                    }
+                    self.find("Cobalt for codex, chosen", None)?;
                 }
             }
             "overview" => {

@@ -27,7 +27,7 @@ impl Studio {
                 ui.add_space(12.);
                 if turns.is_empty() {
                     if !self.team.is_null() {
-                        Frame::new().fill(p.surface()).stroke((1.,p.line)).corner_radius(14.).inner_margin(18).show(ui,|ui|{
+                        super::design::boxed(p, 18).show(ui,|ui|{
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui|{
                                 ui.spinner();
@@ -165,11 +165,7 @@ impl Studio {
                     let kind = field(event, "kind");
                     let key = field(event, "task");
                     ui.push_id(event["id"].as_i64(), |ui| {
-                        Frame::new()
-                            .fill(p.surface())
-                            .stroke((1., p.line))
-                            .corner_radius(12.)
-                            .inner_margin(14)
+                        super::design::boxed(p, 14)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {

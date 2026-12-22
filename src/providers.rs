@@ -22,6 +22,15 @@ pub fn model(who: &str) -> Result<&'static str> {
         _ => bail!("Unknown team member"),
     })
 }
+/// Effort levels each provider's CLI takes, lowest first. A profile may still
+/// name another one.
+pub fn efforts(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "codex" | "opus" => &["low", "medium", "high", "xhigh", "max"],
+        "gemini" => &["low", "medium", "high", "xhigh"],
+        _ => &[],
+    }
+}
 
 pub fn field<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("Missing {k}"))

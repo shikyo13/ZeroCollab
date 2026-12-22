@@ -1,5 +1,5 @@
-use super::{design::*, *};
-use egui::{FontId, pos2, vec2};
+use super::*;
+use egui::vec2;
 impl Studio {
     pub(super) fn open_task(&mut self, key: &str, tab: usize) {
         self.select(key);
@@ -15,360 +15,324 @@ impl Studio {
             self.creating = true;
         }
     }
-    pub(super) fn navigation(&mut self, ctx: &egui::Context, p: Paint, status: &str, paused: bool) {
-        let rect_screen = ctx.content_rect();
-        let compact = rect_screen.width() < 760. || rect_screen.height() < 550.;
-        let width = if compact { 48. } else { 76. };
+    /// Pages in the order they are listed.
+    pub(super) fn destinations(&self) -> Vec<(Page, &'static str)> {
         let native = self.native;
-        let roster = self.runtime["agents"]
-            .as_object()
-            .map(|m| m.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let working = items(&self.runtime, "runs").len();
-        let linked = self.runtime["link"]["connected"] == true;
-        let first = items(&self.runtime, "approvals")
+        let mut entries = vec![
+            (Page::Board, "Board"),
+            (Page::Chat, if self.hosted { "Chat" } else { "Journal" }),
+            (Page::Live, "Live"),
+        ];
+        if native {
+            entries.insert(0, (Page::Overview, "Home"));
+            entries.push((Page::Files, "Files"));
+        }
+        entries.push((Page::Crew, if native { "Team" } else { "Crew" }));
+        if native {
+            entries.push((Page::Rooms, "History"));
+        }
+        entries.push((Page::Rooms, if native { "Settings" } else { "Rooms" }));
+        entries
+    }
+    /// History and Settings are both sections of the project page.
+    pub(super) fn showing(&self, page: Page, name: &str) -> bool {
+        self.page == page
+            && (!self.native
+                || page != Page::Rooms
+                || (name == "History") == rooms::Tab::PAST.iter().any(|t| *t as u8 == self.admin.tab))
+    }
+    pub(super) fn go(&mut self, page: Page, name: &str) {
+        self.page = page;
+        self.replay = None;
+        self.turn = None;
+        if page == Page::Rooms && self.hosted {
+            let first = if name == "History" {
+                rooms::Tab::Timeline
+            } else if self.native {
+                rooms::Tab::General
+            } else {
+                rooms::Tab::Manager
+            };
+            self.admin.tab = first as u8;
+            self.send(json!({"action":"management"}));
+        }
+        // Turns taken by each agent.
+        if page == Page::Crew && self.hosted {
+            self.send(json!({"action":"management"}));
+        }
+        if page == Page::Board && !self.selected.is_empty() {
+            self.select("");
+        }
+    }
+    pub(super) fn first_review(&self) -> Option<String> {
+        items(&self.runtime, "approvals")
             .iter()
             .find_map(V::as_str)
-            .map(str::to_owned);
-        egui::SidePanel::left("workspace_nav")
-            .exact_width(width)
-            .resizable(false)
-            .frame(Frame::new().fill(p.rail))
-            .show(ctx, |ui| {
-                let r = ui.max_rect();
-                let g = ui.painter().clone();
-                let x = r.left();
-                let top = r.top();
-                let w = r.width();
-                line(&g, r.right_top(), r.right_bottom(), p.line, 1.);
-                let anchor = pos2(r.center().x - 16., top + 14.);
-                let z = |pos: &[(f32, f32)], c: C| {
-                    g.add(egui::Shape::convex_polygon(
-                        pos.iter().map(|&(x, y)| anchor + vec2(x, y)).collect(),
-                        c,
-                        egui::Stroke::NONE,
-                    ));
-                };
-                z(&[(1., 2.), (31., 2.), (24., 9.), (0., 9.)], p.accent());
-                z(&[(21., 5.), (31., 2.), (9., 27.), (0., 29.)], rgb(0x9475fe));
-                z(&[(7., 22.), (32., 22.), (30., 29.), (0., 29.)], p.focus);
-                let overview = hit(ui, rect(x + 4., top + 4., w - 8., 47.), "Overview", "brand");
-                if overview
-                    .on_hover_text(if native { "Home" } else { "Overview" })
-                    .clicked()
-                {
-                    self.page = Page::Overview;
+            .map(str::to_owned)
+    }
+    pub(super) fn review_count(&self) -> usize {
+        items(&self.runtime, "approvals").len()
+    }
+    /// The sidebar or header around every page.
+    pub(super) fn navigation(&mut self, ctx: &egui::Context, p: Paint, status: &str, paused: bool) {
+        let screen = ctx.content_rect();
+        let size = if screen.width() < COMPACT_WIDTH || screen.height() < COMPACT_HEIGHT {
+            Room::Compact
+        } else if screen.width() < WIDE_WIDTH {
+            Room::Medium
+        } else {
+            Room::Wide
+        };
+        match self.appearance.style {
+            Style::Comic => self.comic_shell(ctx, p, status, paused, size),
+            Style::Console => self.console_shell(ctx, p, status, paused, size),
+        }
+    }
+    pub(super) fn project_name(&self) -> String {
+        let name = field(&self.settings, "project_name");
+        if name.is_empty() { "ZeroCollab" } else { name }.to_owned()
+    }
+    /// Switches project, and holds the commands for the whole app.
+    /// `button` makes the control that opens it from its words.
+    pub(super) fn project_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        limit: usize,
+        button: impl FnOnce(String) -> Button<'static>,
+    ) {
+        let project = self.project_name();
+        if !self.native {
+            ui.add(button(project).sense(egui::Sense::hover()));
+            return;
+        }
+        let short = if project.chars().count() > limit {
+            project.chars().take(limit).collect::<String>() + "…"
+        } else {
+            project
+        };
+        let mut switch = None;
+        let words = button(format!("{short}  ⏷"));
+        egui::containers::menu::MenuButton::from_button(words).ui(ui, |ui| {
+            for item in items(&self.admin.value, "projects") {
+                if item["archived"] == true {
+                    continue;
                 }
-                let mut entries = vec![
-                    (Page::Board, "Board"),
-                    (Page::Chat, if self.hosted { "Chat" } else { "Journal" }),
-                    (Page::Live, "Live"),
-                ];
-                if native {
-                    entries.insert(0, (Page::Overview, "Home"));
-                    entries.push((Page::Files, "Files"));
-                }
-                entries.push((Page::Crew, if native { "Team" } else { "Crew" }));
-                if native {
-                    entries.push((Page::Rooms, "History"));
-                }
-                entries.push((Page::Rooms, if native { "Settings" } else { "Rooms" }));
-                let h = ((r.height() - if compact { 98. } else { 145. }) / entries.len() as f32)
-                    .clamp(31., if compact { 44. } else { 65. });
-                for (idx, (page, name)) in entries.into_iter().enumerate() {
-                    let row = rect(x + 5., top + 56. + idx as f32 * h, w - 10., h - 3.);
-                    let sym = if name == "Settings" {
-                        "Project settings"
-                    } else {
-                        name
-                    };
-                    let response = hit(ui, row, name, ("nav", name)).on_hover_text(name);
-                    let selected = self.page == page
-                        && (!native
-                            || page != Page::Rooms
-                            || (name == "History") == matches!(self.admin.tab, 6..=10));
-                    let c = if selected {
-                        p.focus
-                    } else if response.hovered() {
-                        p.ink
-                    } else {
-                        p.quiet
-                    };
-                    if selected || response.hovered() {
-                        g.rect_filled(
-                            row,
-                            9.,
-                            if selected {
-                                alpha(p.focus, 23)
-                            } else {
-                                p.layer()
-                            },
-                        );
+                let active = item["id"] == self.board.project;
+                if ui.selectable_label(active, field(item, "name")).clicked() {
+                    if !active {
+                        switch = Some(item["id"].clone());
                     }
-                    let labels = !compact && h > 46.;
-                    let at = row.center() - vec2(0., if labels { 9. } else { 0. });
-                    icon(&g, at, sym, c, 19.);
-                    if labels {
-                        center(
-                            &g,
-                            at.x,
-                            row.bottom() - 13.,
-                            name,
-                            FontId::proportional(12.),
-                            c,
-                        );
-                    }
-                    if name == "Live" && working > 0 {
-                        g.circle_filled(at + vec2(12., -10.), 3., p.focus);
-                    }
-                    if response.clicked() {
-                        self.page = page;
-                        self.replay = None;
-                        self.turn = None;
-                        if page == Page::Rooms && self.hosted {
-                            self.admin.tab = if name == "History" { 10 } else { 0 };
-                            self.send(json!({"action":"management"}));
-                        }
-                        if page == Page::Board && !self.selected.is_empty() {
-                            self.select("");
-                        }
-                    }
+                    ui.close();
                 }
-                let mode = if self.light { "Dark" } else { "Light" };
-                if action(
-                    ui,
-                    rect(x + w / 2. - 16., r.bottom() - 40., 32., 30.),
-                    mode,
-                    mode,
-                    p,
-                    false,
-                ) {
-                    self.light = !self.light;
-                }
-                if !compact
-                    && action(
-                        ui,
-                        rect(x + w / 2. - 16., r.bottom() - 78., 32., 30.),
-                        if self.reduced {
-                            "Enable motion"
-                        } else {
-                            "Reduce motion"
-                        },
-                        "Motion",
-                        p,
-                        !self.reduced,
-                    )
-                {
-                    self.reduced = !self.reduced;
-                }
+            }
+            ui.separator();
+            if ui.button("Manage projects").clicked() {
+                self.admin.tab = 5;
+                self.page = Page::Rooms;
+                ui.close();
+            }
+            if ui.button("Overview").clicked() {
+                self.page = Page::Overview;
+                ui.close();
+            }
+            ui.separator();
+            let busy = self.keep_running();
+            if busy && ui.button("Keep running in background").clicked() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                ui.close();
+            }
+            let label = if busy {
+                "Quit and interrupt work"
+            } else {
+                "Quit ZeroCollab"
+            };
+            if ui.button(label).clicked() {
+                self.quitting = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                ui.close();
+            }
+        });
+        if let Some(id) = switch {
+            if self.dirty() {
+                self.admin.tab = 5;
+                self.page = Page::Rooms;
+            } else {
+                self.control("project_switch", "", json!({"id":id}));
+            }
+        }
+    }
+    fn linked(&self) -> bool {
+        self.runtime["link"]["connected"] == true
+    }
+    /// The caption of the control that pauses, resumes or starts the team,
+    /// whether the team is running, and whether the control can be used.
+    pub(super) fn run_state(&self, paused: bool) -> (&'static str, bool, bool) {
+        let running = !paused && (!self.native || self.linked());
+        let caption = if running {
+            "Pause"
+        } else if items(&self.runtime, "jobs")
+            .iter()
+            .any(|j| j["state"] == "interrupted")
+        {
+            "Resume"
+        } else {
+            "Run team"
+        };
+        let can = self.connected && !self.preview && (running || self.available());
+        (caption, running, can)
+    }
+    pub(super) fn toggle_run(&mut self) {
+        let paused = if self.hosted {
+            self.runtime["paused"] == true
+        } else {
+            self.board.paused
+        };
+        let (_, running, can) = self.run_state(paused);
+        if !can {
+            return;
+        }
+        if running {
+            self.send(json!({"action":"pause","rev":self.board.revision}));
+        } else if self.native {
+            self.control("run", "", json!({}));
+        } else {
+            self.change(json!({"action":"resume"}));
+        }
+    }
+    /// The button that pauses, resumes or starts the team.
+    pub(super) fn run_button(&mut self, ui: &mut egui::Ui, p: Paint, paused: bool) {
+        let (caption, running, can) = self.run_state(paused);
+        let button = if running {
+            Button::new(caption)
+        } else {
+            Button::new(T::new(caption).color(p.on_accent())).fill(p.accent())
+        };
+        if ui.add_enabled(can, button).clicked() {
+            self.toggle_run();
+        }
+    }
+    /// What the team is doing, in a word or two.
+    pub(super) fn team_state(&self, status: &str, paused: bool) -> String {
+        let (working, queued) = self.workload();
+        if self.pending {
+            "Saving".into()
+        } else if !self.connected || self.loading {
+            status.into()
+        } else if working > 0 {
+            format!("{working} active")
+        } else if queued > 0 {
+            format!("{queued} queued")
+        } else if paused {
+            "Paused".into()
+        } else if self.linked() {
+            "Ready".into()
+        } else {
+            "Idle".into()
+        }
+    }
+    pub(super) fn open_queue(&mut self) {
+        self.page = Page::Rooms;
+        self.admin.tab = 4;
+    }
+    /// Agent faces that open their Team page.
+    pub(super) fn roster_faces(&mut self, ui: &mut egui::Ui, p: Paint, limit: usize) {
+        let roster: Vec<String> = self.runtime["agents"]
+            .as_object()
+            .map(|m| m.keys().take(limit).cloned().collect())
+            .unwrap_or_default();
+        for key in roster.iter().rev() {
+            let (r, res) = ui.allocate_exact_size(vec2(28., 32.), egui::Sense::click());
+            let agent = &self.runtime["agents"][key];
+            let look = self.crew.look(key);
+            if agent["state"] == "working" {
+                ui.painter()
+                    .circle_stroke(r.center(), 15., (2., look.hue(p.light)));
+            }
+            look.draw(ui.painter(), p.face, r.center(), 28.);
+            let m = &agent["controls"]["selected"];
+            if res
+                .on_hover_text(format!(
+                    "@{key}  ·  {}  {}\n{}   {}",
+                    field(m, "model"),
+                    field(m, "effort"),
+                    field(agent, "state"),
+                    field(agent, "detail")
+                ))
+                .clicked()
+            {
+                self.open_team(key);
+            }
+        }
+    }
+    /// Buttons for the other look, light or dark, and motion. `words` spells
+    /// The keys for the look, light or dark, and motion. `key` draws one from
+    /// its place, name, symbol and whether it is on, and answers whether it
+    /// was pressed.
+    pub(super) fn look_keys(&mut self, mut key: impl FnMut(usize, &str, &str, bool) -> bool) {
+        let look = self.appearance;
+        let other = look.style.other();
+        if key(0, &format!("{} look", other.name()), "Look", false) {
+            self.set_appearance(Appearance {
+                style: other,
+                ..look
             });
-        egui::TopBottomPanel::top("project-head")
-            .frame(
-                Frame::new()
-                    .fill(p.base)
-                    .inner_margin(Margin::symmetric(if compact { 9 } else { 18 }, 9)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 30.;
-                ui.horizontal(|ui| {
-                    let project = field(&self.settings, "project_name");
-                    let project = if project.is_empty() {
-                        "ZeroCollab"
-                    } else {
-                        project
-                    }
-                    .to_owned();
-                    let mut switch = None;
-                    if native {
-                        let galley =
-                            ui.painter()
-                                .layout_job(egui::text::LayoutJob::simple_singleline(
-                                    project.clone(),
-                                    bold(if compact { 15. } else { 18. }),
-                                    p.ink,
-                                ));
-                        let label = if galley.size().x > ui.available_width() * 0.34 {
-                            format!(
-                                "{}…",
-                                project
-                                    .chars()
-                                    .take(if compact { 12 } else { 26 })
-                                    .collect::<String>()
-                            )
-                        } else {
-                            project.clone()
-                        };
-                        ui.menu_button(
-                            title(format!("{label}  ˅"), if compact { 15. } else { 18. }),
-                            |ui| {
-                                for item in items(&self.admin.value, "projects") {
-                                    if item["archived"] == true {
-                                        continue;
-                                    }
-                                    let active = item["id"] == self.board.project;
-                                    if ui.selectable_label(active, field(item, "name")).clicked() {
-                                        if !active {
-                                            switch = Some(item["id"].clone());
-                                        }
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("Manage projects").clicked() {
-                                    self.admin.tab = 5;
-                                    self.page = Page::Rooms;
-                                    ui.close();
-                                }
-                                if ui.button("Overview").clicked() {
-                                    self.page = Page::Overview;
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if self.keep_running()
-                                    && ui.button("Keep running in background").clicked()
-                                {
-                                    ui.ctx()
-                                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                                    ui.close();
-                                }
-                                let label = if self.keep_running() {
-                                    "Quit and interrupt work"
-                                } else {
-                                    "Quit ZeroCollab"
-                                };
-                                if ui.button(label).clicked() {
-                                    self.quitting = true;
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                                    ui.close();
-                                }
-                            },
-                        );
-                        if let Some(id) = switch {
-                            if self.dirty() {
-                                self.admin.tab = 5;
-                                self.page = Page::Rooms;
-                            } else {
-                                self.control("project_switch", "", json!({"id":id}));
-                            }
-                        }
-                    } else {
-                        ui.label(title(project, 17.));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let running = if native { !paused && linked } else { !paused };
-                        let caption = if running {
-                            "Pause"
-                        } else if items(&self.runtime, "jobs")
-                            .iter()
-                            .any(|j| j["state"] == "interrupted")
-                        {
-                            "Resume"
-                        } else {
-                            "Run team"
-                        };
-                        let can = self.connected && !self.preview && (running || self.available());
-                        if ui
-                            .add_enabled(
-                                can,
-                                Button::new(T::new(caption).strong().color(if running {
-                                    p.ink
-                                } else {
-                                    p.focus
-                                })),
-                            )
-                            .clicked()
-                        {
-                            if running {
-                                self.send(json!({"action":"pause","rev":self.board.revision}));
-                            } else if native {
-                                self.control("run", "", json!({}));
-                            } else {
-                                self.change(json!({"action":"resume"}));
-                            }
-                        }
-                        if native {
-                            let q = items(&self.runtime, "jobs")
-                                .iter()
-                                .filter(|j| j["state"] == "queued")
-                                .count();
-                            let msg = if self.pending {
-                                "Saving".into()
-                            } else if !self.connected || self.loading {
-                                status.into()
-                            } else if working > 0 {
-                                format!("{working} active")
-                            } else if q > 0 {
-                                format!("{q} queued")
-                            } else if paused {
-                                "Paused".into()
-                            } else if linked {
-                                "Ready".into()
-                            } else {
-                                "Idle".into()
-                            };
-                            let queue = if compact {
-                                msg
-                            } else {
-                                format!("Queue  ·  {msg}")
-                            };
-                            if ui
-                                .selectable_label(false, T::new(queue).color(p.quiet))
-                                .on_hover_text("Work queue")
-                                .clicked()
-                            {
-                                self.page = Page::Rooms;
-                                self.admin.tab = 4;
-                            }
-                            if !compact
-                                && let Some(id) = first
-                                && ui
-                                    .button(format!(
-                                        "Review  {}",
-                                        items(&self.runtime, "approvals").len()
-                                    ))
-                                    .clicked()
-                            {
-                                self.open_task(&id, 4);
-                            }
-                            if !compact && ui.available_width() > 300. {
-                                for key in roster.iter().take(5).rev() {
-                                    let (r, res) = ui
-                                        .allocate_exact_size(vec2(26., 30.), egui::Sense::click());
-                                    let look = self.crew.look(key);
-                                    let active = self.runtime["agents"][key]["state"] == "working";
-                                    if active {
-                                        ui.painter().circle_stroke(
-                                            r.center(),
-                                            14.,
-                                            (1.6, look.hue(p.light)),
-                                        );
-                                    }
-                                    look.draw(ui.painter(), p.face, r.center(), 26.);
-                                    let m = &self.runtime["agents"][key]["controls"]["selected"];
-                                    if res
-                                        .on_hover_text(format!(
-                                            "@{key}  ·  {}  {}\n{}   {}",
-                                            field(m, "model"),
-                                            field(m, "effort"),
-                                            field(&self.runtime["agents"][key], "state"),
-                                            field(&self.runtime["agents"][key], "detail")
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.crew.selected = key.clone();
-                                        self.page = Page::Crew;
-                                    }
-                                }
-                            }
-                        }
-                        if !compact
-                            && ui.available_width() > 120.
-                            && ui.button("Search   Ctrl K").clicked()
-                        {
-                            self.finder.start();
-                        }
-                    });
-                });
+        }
+        let mode = if look.light { "Dark" } else { "Light" };
+        if key(1, mode, mode, false) {
+            self.set_appearance(Appearance {
+                light: !look.light,
+                ..look
             });
+        }
+        let motion = if self.reduced {
+            "Enable motion"
+        } else {
+            "Reduce motion"
+        };
+        if key(2, motion, "Motion", !self.reduced) {
+            self.set_motion(self.reduced);
+        }
+    }
+}
+
+/// Window sizes at which the frame gives up its labels, then its wide form.
+const COMPACT_WIDTH: f32 = 760.;
+const COMPACT_HEIGHT: f32 = 550.;
+const WIDE_WIDTH: f32 = 1180.;
+/// How much space there is for the frame around a page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    Compact,
+    Medium,
+    Wide,
+}
+
+/// The slanted Z, `size` points wide, centred on `at` and turned by `tilt`.
+pub(super) fn brand_mark(
+    g: &egui::Painter,
+    at: egui::Pos2,
+    size: f32,
+    colours: [C; 3],
+    edge: egui::Stroke,
+    tilt: f32,
+) {
+    /// The middle of the strokes' own 32 by 31 box.
+    const MIDDLE: Vec2 = vec2(16., 15.5);
+    let strokes: [&[(f32, f32)]; 3] = [
+        &[(1., 2.), (31., 2.), (24., 9.), (0., 9.)],
+        &[(21., 5.), (31., 2.), (9., 27.), (0., 29.)],
+        &[(7., 22.), (32., 22.), (30., 29.), (0., 29.)],
+    ];
+    let turn = egui::emath::Rot2::from_angle(tilt);
+    for (points, c) in strokes.into_iter().zip(colours) {
+        g.add(egui::Shape::convex_polygon(
+            points
+                .iter()
+                .map(|&(x, y)| at + turn * ((vec2(x, y) - MIDDLE) * (size / 32.)))
+                .collect(),
+            c,
+            edge,
+        ));
     }
 }

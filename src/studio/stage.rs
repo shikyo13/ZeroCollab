@@ -1,6 +1,86 @@
-use super::*;
-use egui::{Align2, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
-use std::time::Duration;
+//! The Live stage: who is working on what, and what passes between them.
+//! Each look draws these facts and answers with the control that was used.
+use super::{
+    crew::Look,
+    dashboard::sentence,
+    home::{Art, FRAME, TICK},
+    pace::Pace,
+    poses::Pose,
+    story::{Event, plain, pose},
+    *,
+};
+use egui::{
+    FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, pos2, vec2,
+};
+
+/// How long the newest handoff takes to cross the stage, seconds.
+const FLIGHT: f64 = 1.15;
+/// Where a still picture shows a handoff on its way.
+const HALFWAY: f32 = 0.44;
+/// Most handoffs drawn.
+const EXCHANGES: usize = 12;
+/// Characters of a finished answer, and of one being written.
+const ANSWER: usize = 350;
+const DRAFT: usize = 250;
+
+/// One agent on the stage.
+pub struct Seat {
+    pub id: String,
+    pub look: Look,
+    pub state: String,
+    /// The task, or the model when there is none.
+    pub title: String,
+    pub says: String,
+    pub running: bool,
+    pub sealed: bool,
+    /// Working without words to show yet.
+    pub silent: bool,
+    pub task: Option<String>,
+    /// What a press on the agent does.
+    pub target: String,
+    pub pose: Pose,
+    pub pace: Option<Pace>,
+    pub picture: Option<TextureHandle>,
+}
+impl Seat {
+    pub fn name(&self) -> String {
+        sentence(&self.id)
+    }
+    /// Nothing under way and nothing to say.
+    pub fn resting(&self) -> bool {
+        !self.running && matches!(self.state.as_str(), "idle" | "ready" | "available")
+    }
+}
+/// Work passed from one agent to another.
+pub struct Exchange {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub title: String,
+    pub text: String,
+    pub task: Option<String>,
+    /// Seconds since 1970, when the room recorded it.
+    pub time: f64,
+}
+pub struct Show<'a> {
+    pub seats: Vec<Seat>,
+    /// Newest first.
+    pub exchanges: Vec<Exchange>,
+    /// How far the newest exchange has travelled, from 0 to 1.
+    pub flight: f32,
+    pub events: Vec<&'a Event>,
+    pub board: &'a Board,
+    pub crew: &'a crew::Crew,
+    pub art: Art<'a>,
+}
+pub enum Act {
+    Open(String),
+    Follow(String),
+    /// Read everything an agent said.
+    Read(String),
+    Enlarge(TextureHandle),
+}
+
 fn color(k: &str, p: Paint, crew: &crew::Crew) -> C {
     crew.look(k).hue(p.light)
 }
@@ -16,7 +96,7 @@ fn labels(g: &Painter, at: Pos2, width: f32, s: &str, font: f32, c: C, rows: usi
     let text = g.layout_job(job);
     g.galley(at, text, c);
 }
-fn tail(s: &str, n: usize) -> &str {
+pub fn tail(s: &str, n: usize) -> &str {
     if s.len() <= n {
         return s;
     }
@@ -28,41 +108,6 @@ fn tail(s: &str, n: usize) -> &str {
     }
     rest.split_once(char::is_whitespace)
         .map_or(rest, |(_, recent)| recent.trim_start())
-}
-fn arc(g: &Painter, a: Pos2, b: Pos2, depth: f32, c: C, phase: f32) {
-    let curve = |t: f32| a.lerp(b, t) + vec2(0., 4. * depth * t * (1. - t));
-    let first = curve(0.);
-    let last = curve(1.);
-    if first.distance(last) < 10. {
-        return;
-    }
-    g.add(Shape::line(
-        (0..=42).map(|k| curve(k as f32 / 42.)).collect(),
-        Stroke::new(1.5_f32, c.gamma_multiply(0.68)),
-    ));
-    let dir = (last - curve(0.95)).normalized();
-    let side = vec2(dir.y, -dir.x);
-    g.add(Shape::convex_polygon(
-        vec![
-            last,
-            last - dir * 11. + side * 4.,
-            last - dir * 11. - side * 4.,
-        ],
-        c,
-        Stroke::NONE,
-    ));
-    if phase < 1. {
-        for i in 0..9 {
-            let t = phase - (i as f32) * 0.012;
-            if t > 0. {
-                g.circle_filled(
-                    curve(t),
-                    4.4 - i as f32 * 0.37,
-                    c.gamma_multiply(1. - i as f32 * 0.1),
-                );
-            }
-        }
-    }
 }
 fn bubble(g: &Painter, rect: Rect, content: &str, title: &str, c: C, p: Paint, small: bool) {
     let x = if small {
@@ -91,7 +136,34 @@ fn bubble(g: &Painter, rect: Rect, content: &str, title: &str, c: C, p: Paint, s
     );
 }
 
+/// What was pressed in the list of work.
+pub enum Work {
+    /// A task and the tab it opens on.
+    Task(String, usize),
+    Queue,
+    Turns,
+    /// One turn that belongs to a question instead of a task.
+    Turn(String),
+}
 impl Studio {
+    pub(super) fn follow_work(&mut self, work: Option<Work>) {
+        match work {
+            Some(Work::Task(id, tab)) => self.open_task(&id, tab),
+            Some(Work::Queue) => self.open_queue(),
+            Some(Work::Turns) => self.open_turns(),
+            Some(Work::Turn(id)) => {
+                self.open_turns();
+                self.desk.history = V::Null;
+                self.desk.detail = V::Null;
+                self.desk.filter = id;
+            }
+            None => {}
+        }
+    }
+    fn open_turns(&mut self) {
+        self.page = Page::Rooms;
+        self.admin.tab = 10;
+    }
     pub(super) fn band(&mut self, ui: &mut egui::Ui, p: Paint) {
         if !self.hosted || self.runtime["paused"] == true || !self.connected {
             return;
@@ -154,450 +226,237 @@ impl Studio {
             self.transcript = true;
         }
     }
-    pub(super) fn stage(&mut self, ui: &mut egui::Ui, p: Paint) {
-        let scene = self.still.as_ref().unwrap_or(&self.live);
-        let mut people: Vec<_> = scene.people.values().collect();
+    /// The facts the stage shows now, or showed when the view was paused.
+    fn seats(
+        &self,
+        scene: &Live,
+        media: &mut Option<crate::media::Media>,
+        ctx: &egui::Context,
+    ) -> Vec<Seat> {
+        let mut people: Vec<&V> = scene.people.values().collect();
         people.sort_by_key(|v| v["order"].as_u64().unwrap_or(u64::MAX));
-        if people.is_empty() {
-            ui.weak("No active team");
-            return;
-        }
-        let now = ui.input(|i| i.time);
-        let low = self.reduced || self.still.is_some() || !self.connected;
-        let since = if self.preview {
-            0.44
-        } else {
-            (now - self.link_time).max(0.) as f32
+        let known = scene.people.contains_key(&self.focus);
+        people
+            .into_iter()
+            .filter(|v| !known || field(v, "id") == self.focus)
+            .map(|who| self.seat(who, scene, media, ctx))
+            .collect()
+    }
+    fn seat(
+        &self,
+        who: &V,
+        scene: &Live,
+        media: &mut Option<crate::media::Media>,
+        ctx: &egui::Context,
+    ) -> Seat {
+        let id = field(who, "id");
+        let state = field(who, "state");
+        let running = self.connected && state == "working";
+        let voice = scene.speech.iter().find(|s| s.agent == id);
+        let drafting = voice.is_some_and(|s| s.draft);
+        let activity = field(who, "activity");
+        let sealed = activity == "working on a team decision" || voice.is_some_and(|s| s.sealed);
+        let first = |choices: [&str; 3]| -> String {
+            choices
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_owned()
         };
-        let moving = if low { 1.0 } else { (since / 1.15).min(1.) };
-        let grid = if self.light {
-            C::from_gray(244)
-        } else {
-            C::from_rgb(10, 16, 21)
+        let resting = match state {
+            "idle" => "Last turn completed",
+            "stopped" => "Stopped",
+            "failed" => "Needs attention",
+            _ => "Waiting for activity",
         };
-        let width = ui.available_width() - 7.;
-        let max_cols = (width / 198.).floor().clamp(1., 5.) as usize;
-        let cols = people.len().div_ceil(people.len().div_ceil(max_cols));
-        let mut picked = None;
-        let mut open_task = None;
-        if self.native {
-            ui.horizontal_wrapped(|ui| {
-                if self.still.is_none() && !self.board.all.is_empty() {
-                    let total = self.board.all.len();
-                    let done = self.board.all.values().filter(|t| t.lane == 4).count();
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32)
-                            .desired_width(142.)
-                            .text(format!("{done} of {total} done"))
-                            .fill(p.stages[4]),
-                    );
-                }
-                if let Some(link) = scene.links.front() {
-                    ui.weak("Last handoff");
-                    let from = field(link, "from");
-                    let to = field(link, "to");
-                    ui.colored_label(color(from, p, &self.crew), format!("@{from}"));
-                    let (track, _) = ui.allocate_exact_size(vec2(56., 17.), Sense::hover());
-                    arc(
-                        ui.painter(),
-                        track.left_center(),
-                        track.right_center(),
-                        0.,
-                        p.focus,
-                        moving,
-                    );
-                    ui.colored_label(color(to, p, &self.crew), format!("@{to}"));
-                    if let Some(task) = self.board.all.get(field(link, "task_id"))
-                        && ui.link(field(&task.data, "title")).clicked()
-                    {
-                        open_task = Some(task.id().to_owned());
-                    }
-                }
-            });
-            ui.add_space(6.);
-        }
-        let mut transcript = false;
-        let mut media = self.media.take();
-        let mut enlarged = None;
-        let nrows = people.len().div_ceil(cols);
-        let available = ui.available_height();
-        let rhythm = if low || self.preview { 0. } else { now as f32 };
-        let mut animate = self.native && !scene.links.is_empty() && moving < 1.;
-        egui::ScrollArea::vertical()
-            .id_salt("stage")
-            .show(ui, |ui| {
-                for (line, group) in people.chunks(cols).enumerate() {
-                    let span = width / group.len() as f32;
-                    let has_image = group.iter().any(|v| {
-                        v["artifact"]["url"].is_string()
-                            && field(v, "activity") != "working on a team decision"
-                    });
-                    let height = if has_image {
-                        (available - 12.).clamp(395., 470.)
-                    } else if nrows == 1 {
-                        351.
-                    } else {
-                        348.
-                    };
-                    let (frame, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-                    if !ui.is_rect_visible(frame) {
-                        continue;
-                    }
-                    let g = ui.painter().with_clip_rect(frame.intersect(ui.clip_rect()));
-                    g.rect(
-                        frame,
-                        12.,
-                        grid,
-                        Stroke::new(1.0_f32, p.line),
-                        StrokeKind::Inside,
-                    );
-                    for x in (16..(width - 6.) as usize).step_by(26) {
-                        for y in (18..height as usize - 6).step_by(26) {
-                            g.circle_filled(
-                                frame.min + vec2(x as f32, y as f32),
-                                0.9,
-                                p.line.gamma_multiply(0.68),
-                            );
-                        }
-                    }
-                    let position = |k: usize| frame.min + vec2((k as f32 + 0.5) * span, 197.);
-                    let index = |name: &str| group.iter().position(|a| field(a, "id") == name);
-                    let mut arcs = 0_u64;
-                    for (seq, link) in scene.links.iter().enumerate() {
-                        let (Some(from), Some(to)) =
-                            (index(field(link, "from")), index(field(link, "to")))
-                        else {
-                            continue;
-                        };
-                        if from == to {
-                            continue;
-                        }
-                        let bit = 1_u64 << (from * 5 + to);
-                        if arcs & bit != 0 {
-                            continue;
-                        }
-                        arcs |= bit;
-                        let a = position(from);
-                        let b = position(to);
-                        let sign = (b.x - a.x).signum();
-                        let is_latest = seq == 0;
-                        let hue = color(field(link, "from"), p, &self.crew);
-                        let depth: f32 = if from.abs_diff(to) == 1 {
-                            if sign > 0. { -30. } else { 30. }
-                        } else {
-                            100.
-                        };
-                        let z = if is_latest { moving } else { 1. };
-                        let start = a + vec2(42. * sign, 0.);
-                        let finish = b - vec2(42. * sign, 0.);
-                        if depth.abs() < 80. {
-                            arc(&g, start, finish, depth, hue, z);
-                            let point = a.lerp(b, 0.5) + vec2(0., depth);
-                            let kind = field(link, "kind").replace('_', " ");
-                            let galley = g.layout_no_wrap(kind, FontId::proportional(13.5), hue);
-                            let r = Rect::from_center_size(point, galley.size() + vec2(12., 6.));
-                            g.rect_filled(r, 4., grid);
-                            g.galley(r.min + vec2(6., 3.), galley, hue);
-                            animate |= z < 1.;
-                        }
-                    }
-                    for (i, who) in group.iter().enumerate() {
-                        let id = field(who, "id");
-                        let agent = field(who, "name");
-                        let accent = color(id, p, &self.crew);
-                        let mut pos = position(i);
-                        let state = field(who, "state");
-                        let running = self.connected && state == "working";
-                        let active = running && !low;
-                        let bob = if active {
-                            (rhythm * 2.5 + i as f32 * 1.7).sin()
-                        } else {
-                            0.
-                        };
-                        pos.y += bob * 1.6;
-                        animate |= active;
-                        let task = self.board.all.get(field(who, "task_id"));
-                        let target = if let Some(card) = task {
-                            format!("Open task for @{id}: {}", field(&card.data, "title"))
-                        } else {
-                            format!("Focus @{id}")
-                        };
-                        let response = design::hit(
-                            ui,
-                            Rect::from_center_size(pos, vec2(82., 82.)),
-                            &target,
-                            ("seat", line, id),
-                        )
-                        .on_hover_text(&target);
-                        if response.clicked() {
-                            if let Some(card) = task {
-                                open_task = Some(card.id().to_owned());
-                            } else {
-                                picked = Some(id.to_owned());
-                            }
-                        }
-                        let focused = response.hovered() || self.focus == id;
-                        let voice = scene.speech.iter().find(|s| s.agent == id);
-                        let sealed = field(who, "activity") == "working on a team decision"
-                            || voice.is_some_and(|s| s.sealed);
-                        let current = self.native
-                            && !sealed
-                            && (running && !voice.is_some_and(|s| s.draft)
-                                || !matches!(state, "working" | "idle"));
-                        let speech = if current {
-                            if running {
-                                field(who, "activity")
-                            } else {
-                                field(who, "reason")
-                            }
-                        } else if sealed {
-                            "Sealed until reveal"
-                        } else if let Some(s) = voice {
-                            if self.native {
-                                &s.text[..s.text.floor_char_boundary(s.text.len().min(350))]
-                            } else {
-                                tail(&s.text, 250)
-                            }
-                        } else if !field(who, "reason").is_empty() {
-                            field(who, "reason")
-                        } else if !field(who, "activity").is_empty() {
-                            field(who, "activity")
-                        } else {
-                            match state {
-                                "idle" => "Last turn completed",
-                                "stopped" => "Stopped",
-                                "failed" => "Needs attention",
-                                _ => "Waiting for activity",
-                            }
-                        };
-                        let tw = (span - 23.).min(483.);
-                        let bubble_rect =
-                            Rect::from_center_size(pos2(pos.x, frame.top() + 74.), vec2(tw, 120.));
-                        let headline = if current && !running {
-                            state
-                        } else if current {
-                            "Current task"
-                        } else if sealed {
-                            "Sealed position"
-                        } else if running && voice.is_some_and(|s| s.draft) {
-                            "Writing"
-                        } else if voice.is_some() {
-                            "Last response"
-                        } else {
-                            "Status"
-                        };
-                        bubble(
-                            &g,
-                            bubble_rect,
-                            speech,
-                            &format!("{agent}    ·    {headline}"),
-                            accent,
-                            p,
-                            false,
-                        );
-                        if ui
-                            .interact(bubble_rect, ui.id().with(("say", line, id)), Sense::click())
-                            .on_hover_text("Read the full response")
-                            .clicked()
-                        {
-                            picked = Some(id.to_owned());
-                            transcript = true;
-                        }
-                        g.circle_filled(pos, 37., grid);
-                        g.circle_stroke(
-                            pos,
-                            35.,
-                            Stroke::new(
-                                if focused { 2.8_f32 } else { 1.5 },
-                                if running || focused { accent } else { p.line },
-                            ),
-                        );
-                        if active {
-                            let phase = (rhythm * 0.55 + 0.3 * i as f32).fract();
-                            g.circle_stroke(
-                                pos,
-                                36. + phase * 10.,
-                                Stroke::new(1.6_f32, accent.gamma_multiply(0.6 * (1. - phase))),
-                            );
-                        }
-                        let clip = if low {
-                            0
-                        } else if focused {
-                            64 + (now * 24.) as usize % 32
-                        } else if active {
-                            32 + (now * 24.) as usize % 32
-                        } else {
-                            0
-                        };
-                        self.crew.look(id).draw(&g, self.cast.frame(clip), pos, 66.);
-                        let mut status = state.replace('_', " ");
-                        if !self.connected {
-                            status = "offline".into();
-                        }
-                        let slot = frame.min + vec2(i as f32 * span + 12., 247.);
-                        let info = if sealed {
-                            "Private decision"
-                        } else {
-                            field(who, "task_title")
-                        };
-                        let title = if info.is_empty() && self.native {
-                            field(who, "model")
-                        } else if info.is_empty() {
-                            agent
-                        } else {
-                            info
-                        };
-                        let a = if self.light { p.ink } else { accent };
-                        let label = format!("@{id}    ·    {status}");
-                        g.text(
-                            pos2(pos.x, slot.y + 8.),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(14.5),
-                            a,
-                        );
-                        let excerpt = g.layout_job(egui::text::LayoutJob {
-                            wrap: egui::text::TextWrapping::truncate_at_width(span - 34.),
-                            ..egui::text::LayoutJob::simple_singleline(
-                                title.into(),
-                                FontId::proportional(16.),
-                                p.ink,
-                            )
-                        });
-                        g.galley(
-                            pos2(pos.x - excerpt.size().x * 0.5, slot.y + 25.),
-                            excerpt,
-                            p.ink,
-                        );
-                        if let Some(card) = task
-                            && design::hit(
-                                ui,
-                                Rect::from_min_size(slot, vec2(span - 24., 50.)),
-                                title,
-                                ("assignment", id),
-                            )
-                            .on_hover_text(&target)
-                            .clicked()
-                        {
-                            open_task = Some(card.id().to_owned());
-                        }
-                        let artifact = &who["artifact"];
-                        if !sealed
-                            && !artifact.is_null()
-                            && let Some(texture) = media.as_mut().and_then(|media| {
-                                media.get(ui.ctx(), artifact, &self.board.project)
-                            })
-                        {
-                            let size = texture.size_vec2();
-                            let fit = ((height - 310.) / size.y)
-                                .min((span - 32.) / size.x)
-                                .min(1.);
-                            let box_rect = Rect::from_center_size(
-                                pos2(pos.x, frame.top() + 299. + size.y * fit * 0.5),
-                                size * fit,
-                            );
-                            g.image(
-                                texture.id(),
-                                box_rect,
-                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                C::WHITE,
-                            );
-                            if ui
-                                .interact(box_rect, ui.id().with(("proof", id)), Sense::click())
-                                .on_hover_text("Enlarge preview")
-                                .clicked()
-                            {
-                                enlarged = Some(texture);
-                            }
-                        } else {
-                            let activity = if sealed {
-                                "Content hidden"
-                            } else {
-                                field(who, "activity")
-                            };
-                            let act = if self.native && !running && info.is_empty() {
-                                ""
-                            } else if activity.is_empty() {
-                                field(who, "reason")
-                            } else {
-                                activity
-                            };
-                            let mut job = egui::text::LayoutJob::simple(
-                                act.into(),
-                                FontId::proportional(14.5),
-                                p.quiet,
-                                span - 38.,
-                            );
-                            job.wrap.max_rows = 2;
-                            job.halign = Align::Center;
-                            let text = g.layout_job(job);
-                            g.galley(pos2(pos.x, slot.y + 57.), text, p.quiet);
-                        }
-                    }
-                }
-                if self.native {
-                    if self.still.is_none()
-                        && let Some(task) = self.routing_map(ui, p)
-                    {
-                        open_task = Some(task);
-                    }
-                    return;
-                }
-                if !scene.links.is_empty() {
-                    ui.add_space(5.);
-                    ui.strong("Team exchanges");
-                }
-                for v in scene
-                    .links
-                    .iter()
-                    .filter(|v| {
-                        self.focus.is_empty() || v["from"] == self.focus || v["to"] == self.focus
-                    })
-                    .take(12)
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        let a = field(v, "from");
-                        let b = field(v, "to");
-                        ui.label(T::new(a).color(color(a, p, &self.crew)).strong());
-                        let (r, _) = ui.allocate_exact_size(vec2(20., 16.), Sense::hover());
-                        let start = r.left_center();
-                        let end = r.right_center();
-                        ui.painter().line_segment([start, end], (1.5, p.quiet));
-                        ui.painter().add(Shape::line(
-                            vec![end - vec2(5., -4.), end, end - vec2(5., 4.)],
-                            Stroke::new(1.5_f32, p.quiet),
-                        ));
-                        ui.label(T::new(b).color(color(b, p, &self.crew)).strong());
-                        ui.colored_label(p.quiet, field(v, "kind").replace('_', " "));
-                        if v["kind"] != "decision_turn" {
-                            ui.label(field(v, "task_title"));
-                        }
-                    });
-                    if !field(v, "text").is_empty() {
-                        ui.label(field(v, "text"));
-                    }
-                    ui.separator();
-                }
-            });
-        if animate && !low && !self.preview {
-            ui.ctx().request_repaint_after(Duration::from_millis(24));
-        }
-        self.media = media;
-        if transcript {
-            self.transcript = true;
-        }
-        if let Some(key) = open_task {
-            self.open_task(&key, 0);
-        }
-        if let Some(name) = picked {
-            if self.focus == name && !self.transcript {
-                self.focus.clear()
+        // An old answer says nothing about the work in hand.
+        let current = self.native
+            && !sealed
+            && (running && !drafting || !matches!(state, "working" | "idle"));
+        let says = if sealed {
+            "Sealed until reveal".into()
+        } else if current && running {
+            activity.to_owned()
+        } else if current {
+            first([field(who, "reason"), resting, ""])
+        } else if let Some(s) = voice {
+            if s.draft {
+                plain(tail(&s.text, DRAFT))
             } else {
-                self.focus = name
+                plain(&s.text[..s.text.floor_char_boundary(s.text.len().min(ANSWER))])
+            }
+        } else {
+            first([field(who, "reason"), activity, resting])
+        };
+        let card = self.board.all.get(field(who, "task_id"));
+        let job = items(&self.runtime, "jobs")
+            .iter()
+            .find(|j| j["agent"] == id);
+        let detail = |key: &str| {
+            if sealed {
+                ""
+            } else {
+                job.map_or("", |j| field(j, key))
+            }
+        };
+        let artifact = &who["artifact"];
+        Seat {
+            look: self.crew.look(id),
+            state: if self.connected {
+                state.replace('_', " ")
+            } else {
+                "offline".into()
+            },
+            title: if sealed {
+                "Private decision".into()
+            } else {
+                first([
+                    field(who, "task_title"),
+                    field(who, "model"),
+                    field(who, "name"),
+                ])
+            },
+            silent: running && !drafting && !sealed,
+            says,
+            running,
+            sealed,
+            target: match card {
+                Some(card) => format!("Open task for @{id}: {}", field(&card.data, "title")),
+                None => format!("Focus @{id}"),
+            },
+            task: card.map(|c| c.id().to_owned()),
+            pose: pose(state, detail("tool"), detail("phase")),
+            pace: self.pace(id),
+            picture: (!sealed && !artifact.is_null())
+                .then(|| media.as_mut()?.get(ctx, artifact, &self.board.project))
+                .flatten(),
+            id: id.to_owned(),
+        }
+    }
+    fn exchanges(&self, scene: &Live) -> Vec<Exchange> {
+        scene
+            .links
+            .iter()
+            .filter(|v| {
+                v["from"] != v["to"]
+                    && (self.focus.is_empty() || v["from"] == self.focus || v["to"] == self.focus)
+            })
+            .take(EXCHANGES)
+            .map(|v| {
+                let card = self.board.all.get(field(v, "task_id"));
+                let secret = v["kind"] == "decision_turn";
+                let title = card.map_or(field(v, "task_title"), |c| field(&c.data, "title"));
+                Exchange {
+                    from: field(v, "from").into(),
+                    to: field(v, "to").into(),
+                    kind: field(v, "kind").replace('_', " "),
+                    title: if secret { "Team decision" } else { title }.into(),
+                    text: if secret {
+                        String::new()
+                    } else {
+                        plain(field(v, "text"))
+                    },
+                    task: card.map(|c| c.id().to_owned()),
+                    time: v["time"].as_f64().unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+    pub(super) fn stage(&mut self, ui: &mut egui::Ui, p: Paint) {
+        let mut media = self.media.take();
+        let scene = self.still.as_ref().unwrap_or(&self.live);
+        let quiet = self.reduced || self.still.is_some() || !self.connected;
+        let mut art = self.art();
+        art.moving &= !quiet;
+        let show = Show {
+            seats: self.seats(scene, &mut media, ui.ctx()),
+            exchanges: self.exchanges(scene),
+            flight: if self.preview {
+                HALFWAY
+            } else if quiet {
+                1.
+            } else {
+                ((self.clock - self.link_time).max(0.) / FLIGHT).min(1.) as f32
+            },
+            events: self
+                .story
+                .events
+                .iter()
+                .filter(|e| e.involves(&self.focus))
+                .collect(),
+            board: &self.board,
+            crew: &self.crew,
+            art,
+        };
+        let moves = show.art.moving
+            && (p.comic() || show.flight < 1. || show.seats.iter().any(|s| s.running));
+        let mut leaf = self.leaf;
+        let running = show.seats.iter().any(|s| s.running);
+        let mut work = None;
+        let mut watch = None;
+        let act = egui::ScrollArea::vertical()
+            .id_salt("stage")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let act = match p.look.style {
+                    Style::Comic => comic::live::draw(ui, &show, &mut leaf, p, |ui| {
+                        watch = self.live_tools(ui);
+                    }),
+                    Style::Console => console::live::draw(ui, &show, p, |ui| {
+                        watch = self.live_tools(ui);
+                    }),
+                };
+                ui.add_space(14.);
+                let frame = if p.comic() {
+                    Frame::new()
+                } else {
+                    design::boxed(p, 16)
+                };
+                frame.show(ui, |ui| work = self.work_list(ui, p));
+                act
+            })
+            .inner;
+        drop(show);
+        self.leaf = leaf;
+        self.media = media;
+        if moves || leaf.turning(self.clock) {
+            ui.ctx().request_repaint_after(FRAME);
+        } else if running && self.still.is_none() {
+            ui.ctx().request_repaint_after(TICK);
+        }
+        self.follow_work(work);
+        self.watch(watch);
+        match act {
+            Some(Act::Open(id)) => self.open_task(&id, 0),
+            Some(Act::Follow(name)) if self.focus == name => self.focus.clear(),
+            Some(Act::Follow(name)) => self.focus = name,
+            Some(Act::Read(name)) => {
+                self.focus = name;
+                self.transcript = true;
+            }
+            Some(Act::Enlarge(picture)) => self.zoom = Some(picture),
+            None => {}
+        }
+    }
+    /// Everything under way and the latest turns, under the stage.
+    fn work_list(&self, ui: &mut egui::Ui, p: Paint) -> Option<Work> {
+        ui.set_width(ui.available_width());
+        let mut work = None;
+        if self.native {
+            ui.label(design::title("Work in progress", 21.));
+            ui.add_space(4.);
+            work = self.session_tape(ui, p);
+            ui.add_space(8.);
+            if self.still.is_none() {
+                work = self.routing_map(ui, p).map(|id| Work::Task(id, 0)).or(work);
             }
         }
-        if let Some(texture) = enlarged {
-            self.zoom = Some(texture);
+        if !self.native || !self.live.tools.is_empty() {
+            ui.add_space(8.);
+            ui.label(design::title("Tool activity", 21.));
+            ui.add_space(4.);
+            self.activity(ui, p);
         }
+        work
     }
 }

@@ -1,7 +1,7 @@
 //! Offline dictation. The worker owns its own COM apartment and recognizer.
 //! The UI appends finalized phrases to the current draft only. No sound is
 //! written to disk, sent to a provider or routed to a playback device.
-use super::{Page, Studio, egui};
+use super::{Page, Paint, Studio, design, egui};
 use anyhow::{Context, Result, ensure};
 use std::sync::{
     Arc,
@@ -282,7 +282,7 @@ impl Studio {
     pub(super) fn dictating(&self) -> bool {
         self.voice.busy()
     }
-    pub(super) fn speech_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn speech_panel(&mut self, ctx: &egui::Context, p: Paint) {
         if self.page != Page::Chat
             || self
                 .voice
@@ -299,27 +299,33 @@ impl Studio {
         if !self.voice.show {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Voice typing").open(&mut open).resizable(false).collapsible(false)
-          .default_width(375.).anchor(egui::Align2::CENTER_CENTER,[0.,-50.]).show(ctx,|ui|{
-            ui.set_max_width(390.);
+        design::dialog(ctx, p, "Voice typing", 420., |ui| {
             ui.label("Offline Windows dictation adds phrases to this draft. Edit as you go. Nothing sends automatically.");
             ui.add_space(6.);
-            if self.voice.busy(){
-                if ui.button("Stop dictation").clicked(){self.voice.cancel();}
+            if self.voice.busy() {
+                if ui.add(design::main_key(p, "Stop dictation")).clicked() {
+                    self.voice.cancel();
+                }
             } else {
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("Start microphone").clicked(){self.voice.start(ctx,self.channel.clone(),false);}
-                    if ui.button("Test with sample").on_hover_text("Add a synthetic sentence to this draft without using the microphone or speakers").clicked(){
-                        self.voice.start(ctx,self.channel.clone(),true);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(design::main_key(p, "Start microphone")).clicked() {
+                        self.voice.start(ctx, self.channel.clone(), false);
                     }
-                    if ui.button("Back to draft").clicked(){self.voice.show=false;}
+                    let sample = "Add a synthetic sentence to this draft without using the microphone or speakers";
+                    if ui.button("Test with sample").on_hover_text(sample).clicked() {
+                        self.voice.start(ctx, self.channel.clone(), true);
+                    }
                 });
-                ui.small("Stops on leaving chat, switching windows or after five minutes.");
+                ui.colored_label(p.quiet, "Stops on leaving chat, switching windows or after five minutes.");
             }
-            if !self.voice.status.is_empty(){ui.label(&self.voice.status);}
-          });
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !self.voice.status.is_empty() {
+                ui.label(&self.voice.status);
+            }
+            if !self.voice.busy() && ui.button("Back to draft").clicked() {
+                self.voice.show = false;
+            }
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.voice.cancel();
             self.voice.show = false;
         }

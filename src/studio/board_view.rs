@@ -2,92 +2,13 @@ use super::*;
 use crate::board::{Card, LANES, TITLES};
 
 // A deletion has no destination column but shares the same Undo notice.
-const DELETE_CARD: usize = LANES.len();
+pub(super) const DELETE_CARD: usize = LANES.len();
 
-fn approves_on_move(c: &Card, lane: usize) -> bool {
+pub(super) fn approves_on_move(c: &Card, lane: usize) -> bool {
     lane == 4 && c.lane == 3 && c.data["reviewer"] == "user"
         && c.data["submitted"].is_string() && c.data["approved"] != c.data["submitted"]
 }
 use egui::{Label, ScrollArea, Sense, TextEdit};
-
-fn split(line: &str) -> Vec<&str> {
-    line.split([',', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-/// Picks prerequisite tasks by title from a searchable checklist and keeps
-/// the draft's comma-separated id list in step with the ticks.
-fn prerequisites(
-    ui: &mut egui::Ui,
-    depends: &mut String,
-    all: &std::collections::HashMap<String, std::sync::Arc<Card>>,
-    own: Option<&str>,
-) {
-    let chosen: Vec<String> = split(depends).into_iter().map(str::to_owned).collect();
-    let key = ui.make_persistent_id("prerequisite_filter");
-    let mut query = ui.data_mut(|d| d.get_temp::<String>(key).unwrap_or_default());
-    let caption = ui.label("Prerequisites");
-    ui.add(
-        TextEdit::singleline(&mut query)
-            .hint_text("Search tasks by title or id")
-            .desired_width(f32::INFINITY),
-    )
-    .labelled_by(caption.id);
-    let q = query.trim().to_lowercase();
-    ui.data_mut(|d| d.insert_temp(key, query));
-    let mut rows: Vec<(String, String, usize)> = all
-        .values()
-        .filter(|c| Some(c.id()) != own)
-        .filter(|c| {
-            chosen.iter().any(|id| id == c.id())
-                || q.is_empty()
-                || c.id().to_lowercase().starts_with(&q)
-                || field(&c.data, "title").to_lowercase().contains(&q)
-        })
-        .map(|c| (c.id().to_owned(), field(&c.data, "title").to_owned(), c.lane))
-        .collect();
-    // Tasks the draft names that are not on this board stay listed so they
-    // can be removed rather than silently kept.
-    for id in &chosen {
-        if !all.contains_key(id) {
-            rows.push((id.clone(), String::new(), usize::MAX));
-        }
-    }
-    rows.sort_by(|a, b| {
-        let ticked = |r: &(String, String, usize)| !chosen.contains(&r.0);
-        (ticked(a), a.2 == 4, a.1.to_lowercase()).cmp(&(ticked(b), b.2 == 4, b.1.to_lowercase()))
-    });
-    let mut next = chosen.clone();
-    ScrollArea::vertical()
-        .id_salt("prerequisite_list")
-        .max_height(168.)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            if rows.is_empty() {
-                ui.weak(if q.is_empty() { "No other tasks yet" } else { "No matching tasks" });
-            }
-            for (id, title, lane) in &rows {
-                let mut on = chosen.contains(id);
-                let state = TITLES.get(*lane).copied().unwrap_or("Not on this board");
-                let name = if title.is_empty() { id.as_str() } else { title.as_str() };
-                if ui
-                    .checkbox(&mut on, format!("{name}  ·  {state}"))
-                    .on_hover_text(id.as_str())
-                    .changed()
-                {
-                    if on {
-                        next.push(id.clone());
-                    } else {
-                        next.retain(|x| x != id);
-                    }
-                }
-            }
-        });
-    if next != chosen {
-        *depends = next.join(", ");
-    }
-}
 
 pub(super) fn secondary(ui: &mut egui::Ui, label: &str, ink: C) {
     ui.add(Label::new(T::new(label).color(ink)).truncate())
@@ -95,26 +16,28 @@ pub(super) fn secondary(ui: &mut egui::Ui, label: &str, ink: C) {
 }
 fn text_button(ui: &mut egui::Ui, label: &str, primary: bool, p: Paint, active: bool) -> bool {
     let b = if primary {
-        Button::new(T::new(label).strong().color(C::from_rgb(14, 26, 28))).fill(
-            if p.focus.g() > 140 {
-                p.focus
-            } else {
-                C::from_rgb(109, 219, 193)
-            },
-        )
+        Button::new(T::new(label).color(p.on_accent())).fill(p.accent())
     } else {
         Button::new(label)
     };
     ui.add_enabled(active, b).clicked()
 }
-fn line(ui: &mut egui::Ui, name: &str, entry: &mut String, hint: &str) {
-    let label = ui.label(T::new(name).strong());
-    ui.add(
-        TextEdit::singleline(entry)
-            .desired_width(f32::INFINITY)
-            .hint_text(hint),
-    )
-    .labelled_by(label.id);
+/// Line under a card's title: where it starts and how tall each row is.
+const HINT_TOP: f32 = 54.;
+const HINT_ROW: f32 = 19.;
+/// What the look needs to know to draw a card's body.
+pub(super) struct CardFace {
+    pub hue: C,
+    pub owned: bool,
+    pub active: bool,
+    pub focus: bool,
+    pub hovered: bool,
+    pub done: bool,
+    pub list: bool,
+}
+/// Finished work that waits for the owner's decision.
+fn awaits_owner(c: &Card) -> bool {
+    c.lane == 3 && c.data["reviewer"] == "user" && c.data["approved"].is_null()
 }
 fn card_height(card: &Card, list: bool) -> f32 {
     if list {
@@ -122,13 +45,40 @@ fn card_height(card: &Card, list: bool) -> f32 {
     } else if card.lane == 4 {
         44.
     } else {
-        let live = card.data["job"]["state"] == "running"
-            && card.data["job"]["sealed"] != 1
-            && card.data["job"]["sealed"] != true;
+        let live = at_work(&card.data);
         let chips = !signals(&card.data).is_empty() || !items(&card.data, "labels").is_empty();
         let blank = !live && card_hint(card, false).is_empty();
-        (if live { 158. } else { 108. }) + if chips { CHIP_ROW } else { 0. }
-            - if blank { 18. } else { 0. }
+        (if live { 166. } else { 114. }) + if chips { CHIP_ROW } else { 0. }
+            - if blank { HINT_ROW } else { 0. }
+    }
+}
+
+/// Whether a turn is running whose work may be shown.
+fn at_work(t: &V) -> bool {
+    let job = &t["job"];
+    job["state"] == "running" && job["sealed"] != 1 && job["sealed"] != true
+}
+/// What a comic card says.
+fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a> {
+    let t = &item.data;
+    let owner = item.owner();
+    let done = item.lane == 4;
+    comic::board::CardText {
+        title: field(t, "title"),
+        who: if owner.is_empty() {
+            "Unassigned".into()
+        } else {
+            dashboard::sentence(owner)
+        },
+        look: (!owner.is_empty()).then(|| crew.look(owner)),
+        hint: if done { "" } else { card_hint(item, false) },
+        trouble: t["job"]["state"] == "failed",
+        priority: (!done && item.priority <= 2).then_some(item.priority),
+        age: age(t["updated"].as_f64().unwrap_or(0.)),
+        waits: awaits_owner(item),
+        doing: at_work(t).then(|| activity_words(field(&t["job"], "tool"), field(&t["job"], "phase"))),
+        marks: if done { 0 } else { signals(t).len() },
+        tags: !done && !items(t, "labels").is_empty(),
     }
 }
 
@@ -185,7 +135,7 @@ fn card_hint(item: &Card, list: bool) -> &str {
     }
 }
 
-const CHIP_ROW: f32 = 22.;
+pub(super) const CHIP_ROW: f32 = 22.;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Glyph {
@@ -345,7 +295,7 @@ fn glyph(g: &egui::Painter, kind: Glyph, c: egui::Pos2, color: C) {
 }
 
 // Plain words for the running card. Display only: nothing reads this to decide anything.
-fn activity_words(tool: &str, phase: &str) -> &'static str {
+pub(super) fn activity_words(tool: &str, phase: &str) -> &'static str {
     let t = tool.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| t.contains(k));
     if t.is_empty() {
@@ -450,7 +400,7 @@ fn chip_row(g: &egui::Painter, t: &V, x: f32, right: f32, top: f32, p: Paint) ->
     top + CHIP_ROW
 }
 
-fn age(updated: f64) -> String {
+pub(super) fn age(updated: f64) -> String {
     if updated <= 0. {
         return String::new();
     }
@@ -470,76 +420,40 @@ fn age(updated: f64) -> String {
         format!("{}mo", (s / (86400. * 30.)) as u64)
     }
 }
-pub(super) fn task_row(
-    ui: &mut egui::Ui,
+/// A card as a row of the list, in either look, or as a cartridge in the
+/// console's rack.
+#[expect(clippy::too_many_arguments, reason = "One drawing with its place")]
+fn rack_card(
+    ui: &egui::Ui,
+    g: &egui::Painter,
+    q: egui::Rect,
     item: &Card,
-    selected: bool,
+    face: &CardFace,
+    look: crew::Look,
+    light: bool,
     p: Paint,
-    list: bool,
-    crew: &crew::Crew,
-    placed: Option<&super::board_motion::Placed>,
-) -> bool {
-    let b = design::block(ui, card_height(item, list));
-    if !ui.is_rect_visible(b) {
-        return false;
-    }
-    let res = ui.interact(
-        b,
-        ui.make_persistent_id(("task", item.id())),
-        Sense::click_and_drag(),
-    );
+) {
     let t = &item.data;
     let name = field(t, "title");
-    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, res.enabled(), name));
-    if res.drag_started() {
-        res.dnd_set_drag_payload(item.id().to_owned());
-    }
-    // The hit area stays at the card's real place; only the drawing moves.
-    let (b, alpha, cue, changed) =
-        placed.map_or((b, 1., false, 0.), |m| (m.rect, m.alpha, m.cue, m.changed));
-    let mut g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
-    g.set_opacity(alpha);
-    let owner = item.owner();
-    let look = crew.look(owner);
-    let color = if owner.is_empty() {
-        p.quiet
-    } else {
-        look.hue(p.light)
-    };
     let job = &t["job"];
-    let active = job["state"] == "running";
-    let sealed = job["sealed"] == 1 || job["sealed"] == true;
-    let x = b.left() + 12.;
-    let y = b.top();
-    let ink = p.ink;
-    let live = active && !sealed;
-    let focus = res.has_focus() || selected;
-    let border = if focus {
-        ink
-    } else if active {
-        color
-    } else if res.hovered() {
-        p.quiet
+    let owner = item.owner();
+    let (color, ink, list, active) = (face.hue, p.ink, face.list, face.active);
+    let live = at_work(t);
+    let (x, y) = (q.left() + 11., q.top() - 1.);
+    if p.comic() {
+        comic::board::ground(g, q, face, p);
     } else {
-        p.line
-    };
-    let fill = if selected || res.hovered() {
-        p.layer()
-    } else {
-        p.surface()
-    };
-    let q = b.shrink(1.);
-    g.rect(
-        q,
-        9.,
-        fill,
-        (if active || focus { 1.6 } else { 1. }, border),
-        egui::StrokeKind::Inside,
-    );
+        console::board::card(g, q, face, p);
+    }
     let font = egui::FontId::proportional;
     let done = item.lane == 4 && !list;
     let wide = list && q.width() > 355.;
-    let muted = if done { p.quiet } else { ink };
+    let muted = if p.comic() {
+        ink
+    } else {
+        console::board::tape_ink(light)
+    };
+    let mine = awaits_owner(item);
     let right = q.right() - 12.;
     let a = if wide {
         right - 112.
@@ -556,9 +470,9 @@ pub(super) fn task_row(
     let center = egui::pos2(a, ay);
     if owner.is_empty() {
         g.circle_stroke(center, 9., (1., p.line));
-        design::center(&g, a, ay, "+", font(13.), p.quiet);
+        design::center(g, a, ay, "+", font(13.), p.quiet);
     } else {
-        look.draw(&g, p.face, center, 24.);
+        look.draw(g, p.face, center, 24.);
         if active {
             let t = ui.input(|i| i.time) as f32;
             let beat = if ui.style().animation_time == 0. {
@@ -577,12 +491,15 @@ pub(super) fn task_row(
         } else {
             dashboard::sentence(owner)
         };
-        let stamp = if list {
+        let stamp = if list || mine {
             String::new()
         } else {
             age(t["updated"].as_f64().unwrap_or(0.))
         };
-        let room = if stamp.is_empty() {
+        let room = if mine && !list {
+            console::board::needs_you(g, right, ay);
+            90.
+        } else if stamp.is_empty() {
             0.
         } else {
             g.text(
@@ -596,7 +513,7 @@ pub(super) fn task_row(
                 + 8.
         };
         design::text_rect(
-            &g,
+            g,
             design::rect(a + 17., ay - 9., right - a - 15. - room, 20.),
             &label,
             design::bold(13.),
@@ -605,22 +522,48 @@ pub(super) fn task_row(
         );
     }
     let end = if wide || done { a - 23. } else { right };
-    let priority = if !done && item.priority <= 2 {
+    let pips = !p.comic() && !done && item.priority <= 2;
+    if pips && wide {
+        console::board::pips(g, end - 4., q.center().y, item.priority);
+    }
+    let end = if pips { end - 38. } else { end };
+    let priority = if !done && p.comic() && item.priority <= 2 {
         format!("P{}   ", item.priority)
     } else {
         String::new()
     };
     let width = end - x;
+    let heading = if p.comic() {
+        design::bold(14.5)
+    } else {
+        design::tape(12.5)
+    };
+    if !p.comic() {
+        let single = list
+            || done
+            || g.layout_no_wrap(name.to_owned(), heading.clone(), ink)
+                .size()
+                .x
+                <= width;
+        let top = y + 8.;
+        let tail = if pips && !wide { 38. } else { 0. };
+        let height = if single { 26. } else { 38. };
+        let strip = design::rect(x - 5., top, width + tail + 10., height);
+        console::board::label_strip(g, strip, p);
+        if pips && !wide {
+            console::board::pips(g, right + 3., top + 13., item.priority);
+        }
+    }
     design::text_rect(
-        &g,
+        g,
         design::rect(
             x,
-            y + if done { 13. } else { 10. },
+            y + if p.comic() { 10. } else { 14. },
             width,
-            if list || done { 21. } else { 39. },
+            if list || done { 21. } else { 41. },
         ),
         &format!("{priority}{name}"),
-        design::bold(if done { 13.5 } else { 14.5 }),
+        heading,
         muted,
         if list || done { 1 } else { 2 },
     );
@@ -639,27 +582,27 @@ pub(super) fn task_row(
             1
         };
         design::text_rect(
-            &g,
+            g,
             design::rect(
                 x,
-                y + if list { 38. } else { 51. },
+                y + if list { 38. } else { HINT_TOP },
                 width,
-                rows as f32 * 18.,
+                rows as f32 * HINT_ROW,
             ),
             hint,
             font(13.),
             tint,
             rows,
         );
-        let mut below = y + if list { 38. } else { 51. } + rows as f32 * 18.;
+        let mut below = y + if list { 38. } else { HINT_TOP } + rows as f32 * HINT_ROW;
         if !list {
-            below = chip_row(&g, t, x, right, below, p);
+            below = chip_row(g, t, x, right, below, p);
         }
         if live && !list {
             let detail = activity_words(field(job, "tool"), field(job, "phase"));
             g.hline(x..=right, below + 7., (1., p.line));
             design::text_rect(
-                &g,
+                g,
                 design::rect(x, below + 15., width, 19.),
                 detail,
                 font(12.5),
@@ -667,6 +610,74 @@ pub(super) fn task_row(
                 1,
             );
         }
+    }
+}
+pub(super) fn task_row(
+    ui: &mut egui::Ui,
+    item: &Card,
+    selected: bool,
+    p: Paint,
+    list: bool,
+    crew: &crew::Crew,
+    placed: Option<&super::board_motion::Placed>,
+) -> bool {
+    let height = if list || !p.comic() {
+        card_height(item, list)
+    } else {
+        ui.available_height()
+    };
+    let b = design::block(ui, height);
+    if !ui.is_rect_visible(b) {
+        return false;
+    }
+    let light = p.light;
+    // Cartridges are dark in either finish.
+    let p = if p.comic() { p } else { p.on_dark() };
+    let res = ui.interact(
+        b,
+        ui.make_persistent_id(("task", item.id())),
+        Sense::click_and_drag(),
+    );
+    let t = &item.data;
+    let name = field(t, "title");
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, res.enabled(), name));
+    if res.drag_started() {
+        res.dnd_set_drag_payload(item.id().to_owned());
+    }
+    // The hit area stays at the card's real place; only the drawing moves.
+    let (b, alpha, cue, changed) =
+        placed.map_or((b, 1., false, 0.), |m| (m.rect, m.alpha, m.cue, m.changed));
+    let mut g = ui.painter().with_clip_rect(b.intersect(ui.clip_rect()));
+    g.set_opacity(alpha);
+    let owner = item.owner();
+    let look = crew.look(owner);
+    // Tints on comic paper start from the bright colours.
+    let color = if owner.is_empty() {
+        p.quiet
+    } else {
+        look.hue(p.light && !p.comic())
+    };
+    let job = &t["job"];
+    let active = job["state"] == "running";
+    let sealed = job["sealed"] == 1 || job["sealed"] == true;
+    let ink = p.ink;
+    let q = b.shrink(1.);
+    let face = CardFace {
+        hue: color,
+        owned: !owner.is_empty(),
+        active,
+        focus: res.has_focus() || selected,
+        hovered: res.hovered(),
+        done: item.lane == 4,
+        list,
+    };
+    if p.comic() && !list {
+        let text = card_text(item, crew);
+        comic::board::card(&g, q, &face, &text, p, |left, right, top| {
+            chip_row(&g, t, left, right, top, p);
+        });
+    } else {
+        rack_card(ui, &g, q, item, &face, look, light, p);
     }
     // Arrival cue (pre-Rust .bd-motion-cue) and the changed ring (.bd-card-changed).
     if cue {
@@ -798,109 +809,157 @@ impl Studio {
         }
         ui.add_space(11.);
     }
+    /// The row above the columns: the filter, what is shown, and a new task.
+    fn board_tools(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
+        /// Height of the row, which its controls share the middle of.
+        const ROW: f32 = 36.;
+        if compact {
+            ui.horizontal_wrapped(|ui| self.board_tool_keys(ui, p, compact, narrow));
+            return;
+        }
+        let row = egui::vec2(ui.available_width(), ROW);
+        let middle = Layout::left_to_right(Align::Center);
+        ui.allocate_ui_with_layout(row, middle, |ui| {
+            self.board_tool_keys(ui, p, compact, narrow);
+        });
+    }
+    fn board_tool_keys(&mut self, ui: &mut egui::Ui, p: Paint, compact: bool, narrow: bool) {
+        /// Room the keys beside the filter take in each kind of window, and
+        /// the filter's widths.
+        const KEYS: f32 = 500.;
+        const COMPACT_KEYS: f32 = 465.;
+        const NARROW_KEYS: f32 = 335.;
+        const FILTER: (f32, f32) = (90., 300.);
+        if !compact {
+            ui.label(design::page_title(p, "Board", 23.));
+            ui.add_space(10.);
+        }
+        let keys = match (narrow, compact) {
+            (true, _) => NARROW_KEYS,
+            (_, true) => COMPACT_KEYS,
+            _ => KEYS,
+        };
+        let width = (ui.available_width() - keys).clamp(FILTER.0, FILTER.1);
+        let field = TextEdit::singleline(&mut self.filter).hint_text("Filter tasks");
+        let edit = design::row_field(ui, width, field)
+            .on_hover_text("Task, owner or path    Ctrl F");
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            edit.request_focus();
+        }
+        if edit.changed() {
+            self.board.set_filter(&self.filter);
+        }
+        if !self.filter.is_empty() && ui.button("Clear").clicked() {
+            self.filter.clear();
+            self.board.set_filter("");
+        }
+        if !self.list {
+            self.views.column_pickers(ui, &self.board, &self.filter);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if text_button(
+                ui,
+                "+  New task",
+                true,
+                p,
+                self.available(),
+            ) {
+                self.new_task();
+            }
+            if ui
+                .button(if self.list { "Columns" } else { "List" })
+                .clicked()
+            {
+                self.list = !self.list;
+            }
+            if !compact
+                && !self.list
+                && ui
+                    .add(design::toggle(self.fit_lanes, "Fit lanes"))
+                    .on_hover_text("Show only lanes that have cards. Every lane returns while you drag.")
+                    .clicked()
+            {
+                self.fit_lanes = !self.fit_lanes;
+            }
+            if !narrow
+                && !self.list
+                && ui
+                    .add(design::toggle(self.following, "Follow"))
+                    .on_hover_text("Follow active cards")
+                    .clicked()
+            {
+                self.following = !self.following;
+                self.followed.clear();
+            }
+        });
+    }
     pub(super) fn board_view(&mut self, ui: &mut egui::Ui, p: Paint) {
-        // Five columns stay down to about 760 px of window; lane tabs only below that.
-        let compact = ui.available_width() < 700.;
+        /// Narrowest page with a column for every lane; below it lanes are
+        /// tabs. The console's lettering is wider than the comic's.
+        const COLUMNS: f32 = 700.;
+        const CONSOLE_COLUMNS: f32 = 940.;
+        let columns = if p.comic() { COLUMNS } else { CONSOLE_COLUMNS };
+        let compact = ui.available_width() < columns;
         let narrow = ui.available_width() < 535.;
-        if self.native {
+        let window = ui.ctx().content_rect().size();
+        if self.task_place(window) == Some(task::Place::Below) {
+            let half = window.y * 0.5;
+            egui::TopBottomPanel::bottom("board-task")
+                .frame(Frame::new().outer_margin(Margin {
+                    top: 12,
+                    ..Default::default()
+                }))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_height((window.y * 0.34).clamp(248., 380.))
+                .height_range(220.0..=half)
+                .show_inside(ui, |ui| self.task_below(ui, p));
+        } else if self.native {
+            let frame = if p.comic() {
+                Frame::new()
+                    .fill(p.base)
+                    .inner_margin(Margin::symmetric(0, 6))
+            } else {
+                design::boxed(p, 12).outer_margin(Margin {
+                    top: 12,
+                    ..Default::default()
+                })
+            };
             egui::TopBottomPanel::bottom("board-goal")
-                .frame(
-                    Frame::new()
-                        .fill(p.base)
-                        .inner_margin(Margin::symmetric(0, 6)),
-                )
+                .frame(frame)
+                .show_separator_line(p.comic())
                 .resizable(false)
                 .show_inside(ui, |ui| {
                     self.goal_input(ui, p, true);
                 });
         }
-        ui.horizontal_wrapped(|ui| {
-            if !narrow {
-                ui.label(design::title("Board", 23.));
-                ui.add_space(10.);
-            }
-            let width = (ui.available_width() - 335.).clamp(110., 300.);
-            let edit = ui
-                .add(
-                    TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter tasks")
-                        .desired_width(width),
-                )
-                .on_hover_text("Task, owner or path    Ctrl F");
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-                edit.request_focus();
-            }
-            if edit.changed() {
-                self.board.set_filter(&self.filter);
-            }
-            if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
-                self.filter.clear();
-                self.board.set_filter("");
-            }
-            if !self.list {
-                self.views.column_pickers(ui, &self.board, &self.filter);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if text_button(
-                    ui,
-                    "+  New task",
-                    true,
-                    p,
-                    self.available(),
-                ) {
-                    self.new_task();
-                }
-                if ui
-                    .button(if self.list { "Columns" } else { "List" })
-                    .clicked()
-                {
-                    self.list = !self.list;
-                }
-                if !compact
-                    && !self.list
-                    && ui
-                        .selectable_label(self.fit_lanes, "Fit lanes")
-                        .on_hover_text("Show only lanes that have cards. Every lane returns while you drag.")
-                        .clicked()
-                {
-                    self.fit_lanes = !self.fit_lanes;
-                }
-                if !narrow
-                    && !self.list
-                    && ui
-                        .selectable_label(self.following, "Follow")
-                        .on_hover_text("Follow active cards")
-                        .clicked()
-                {
-                    self.following = !self.following;
-                    self.followed.clear();
-                }
-            });
-        });
+        if p.comic() {
+            self.board_tools(ui, p, compact, narrow);
+        } else {
+            design::boxed(p, 12).show(ui, |ui| self.board_tools(ui, p, compact, narrow));
+        }
         ui.add_space(4.);
         if !self.native {
             self.band(ui, p);
         }
         self.run_banner(ui, p);
         if self.list {
-            self.views.controls(ui, &self.board, &self.filter);
+            self.views.controls(ui, &self.board, &self.filter, p);
         }
         let mut clicked = None;
         let mut dropped = None;
         let mut restore_card = None;
         let heading = |ui: &mut egui::Ui, i: usize, n: usize, name: &str, roll: (f32, f32)| {
-            use super::design::*;
             let (r, res) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 37.), Sense::hover());
             let words = format!("{name}, {n} {}", if n == 1 { "card" } else { "cards" });
             res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &words));
             let g = ui.painter();
-            let y = r.center().y;
-            let c = p.stages[i];
-            g.circle_filled(egui::pos2(r.left() + 10., y), 4., c);
-            label(g, r.left() + 23., y, name, bold(15.), p.ink);
-            let ink = alpha(p.quiet, (roll.1 * 255.) as u8);
-            center(g, r.right() - 17., y + roll.0, n, bold(13.), ink);
+            if p.comic() {
+                comic::board::heading(g, r, name, n, roll, p);
+            } else {
+                console::board::heading(g, r, name, n, p.on_dark().stages[i], roll, p);
+            }
         };
         if self.list {
             ScrollArea::vertical().id_salt("task-list").show(ui, |ui| {
@@ -976,7 +1035,8 @@ impl Studio {
                 .is_some_and(|c| approves_on_move(c, 4));
             if compact {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().button_padding.x = 6.;
+                    // The console's pressed keys have a lamp in the corner.
+                    ui.spacing_mut().button_padding.x = if p.comic() { 6. } else { 16. };
                     for (i, name) in TITLES.iter().enumerate() {
                         let n = self.board.lanes[i]
                             .iter()
@@ -1008,6 +1068,9 @@ impl Studio {
             if shown.is_empty() {
                 shown.push(0);
             }
+            if !p.comic() {
+                ui.spacing_mut().item_spacing.x = console::board::GAP;
+            }
             ui.columns(shown.len(), |cols| {
                 for (j, cell) in cols.iter_mut().enumerate() {
                     let i = shown[j];
@@ -1034,20 +1097,18 @@ impl Studio {
                         dropped = Some((id.to_string(), i));
                     }
                     let g = cell.painter();
-                    g.rect_filled(
-                        zone,
-                        10.,
-                        if over {
-                            design::alpha(p.stages[i], 36)
-                        } else {
-                            design::alpha(p.ink, if p.light { 10 } else { 6 })
-                        },
-                    );
-                    if over {
-                        g.rect_stroke(zone, 10., (1., p.stages[i]), egui::StrokeKind::Inside);
+                    if p.comic() {
+                        comic::board::column(g, zone, over, p);
+                    } else {
+                        console::board::column(g, zone, p.stages[i], over, p);
                     }
+                    let inside = if p.comic() {
+                        Margin::symmetric(8, 3)
+                    } else {
+                        console::board::INSIDE
+                    };
                     Frame::new()
-                        .inner_margin(Margin::symmetric(6, 3))
+                        .inner_margin(inside)
                         .show(cell, |ui| {
                             ui.set_width(ui.available_width());
                             if !compact {
@@ -1080,7 +1141,7 @@ impl Studio {
                                     "Show completed"
                                 };
                                 ui.horizontal(|ui| {
-                                    if ui.small_button(name).clicked() {
+                                    if ui.button(name).clicked() {
                                         self.show_done = !self.show_done;
                                     }
                                 });
@@ -1107,7 +1168,7 @@ impl Studio {
                             }
                             ScrollArea::vertical()
                                 .id_salt(("lane", i))
-                                .max_height((zone.bottom() - ui.cursor().top() - 4.).max(1.))
+                                .max_height((zone.bottom() - ui.cursor().top() - f32::from(inside.bottom).max(4.)).max(1.))
                                 .auto_shrink([false, false])
                                 .show_viewport(ui, |ui, view| {
                                     let gap = ui.spacing().item_spacing.y;
@@ -1115,7 +1176,11 @@ impl Studio {
                                     let width = ui.available_width();
                                     let mut y = 0.;
                                     for c in lane {
-                                        let h = card_height(c, false);
+                                        let h = if p.comic() {
+                                            card_text(c, &self.crew).height(ui.painter(), width - 2., p) + 2.
+                                        } else {
+                                            card_height(c, false)
+                                        };
                                         let target =
                                             follow.as_ref().is_some_and(|(id, _)| id == c.id());
                                         if target || y + h >= view.top() && y <= view.bottom() {
@@ -1181,6 +1246,10 @@ impl Studio {
             self.control("restore_card", "", json!({"task_id":id}));
         }
         if let Some(id) = clicked {
+            // With the task beside it the Board may only have room for one lane.
+            if let Some(c) = self.board.all.get(&id) {
+                self.lane = c.lane;
+            }
             self.open_task(&id, 4);
         }
         if !self.creating
@@ -1231,7 +1300,7 @@ impl Studio {
     /// Moves a card through the room's one move operation and offers Undo
     /// once the room confirms it. Goal moves reach the whole goal tree, so
     /// they are changed back from the goal bar instead.
-    fn move_card(&mut self, c: &Card, lane: usize) {
+    pub(super) fn move_card(&mut self, c: &Card, lane: usize) {
         if lane == DELETE_CARD {
             self.control("delete_card", "", json!({"task_id":c.id()}));
         } else {
@@ -1272,11 +1341,7 @@ impl Studio {
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(egui::pos2(area.center().x, area.bottom() - 46.))
             .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(p.layer())
-                    .stroke((1., p.line))
-                    .corner_radius(8.)
-                    .inner_margin(Margin::symmetric(12, 6))
+                design::boxed(p, 10)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(Label::new(T::new(text).color(p.ink)).truncate());
@@ -1296,366 +1361,6 @@ impl Studio {
         } else {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64((SHOWN - (now - since)).max(0.05)));
-        }
-    }
-
-    pub(super) fn details(&mut self, ui: &mut egui::Ui, p: Paint) {
-        ui.horizontal(|ui| {
-            if ui.button("Back").clicked() {
-                self.select("");
-            }
-            ui.label(
-                T::new(format!("#{}", self.selected))
-                    .monospace()
-                    .color(p.quiet),
-            );
-        });
-        let Some(c) = self.board.all.get(&self.selected).cloned() else {
-            if !self.note.is_empty() {
-                ui.text_edit_multiline(&mut self.note);
-            }
-            return;
-        };
-        let t = &c.data;
-        ScrollArea::vertical().id_salt(("task",c.id())).show(ui,|ui|{
-            if self.native && c.lane==3{
-                ui.label(design::title(if t["approved"].is_string(){"Approved"}else{"Your decision"},22.));
-                if items(&self.inspected,"turns").is_empty()||ui.ctx().content_rect().width()<1030.{
-                    ui.label(design::title(field(t,"title"),17.));
-                }
-                if !t["approved"].is_string(){ui.colored_label(p.stages[3],"Waiting for your review");}
-            }else{
-            ui.label(design::title(field(t,"title"),21.));
-            ui.horizontal_wrapped(|ui|{
-                ui.colored_label(p.stages[c.lane],TITLES[c.lane]);
-                ui.label(if c.owner().is_empty(){"Unassigned"}else{c.owner()});
-                ui.label(T::new(format!("P{}",c.priority)).monospace().color(p.quiet));
-                if self.native && t["job"].is_null() && t["edit"].is_null() && matches!(c.lane,0|1|2) && c.owner()!="team" && self.note.is_empty() && ui.small_button("Edit").clicked(){
-                    let joined=|k:&str|items(t,k).iter().filter_map(V::as_str).collect::<Vec<_>>().join(", ");
-                    self.draft=Draft{
-                        editing:Some(t.clone()),title:field(t,"title").to_owned(),details:field(t,"details").to_owned(),
-                        owner:c.owner().to_owned(),paths:joined("paths"),area:joined("labels"),depends:joined("depends_on"),
-                        step:field(t,"next_action").to_owned(),priority:Some(c.priority as u8)
-                    };
-                    self.new_task();
-                }
-            });
-            }
-            if !field(t,"execution_state").is_empty(){ui.label(field(t,"execution_state").replace('_'," "));}
-            let recorded=!items(&self.inspected,"turns").is_empty();
-if self.tab==4 && ui.button(if recorded{"View run"}else{"Activity"}).clicked(){self.tab=6;}
-if self.native{
-    if let Some(draft)=t["job"]["draft"].as_str(){ui.colored_label(p.focus,draft);}
-    if let Some(warning)=t["job"]["scope_warning"].as_str(){ui.colored_label(p.stages[2],warning);}
-    if let Some(state)=t["job"]["state"].as_str(){
-        ui.horizontal_wrapped(|ui|{
-            if matches!(state,"running"|"queued"){
-                if text_button(ui,"Pause task",false,p,self.available()){self.control("pause_task","",json!({"task_id":c.id()}));}
-            }else{
-                if text_button(ui,if state=="interrupted"{"Resume"}else{"Retry"},true,p,self.available()){self.control("retry","",json!({"task_id":c.id(),"run":true}));}
-                if text_button(ui,"Cancel run",false,p,self.available()){self.control("drop_job","",json!({"task_id":c.id()}));}
-            }
-        });
-    }
-}
-            let expanded_review=self.native&&c.lane==3&&c.owner()!="team"&&ui.ctx().content_rect().width()>=1030.;
-            let brief=field(t,"details");
-            if !brief.is_empty(){
-                ui.add_space(4.);
-                if let Some((index,_))=brief.char_indices().nth(170){
-                    let head=&brief[..index];
-                    ui.label(format!("{}…",&brief[..head.rfind(char::is_whitespace).unwrap_or(index)]));
-                    ui.collapsing("More",|ui|ui.label(brief));
-                }else{ui.label(brief);}
-            }
-            if !expanded_review&&!field(t,"next_action").is_empty(){ui.add_space(5.);ui.strong("Next action");ui.label(field(t,"next_action"));}
-            if !items(t,"depends_on").is_empty(){
-                ui.strong("Prerequisites");
-                for id in items(t,"depends_on").iter().filter_map(V::as_str){
-                    let label=self.board.all.get(id).map(|it|field(&it.data,"title")).unwrap_or(id);
-                    if ui.link(label).clicked(){self.select(id);}
-                }
-            }
-            if !items(t,"paths").is_empty(){ui.strong("Reserved paths");for path in items(t,"paths"){ui.monospace(path.as_str().unwrap_or(""));}}
-            for review in self.board.reviews.values().filter(|v|v["task_id"]==c.id()){
-                ui.separator();ui.strong(format!("Review by {}  ·  {}",field(review,"reviewer"),field(review,"status")));
-                ui.label(field(review,"findings"));
-            }
-            ui.separator();
-            let active_team=(!self.hosted||self.native) && c.lane==1 && c.owner()=="team";
-            if (!self.hosted||self.native) && (active_team || (matches!(c.lane,0|2) && (c.owner().is_empty()||c.owner()=="team") && field(t,"recipient").is_empty())) {
-egui::CollapsingHeader::new(if active_team{"Team run"}else{"Team options"}).default_open(active_team).show(ui,|ui|{
-                    if active_team {
-                        if self.team["id"]==c.id(){
-                            ui.label(field(&self.team,"phase"));
-                            if let Some(key)=self.team["pair"].as_str(){
-                                ui.label("Pairing code, valid for 5 minutes");
-                                ui.horizontal(|ui|{
-                                    ui.monospace(key);
-                                    if ui.small_button("Copy code").clicked(){ui.ctx().copy_text(key.into());}
-                                });
-                                ui.collapsing("How to pair",|ui|{
-                                    ui.small("On the signed-in Hyper-V host, open the ZeroCollab installation folder and run the pairing script with a PowerShell Direct session to this VM, then enter the code.");
-                                    ui.monospace(".\\Connect-ZeroCollabTeam.ps1 -Session $guest");
-                                });
-                            }else if self.team["paired"]==true {ui.small("Paired worker");}
-                        }else{ui.label("Claimed in another window or interrupted. Stop to release.");}
-                        if text_button(ui,"Stop team",false,p,self.available()){
-                            self.change(json!({"action":"team_stop","task_id":c.id()}));
-                        }
-                    }else{
-                        let ready=self.available() && self.team.is_null() && self.note.is_empty() && !self.board.paused;
-                        let entry=if self.native{V::Null}else{self.attach_note(ui,p)};
-                        if let Some(project)=&mut self.lab_project {
-ui.label("Paired Rust lab");
-                            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-                                ui.monospace(crate::data_root(base).join("Labs").display().to_string());
-                            }
-                            let caption=ui.strong("Lab project");
-                            ui.add(TextEdit::singleline(project).hint_text("Folder name").desired_width(f32::INFINITY)).labelled_by(caption.id);
-                            let name=project.trim().to_owned();
-                            ui.horizontal_wrapped(|ui|{
-                                if text_button(ui,"Pair Rust lab",true,p,ready&&!name.is_empty()){
-                                    self.change(json!({"action":"team_start","task_id":c.id(),"paired":true,"project":name,"entry":entry}));
-                                }
-                                if ui.button("Discussion only").clicked(){self.lab_project=None;}
-                            });
-                        }else if self.native{
-
-                            if text_button(ui,"Rust lab",false,p,ready&&self.runtime["link"]["used"].is_null()){self.lab_project=Some(String::new());}
-                        }else{
-
-                            ui.add_space(4.);
-                            ui.horizontal_wrapped(|ui|{
-                                for (label,paired) in [("Run team",false),("Pair worker",true)]{
-                                    if (!paired||cfg!(windows))&&text_button(ui,label,!paired,p,ready){
-                                        self.change(json!({"action":"team_start","task_id":c.id(),"paired":paired,"entry":entry}));
-                                    }
-                                }
-                                if cfg!(windows)&&text_button(ui,"Rust lab",false,p,ready){self.lab_project=Some(String::new());}
-                            });
-                        }
-                    }
-                });
-                if c.lane==2 && let Some(ev)=self.trail.first(){ui.colored_label(p.stages[2],field(ev,"body"));}
-                ui.separator();
-            }
-            if self.native && t["edit"].is_object() && matches!(c.lane,3|4){
-                ui.strong(field(&t["edit"],"path"));
-
-                if text_button(ui,"Inspect file change",true,p,self.available() && !self.files.dirty()){
-                    self.change(json!({"action":"files","op":"review","task_id":c.id()}));
-                }
-                return;
-            }
-            if self.native && !active_team && t["edit"].is_null() && self.note.is_empty() && t["job"]["state"]!="running"{
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("Delete").clicked(){
-                        self.move_card(&c, DELETE_CARD);
-                    }
-                    if c.lane==4{
-                        if ui.button("Reopen").clicked(){self.move_card(&c,0);}
-                        if ui.button("Archive").clicked(){self.control("archive_card","",json!({"task_id":c.id()}));}
-                    }else{
-                        ui.menu_button("Move to",|ui|{
-                            for (i,stage) in TITLES.iter().enumerate(){
-                                let label = if approves_on_move(&c, i) { "Approve and close" } else { *stage };
-                                if i!=c.lane && ui.button(label).clicked(){
-                                    self.move_card(&c,i);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-            if c.lane!=4 && !active_team{
-                let reviewing=(!self.hosted||self.native) && c.lane==3;
-                let recipient=field(t,"recipient");
-                if reviewing {
-                    ui.strong("Submitted evidence");
-                    if let Some(body)=t["evidence"].as_str(){
-                        if expanded_review{
-
-                            ui.small(format!("Submission   {}",field(t,"submitted").chars().take(12).collect::<String>()));
-                        }else if recorded{
-
-                            ui.collapsing("Full submission",|ui|ui.label(body));
-                        }else{ui.label(body);}
-                    }
-                    else if t["submitted"].is_null(){ui.label("Manual review");}else{ui.colored_label(p.stages[2],"The original evidence is missing or changed. Review is unavailable.");}
-                    ui.separator();
-                }
-                let current_digest=if reviewing {field(t,"submitted")} else {""};
-                if self.note.is_empty() && self.review_digest!=current_digest {current_digest.clone_into(&mut self.review_digest);}
-                let stale=self.review_digest!=current_digest;
-                if stale {ui.colored_label(p.stages[2],"This task changed. Copy or discard the old note before continuing.");}
-                let active=self.available() && (!reviewing || t["evidence"].is_string()) && !stale;
-                let caption=if reviewing{"Review decision"}else if t["job"].is_object(){"New direction"}else{"Add a note"};
-                let entry=ui.add_enabled(active||stale,TextEdit::multiline(&mut self.note).hint_text(caption).desired_rows(2).desired_width(f32::INFINITY));
-                entry.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::TextEdit,entry.enabled(),caption));
-                let note=!self.note.trim().is_empty();
-
-                ui.horizontal_wrapped(|ui|{
-                    if note&&ui.small_button("Discard note").clicked(){self.note.clear();return;}
-                    if self.native && t["job"].is_object() && text_button(ui,"Steer",true,p,active&&note){
-                        self.control("steer_task","",json!({"task_id":c.id(),"text":self.note}));return;
-                    }
-                    let mut command=None;
-                    if self.hosted&&!self.native {
-                        if text_button(ui,"Save note",false,p,active&&note){command=Some(json!({"action":"update"}));}
-                        if !c.owner().is_empty()&&text_button(ui,"Start owner",true,p,active&&self.runtime["paused"]==false){
-                            command=Some(json!({"action":"update","start":true}));
-                        }
-                    }else if self.native&&!recipient.is_empty(){ui.label(format!("Waiting for @{recipient} to accept"));}else if !recipient.is_empty(){
-                        ui.label(format!("Offered to {recipient}"));
-                        if text_button(ui,"Accept handoff",true,p,active&&!note){
-                            command=Some(json!({"action":"accept","owner":recipient}));
-                        }
-                        if text_button(ui,"Withdraw",false,p,active&&!note){
-                            command=Some(json!({"action":"update","owner":c.owner(),"update":"Handoff withdrawn"}));
-                        }
-                    }else if c.lane==3{
-                        if t["approved"].is_string(){
-                            if text_button(ui,"Mark done",true,p,active){command=Some(json!({"action":"update","status":"done"}));}
-                        }else{
-                            for (action,name) in [("approve",if self.native{"Approve result"}else{"Accept evidence"}),("revise","Request changes")]{
-                                if text_button(ui,name,action=="approve",p,active&&note){
-                                    command=Some(json!({"action":action,"digest":t["submitted"],"reviewer":"user"}));
-                                }
-                            }
-                        }
-                    }else{
-                        if note&&text_button(ui,"Save note",false,p,active){command=Some(json!({"action":"update"}));}
-                        if c.lane==1&&text_button(ui,"Submit for review",true,p,active&&note){
-                            command=Some(json!({"action":"submit","reviewer":"user"}));
-                        }
-                        if !self.native || note {for (i,label) in [(0,"Reopen"),(1,"Work"),(2,"Block")]{
-                            if c.lane!=i&&text_button(ui,label,false,p,active&&(i!=1||!c.owner().is_empty())){command=Some(json!({"action":"update","status":LANES[i]}));}
-                        }}
-                    }
-                    if let Some(mut data)=command{
-                        data["task_id"]=json!(c.id());
-                        if data.get("update").is_none(){data["update"]=json!(self.note);}
-                        self.change(data);
-                    }
-                });
-                if self.hosted && !reviewing && c.owner()!="team" {
-                    if self.native && c.lane==1 && t["job"].is_null() {
-                        ui.label(if c.owner().is_empty(){"No turn is running. Assign an owner to start one."}else{"No turn is running for this task."});
-                    }
-                    if self.native && c.lane != 2 && !c.owner().is_empty() && t["job"].is_null() {
-                        ui.horizontal_wrapped(|ui|{
-                            if let Some(path)=self.settings["repository"].as_str().filter(|s|!s.is_empty()) && text_button(ui,"Run in project",true,p,active&&!note){
-                                self.change(json!({"action":"update","start":true,"task_id":c.id(),"folder":path,"run":true}));
-                            }
-                            for (k,direct) in [("Delegate and review",false),("Ask once",true)] {
-                            if text_button(ui,k,!direct,p,active&&!note){ self.change(json!({"action":"update","start":true,"run":true,"direct":direct,"task_id":c.id()})); }
-                        }});
-                    }
-                    self.assignment(ui,p,t);
-                }
-                if !self.hosted && c.lane!=3 && recipient.is_empty(){
-                    let assign=c.owner().is_empty();
-                    let owner=ui.label("New owner");
-                    ui.horizontal_wrapped(|ui|{
-                        ui.add_enabled(active,TextEdit::singleline(&mut self.new_owner).desired_width(135.).hint_text("Handle")).labelled_by(owner.id);
-                        let ready=active&&!self.new_owner.trim().is_empty()&&!note&&!self.new_owner.trim().eq_ignore_ascii_case(c.owner());
-                        if text_button(ui,if assign {"Assign"}else{"Offer handoff"},false,p,ready){
-                            self.change(json!({"action":if assign {"update"}else{"delegate"},"owner":self.new_owner,"task_id":c.id()}));
-                        }
-                    });
-                }
-            }
-            if self.native{self.exception(ui,p,c.id());}
-            let events=if self.hosted{items(t,"updates")}else{&self.trail};
-            if events.is_empty()||expanded_review{return;}
-            ui.separator();egui::CollapsingHeader::new("Task history").default_open(false).show(ui,|ui|{for entry in events{
-                let (actor,body)=if self.hosted{(field(entry,"by"),field(entry,"text"))}else{(field(entry,"actor"),field(entry,"body"))};
-                ui.colored_label(p.quiet,format!("{actor}   {}",field(entry,"kind")));
-                ui.label(body);
-            }});
-        });
-    }
-
-    pub(super) fn compose(&mut self, ctx: &egui::Context, p: Paint) {
-        let active = self.available() && self.modal_project == self.board.project;
-        let mut open = true;
-        let editing = self.draft.editing.is_some();
-        let caption = if editing { "Edit task" } else { "New task" };
-        egui::Window::new(caption).title_bar(false).collapsible(false).resizable(false).default_width(512.).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
-ui.label(design::title(caption,22.));
-            egui::ScrollArea::vertical().id_salt(("task_fields",editing)).max_height((ctx.content_rect().height()-160.).max(96.)).auto_shrink([false,true]).show(ui,|ui|{
-            ui.add_enabled_ui(active,|ui|{
-                if !editing{let starts=[("Blank",""),("Research","State a testable claim, find contrary evidence and cite primary sources."),("Development","Reproduce the issue, implement the change and report the tests."),("Creative","Sketch two directions, compare tradeoffs and develop the stronger one.")];
-                let standard=starts.iter().any(|(_,s)|*s==self.draft.step);
-                ui.horizontal_wrapped(|ui|{
-                    for (key,s) in starts{
-                        if ui.add_enabled(standard,egui::Button::selectable(s==self.draft.step,key)).on_disabled_hover_text("Clear the custom next action to use a starter.").clicked(){self.draft.step=s.to_owned();}
-                    }
-                });
-                }
-                line(ui,"Title",&mut self.draft.title,"A concrete deliverable");
-                let details=ui.label("Details");
-                ui.add(TextEdit::multiline(&mut self.draft.details).desired_rows(4).desired_width(f32::INFINITY).hint_text("Describe the goal and the evidence you want back.")).labelled_by(details.id);
-                if self.native{
-ui.horizontal_wrapped(|ui|{
-    ui.label("Owner");
-    ui.selectable_value(&mut self.draft.owner,String::new(),"Unassigned");
-    for (key,m) in self.runtime["agents"].as_object().into_iter().flatten(){
-        if m["archived"]!=true{ui.selectable_value(&mut self.draft.owner,key.clone(),key);}
-    }
-});
-}else{line(ui,"Owner",&mut self.draft.owner,"Optional handle");}
-                line(ui,"Next action",&mut self.draft.step,"First step");
-                ui.horizontal_wrapped(|ui|{
-                    ui.label("Priority");
-                    let value=self.draft.priority.get_or_insert(3);
-                    for level in 1..=5{
-                        ui.selectable_value(value,level,format!("P{level}"));
-                    }
-
-                });
-                ui.collapsing("Files and prerequisites",|ui|{
-                    if self.native{line(ui,"Areas",&mut self.draft.area,"Research, UX, Runtime");}
-                    line(ui,"Reserved paths",&mut self.draft.paths,"Comma-separated, relative to the project");
-                    let own=self.draft.editing.as_ref().map(|t|field(t,"id").to_owned());
-                    prerequisites(ui,&mut self.draft.depends,&self.board.all,own.as_deref());
-                });
-            });
-            if !self.error.is_empty(){ui.colored_label(p.stages[2],&self.error);}
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui|{
-                let ready=active&&!self.draft.title.trim().is_empty();
-                let run=!editing&&self.native&&!self.draft.owner.is_empty()&&text_button(ui,"Create and run",true,p,ready);
-                if text_button(ui,if editing{"Save changes"}else{"Create task"},editing||self.draft.owner.is_empty()||!self.native,p,ready)||run{
-                    let d=&self.draft;
-                    let mut data=json!({"action":"create","start":run,"run":run,"folder":self.settings["repository"].as_str().filter(|s|run && !s.is_empty()),"title":d.title,"owner":d.owner,"details":d.details,
-                        "priority":d.priority.unwrap_or(3),"labels":split(&d.area),"paths":split(&d.paths),"depends_on":split(&d.depends),"next_action":d.step});
-                    if let Some(t)=&d.editing{
-                        data["action"]=json!("update");
-                        data["task_id"]=t["id"].clone();
-                        data["edited_at"]=t["updated"].clone();
-                        for key in ["owner","title","details","next_action","priority","labels","paths","depends_on"]{
-                            if data[key]==t[key]{data.as_object_mut().unwrap().remove(key);}
-                        }
-                    }
-                    self.change(data);
-                }
-                if ui.add_enabled(!self.pending,Button::new("Discard")).clicked(){open=false;}
-            });
-        });
-        if !self.pending && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if editing {
-                open = false;
-            } else {
-                self.creating = false;
-            }
-        }
-        if !open {
-            self.creating = false;
-            self.draft = Draft::default();
         }
     }
 }
