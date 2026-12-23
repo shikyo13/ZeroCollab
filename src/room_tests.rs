@@ -2,6 +2,8 @@ use super::*;
 use decisions::linework_activity;
 use scheduler::claim;
 
+#[path = "room_handout_tests.rs"]
+mod handing_out;
 #[path = "room_member_tests.rs"]
 mod leaving;
 
@@ -189,6 +191,11 @@ fn concurrent_project_assignments_resume_with_evidence_and_ignore_idle_cards() -
         "goal",
         json!({"goal_id":id,"action":"steer","evidence":"compare the tail"}),
     )?;
+    // The lead hears it right away and goes back to waiting.
+    let told = take(&mut room, 3)?;
+    assert_eq!(told["provider"], "codex");
+    assert!(text(&told, "prompt").contains("compare the tail"));
+    deliver(&mut room, &told, "continue", "")?;
     deliver(&mut room, &second, "finish", "result-B")?;
     let revised = take(&mut room, 3)?;
     assert_eq!(revised["provider"], second["provider"]);
@@ -4078,7 +4085,7 @@ fn peer_transfer_needs_the_recipient_and_retains_attribution() -> Result<()> {
         )
     };
     assert!(act(b, "claim", "").is_err());
-    assert_eq!(act(a, "delegate", "opus")?["pending"], "opus");
+    assert_eq!(act(a, "offer", "opus")?["pending"], "opus");
     let before = act(b, "get", "")?;
     assert_eq!(before["items"][0]["owner"], "codex");
     assert_eq!(before["items"][0]["pending"], "opus");

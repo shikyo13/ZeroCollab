@@ -24,6 +24,8 @@ mod checks;
 mod decisions;
 #[path = "room_files.rs"]
 mod files;
+#[path = "room_handout.rs"]
+mod handout;
 #[path = "room_import.rs"]
 mod legacy;
 #[path = "room_materials.rs"]
@@ -212,6 +214,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
     tx.execute_batch(materials::SCHEMA)?;
     tx.execute_batch(browser::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
+    tx.execute_batch(handout::SCHEMA)?;
     // Chat uses the same durable queue and receipt foreign keys as tasks.
     // Keep its rows for audit and retry, outside the board and approval inbox.
     // Import only unmodified legacy questions, never an assignment with a

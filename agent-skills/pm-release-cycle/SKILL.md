@@ -1,7 +1,7 @@
 ---
 name: pm-release-cycle
 description: Use when choosing what ships, after a release installs, when the user asks for status, or when the board needs triage.
-version: 5
+version: 6
 ---
 
 # Releases and board (coordinator)
@@ -19,6 +19,7 @@ Short and plain: done (verified live), in progress, blocked. Say when you observ
 ## Board
 
 - Work the milestones in order, one owner each. Everything else waits.
+- Put owners to work yourself: hand out the cards on the board with `action: delegate` and their `task_id`. Naming an owner starts nobody.
 - Close duplicates and superseded work with close_reason and a pointer.
 - One working task per agent; defer the rest with a reason.
 - Turn down any request for a test, check, guard, review round or step that doesn't fix a problem the user has hit, and name it in chat.

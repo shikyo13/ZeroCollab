@@ -11,7 +11,7 @@
 | Console look | [Drawing pieces](../src/studio/console.rs), [hardware parts](../src/studio/console/sheet.rs), [pages](../src/studio/console/) |
 | Motion | [Shared movements](../src/studio/motion.rs), [how robots move](../src/studio/poses/rig.rs), [page turn](../src/studio/page_turn.rs), [cards that flip](../src/studio/turning.rs), [cards that change column](../src/studio/board_motion.rs), [approval splash](../src/studio/cheer.rs), [displays lighting up](../src/studio/console/warm.rs) |
 | Artwork | [Pose cut-outs](../art/poses.py), [their eyes](../art/eyes.py), [head cut-outs](../art/heads.py), [3D heads](../art/crew.py), [console materials](../art/materials.py), [jog wheel](../art/console.py) |
-| Durable work | [Rooms](../src/room.rs), [queue](../src/room_scheduler.rs), [changes](../src/room_ops.rs), [leaving the team](../src/room_members.rs) |
+| Durable work | [Rooms](../src/room.rs), [queue](../src/room_scheduler.rs), [handing out work](../src/room_handout.rs), [changes](../src/room_ops.rs), [leaving the team](../src/room_members.rs) |
 | Research record | [Decisions](../src/room_decisions.rs), [material](../src/room_materials.rs), [backups](../src/room_backup.rs) |
 | Tools | [Providers](../src/providers.rs), [workers](../src/bin/), [agent skills](../agent-skills/) |
 | Verification and distribution | [Tests](../tests/), [room tests](../src/room_tests.rs), [Windows installer](../installer.wxs) |

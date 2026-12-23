@@ -1,7 +1,7 @@
 ---
 name: room-board-flow
 description: Use when taking, updating, handing off, deferring or closing a board task, or when a turn starts or ends with work you own.
-version: 3
+version: 4
 ---
 
 # Board flow
@@ -25,7 +25,7 @@ The board is the team's only backlog and the user's view of the work. Keep it tr
 Do exactly one of these:
 - keep working;
 - yield with the reason recorded on the task (waiting on a named person, review or event), using `wait` when it's the user;
-- release or transfer the task.
+- release the task, or offer it to a teammate (`room_task` with `action: offer`).
 
 A closing "I'll..." in chat is not a next step. Put it in `next_action`.
 
@@ -34,6 +34,17 @@ A closing "I'll..." in chat is not a next step. Put it in `next_action`.
 - **Delivered work** closes as `done` only after its owner's live check passes on the installed release. Record `evidence.installation` and `evidence.acceptance` in the same turn the check passes.
 - **Duplicate, superseded, parked or won't-do work** closes with `close_reason` and `close_pointer` (the task or decision that carries it), available from backend series 7. It claims no delivery. Before that is installed, defer the task with the reason and pointer in its next action.
 - Never invent evidence to get past a gate. If a gate blocks an honest close, say why on the task and tell the coordinator.
+
+## Handing out work
+
+Handing out cards is the lead's job, never the user's.
+
+- Start a teammate with `room_turn` (`action: delegate`, `tasks`) or `room_task` (`action: delegate`). Both start the work at once, for several teammates together, while your own turn goes on.
+- **A card that is already on the board is handed out with its `task_id`.** Never describe it again as a new card. It keeps its title, text, labels, priority and history, and what you add in `details` is kept as the assignment.
+- Hand out first, then do your own part. Nobody should wait for your turn to end.
+- Read the answer. It says for each card whether it starts now, is queued behind another one or waits for a dependency. If a card is done, taken, or its teammate is stopped or gone, nothing of that call starts: correct it and repeat the call. Work that is already under way is not started again.
+- An owner, a note or the status `working` starts nobody.
+- When your turn ends, choose `continue` to wait. You are woken with the results, or at once when the user gives a new direction. The assignments go on meanwhile.
 
 ## Handing off and asking
 

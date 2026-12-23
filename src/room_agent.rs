@@ -196,7 +196,9 @@ pub(super) fn reveal(db: &Connection, panel: &str, stage: i64, ending: bool) -> 
 
 // The tool call is a turn-scoped choice, not an execution receipt. The
 // scheduler commits it with the answer after checking identity and steering.
-fn choose_turn(tx: &Connection, key: &str, args: &V, info: &V) -> Result<V> {
+// Only assignments to teammates start right here.
+fn choose_turn(lead: &handout::Lead, args: &V) -> Result<V> {
+    let (tx, key, info) = (lead.db, lead.token, lead.info);
     let mut choice = crate::protocol::arguments("room_turn", args.clone())?;
     let action = text(&choice, "action").to_owned();
     let phase: String = tx.query_row(
@@ -224,11 +226,19 @@ fn choose_turn(tx: &Connection, key: &str, args: &V, info: &V) -> Result<V> {
                 .context("Supply tasks for parallel work or use handoff with a recipient")?;
             for task in tasks {
                 ensure!(
-                    !text(task, "to").trim().trim_start_matches('@').is_empty()
-                        && (!text(task, "title").trim().is_empty() || !text(task, "details").trim().is_empty()),
-                    "Supply a recipient and either title or details for each assignment"
+                    !text(task, "to").trim_start_matches('@').is_empty()
+                        && ["task_id", "title", "details"].iter().any(|key| !text(task, key).is_empty()),
+                    "Supply a recipient and either task_id or title and details for each assignment"
                 );
             }
+        }
+        "finish" if phase == "project" => {
+            let open = handout::open_work(tx, lead.task)?;
+            ensure!(
+                open.is_empty(),
+                "Assignments are still at work: {}. Choose continue to wait for their results. A queued one you no longer need can be released first.",
+                open.join(", ")
+            );
         }
         "delegate" | "handoff" => ensure!(!recipient.is_empty(), "Choose a team handle for the 'to' field"),
         "deliver" => {
@@ -244,6 +254,16 @@ fn choose_turn(tx: &Connection, key: &str, args: &V, info: &V) -> Result<V> {
         choice.as_object_mut().unwrap().remove("vote");
     }
     choice.as_object_mut().unwrap().remove("action");
+    let mut receipt = json!({"staged":action,"executed":false,"delivery":"With your final reply"});
+    if action == "delegate"
+        && phase == "project"
+        && let Some(work) = choice["tasks"].as_array()
+    {
+        let started = lead.hand_out(work)?;
+        choice["started"] = started.iter().map(|card| card["task_id"].clone()).collect();
+        receipt = json!({"staged":action,"executed":true,"assignments":started,
+            "next":"They work while you go on. After your reply the room wakes you with their results, or at once for a new direction from the user."});
+    }
     let binding = json!({"token":key,"report":choice});
     ensure!(
         tx.execute(
@@ -252,7 +272,7 @@ fn choose_turn(tx: &Connection, key: &str, args: &V, info: &V) -> Result<V> {
         )? == 1,
         "Superseded turn"
     );
-    Ok(json!({"staged":action,"executed":false,"delivery":"With your final reply"}))
+    Ok(receipt)
 }
 
 fn invoke(
@@ -283,6 +303,15 @@ fn invoke(
             .any(|k| !text(args, k).is_empty() || args[*k].is_number()),
         _ => false,
     };
+    let lead = handout::Lead {
+        db: tx,
+        c: &c,
+        token: key,
+        task,
+        actor,
+        info,
+    };
+    let mut standing = V::Null;
     let result = match name {
         _ if sealed && external => {
             let context = json!({"channel":channel,"folder":info["folder"],"review_root":info["review_root"]});
@@ -292,7 +321,7 @@ fn invoke(
             )?;
             json!({"sealed":true,"pending":tx.last_insert_rowid(),"executed":false,"delivery":"After reveal"})
         }
-        "room_turn" => choose_turn(tx, key, args, info)?,
+        "room_turn" => choose_turn(&lead, args)?,
         "room_update" => {
             let kind = text(args, "kind");
             let body = text(args, "text");
@@ -323,7 +352,7 @@ fn invoke(
             ensure!(
                 matches!(
                     action,
-                    "claim" | "update" | "create" | "delegate" | "accept" | "release"
+                    "claim" | "update" | "create" | "delegate" | "offer" | "accept" | "release"
                 ),
                 "Unknown task operation {action}"
             );
@@ -387,51 +416,55 @@ fn invoke(
                     Workspace::apply_in(tx, revision(&tx)?, &cmd)?;
                     cmd = V::Null;
                 }
-                "delegate" if target == task => {
-                    let to = text(args, "owner");
-                    let body = if text(args, "details").is_empty() {
-                        text(args, "update")
-                    } else {
-                        text(args, "details")
-                    };
-                    let title = text(args, "title");
-                    let subject = if title.is_empty() { body } else { title };
-                    let child = if subject.is_empty() {
-                        let (title, details): (String, String) = tx.query_row(
-                            "SELECT title,details FROM work WHERE id=?1",
-                            [&task],
+                "update" if cmd["status"] == "working" && cmd["next_action_state"] != "ready" => {
+                    let (owner, has_turn): (String, bool) = tx
+                        .query_row(
+                            "SELECT owner,EXISTS(SELECT 1 FROM jobs WHERE task=work.id) FROM work WHERE id=?1",
+                            [target],
                             |r| Ok((r.get(0)?, r.get(1)?)),
-                        )?;
-                        ops::create(tx, &title, &details, to)?
-                    } else {
-                        ops::create(tx, subject, body, to)?
-                    };
-                    tx.execute(
-                        "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
-                        params![task, child],
-                    )?;
-                    ops::assignment_fields(tx, &c, &child, args)?;
-                    let mut extra = json!({"parent":task,"channel":channel,"scope_warning":providers::scope_warning(body)});
-                    extra["folder"] = info["folder"].clone();
-                    let phase = if extra["folder"].is_string() {
-                        "project"
-                    } else {
-                        "answer"
-                    };
-                    scheduler::enqueue(tx, &c, &child, to, (phase, "Agent assignment"), 0, &extra)?;
-                    activity(tx, &task, &actor, "delegate", &format!("@{to} · {child}"))?;
-                    cmd = json!({"created":child});
+                        )
+                        .optional()?
+                        .context("Task no longer exists")?;
+                    ensure!(
+                        cmd["owner"] == actor
+                            || cmd["owner"].is_null() && (owner == actor || has_turn),
+                        "Nobody starts because a card stands on Working. Hand it out with action delegate, task_id and owner."
+                    );
+                }
+                "delegate" => {
+                    let mut work = args.clone();
+                    work["to"] = args["owner"].clone();
+                    work["task_id"] = json!(if target == task { "" } else { target });
+                    if text(args, "details").is_empty() {
+                        work["details"] = args["update"].clone();
+                    }
+                    standing = lead.hand_out(&[work])?.remove(0);
+                    cmd = json!({"created":standing["task_id"]});
                 }
                 "accept" => {
                     cmd["owner"] = json!(actor);
                 }
                 _ => {}
             }
+            // The planning and review steps of a card need a second provider.
+            // Without one its owner simply gets a working turn.
+            if cmd["next_action_state"] == "ready" {
+                let owner = match cmd["owner"].as_str() {
+                    Some(owner) => owner.to_owned(),
+                    None => {
+                        tx.query_row("SELECT owner FROM work WHERE id=?1", [target], |r| r.get(0))?
+                    }
+                };
+                let folder = handout::workspace(info);
+                if folder.is_string() && scheduler::alone(&c, &owner) {
+                    cmd["folder"] = folder.clone();
+                }
+            }
             let id = if cmd.is_null() {
                 task.to_owned()
             } else if let Some(id) = cmd["created"].as_str() {
                 id.to_owned()
-            } else if matches!(action, "delegate" | "accept") {
+            } else if matches!(action, "offer" | "accept") {
                 files::guard(tx, &cmd)?;
                 let recipient = text(&cmd, "owner").trim_start_matches('@').to_owned();
                 ensure!(
@@ -439,7 +472,8 @@ fn invoke(
                     "Choose a teammate for the transfer"
                 );
                 cmd["owner"] = json!(recipient);
-                if action == "delegate" {
+                if action == "offer" {
+                    cmd["action"] = json!("delegate");
                     ensure!(
                         tx.query_row(
                             "SELECT owner=?1 FROM work WHERE id=?2",
@@ -503,7 +537,13 @@ fn invoke(
                     r.get(0)
                 })
                 .optional()?;
-            json!({"task_id":id,"by":actor,"pending":pending})
+            let mut receipt = json!({"task_id":id,"by":actor,"pending":pending});
+            if standing.is_object() {
+                for key in ["to", "state", "note"] {
+                    receipt[key] = standing[key].clone();
+                }
+            }
+            receipt
         }
         "room_followup"
             if action == "resolve"
@@ -643,7 +683,7 @@ fn invoke(
                 );
                 ensure!(goal["id"] == task, "Use room_turn for the current assignment");
                 let op = if action == "complete" { "finish" } else { "block" };
-                let staged = choose_turn(tx, key, &json!({"action":op,"text":args["evidence"]}), info)?;
+                let staged = choose_turn(&lead, &json!({"action":op,"text":args["evidence"]}))?;
                 activity(tx, task, actor, "goal_report", text(args, "evidence"))?;
                 staged
             } else {
@@ -700,7 +740,7 @@ fn invoke(
             let ballot = if stage == 3 && let Some(vote) = args["payload"].get("vote") {
                 match vote.as_str() {
                     Some("YES" | "NO" | "ABSTAIN") => {
-                        choose_turn(tx, key, &json!({"action":"vote","vote":vote}), info)?
+                        choose_turn(&lead, &json!({"action":"vote","vote":vote}))?
                     }
                     _ => json!({"staged":false,"error":"Use YES, NO or ABSTAIN in the vote field"}),
                 }

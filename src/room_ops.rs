@@ -389,6 +389,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 db.execute("UPDATE jobs SET due=unixepoch() WHERE task=?1", [id])? == 1,
                 "Turn already finished"
             );
+            scheduler::redirect(db, id)?;
             decisions::revisit(db, c, id)?;
         }
         "pause_task" => {
@@ -903,6 +904,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         )? == 1,
                         "No active project goal"
                     );
+                    scheduler::redirect(db, task)?;
                     c["goal"]["direction"] = json!(note);
                     decisions::revisit(db, c, task)?;
                     c["goal"]["direction_id"] = json!(activity(db, task, "user", "steer", note)?);
