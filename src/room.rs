@@ -441,7 +441,7 @@ impl Room {
         )?;
         let mut init = defaults();
         let current = config(&self.data.db)?;
-        if b["team"] == "current" {
+        if b["team"] == "current" && self.id != NONE {
             for key in ["agents", "lead", "backup"] {
                 init[key] = current[key].clone();
             }

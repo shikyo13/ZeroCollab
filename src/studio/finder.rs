@@ -221,7 +221,7 @@ fn result(ui: &mut Ui, i: usize, row: &Row, chosen: bool, seek: bool, p: Paint) 
 }
 impl Studio {
     pub(super) fn find_work(&mut self, ctx: &egui::Context, p: Paint) {
-        if !self.native || self.creating || self.zoom.is_some() {
+        if !self.native || self.closed() || self.creating || self.zoom.is_some() {
             return;
         }
         let pages = self.destinations();

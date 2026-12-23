@@ -2,7 +2,7 @@ use super::*;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
 use std::time::{Duration, Instant};
 
-fn step(ctx: &egui::Context, app: &mut Studio, events: Vec<Event>, time: f64) -> egui::FullOutput {
+pub(super) fn step(ctx: &egui::Context, app: &mut Studio, events: Vec<Event>, time: f64) -> egui::FullOutput {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0., 0.), Vec2::new(1280., 800.))),
         time: Some(time),
@@ -14,7 +14,7 @@ fn step(ctx: &egui::Context, app: &mut Studio, events: Vec<Event>, time: f64) ->
     ctx.run(input, |ctx| app.draw(ctx))
 }
 
-fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+pub(super) fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Option<Rect> {
     let update = out.platform_output.accesskit_update.as_ref()?;
     for (_, node) in &update.nodes {
         if node.label() == Some(label)
@@ -29,7 +29,7 @@ fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Option<Rect> {
     None
 }
 
-fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) -> egui::FullOutput {
+pub(super) fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) -> egui::FullOutput {
     *time += 0.02;
     step(
         ctx,
@@ -131,7 +131,7 @@ fn home_and_project_settings_open_from_the_sidebar() {
 }
 
 /// How long a room may take to open or save on a busy machine.
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
 #[test]
 fn mouse_click_send_restores_chat_composer_focus() {

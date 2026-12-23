@@ -135,7 +135,7 @@ fn next_up(ui: &mut Ui, home: &Home, c: &Palette, p: Paint) -> Option<Choice> {
 }
 
 /// Cover colours: ground and rays, on day paper and in the night edition.
-fn sky(night: bool) -> (C, C) {
+pub(super) fn sky(night: bool) -> (C, C) {
     if night {
         (rgb(0x3a2f63), rgb(0x4c3f80))
     } else {

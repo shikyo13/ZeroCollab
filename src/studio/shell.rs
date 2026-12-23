@@ -1,4 +1,4 @@
-use super::*;
+use super::{projects::Entry, *};
 use egui::vec2;
 impl Studio {
     pub(super) fn open_task(&mut self, key: &str, tab: usize) {
@@ -15,8 +15,11 @@ impl Studio {
             self.creating = true;
         }
     }
-    /// Pages in the order they are listed.
+    /// Pages in the order they are listed. All of them belong to a project.
     pub(super) fn destinations(&self) -> Vec<(Page, &'static str)> {
+        if self.closed() {
+            return Vec::new();
+        }
         let native = self.native;
         let mut entries = vec![
             (Page::Board, "Board"),
@@ -65,13 +68,25 @@ impl Studio {
         }
     }
     pub(super) fn first_review(&self) -> Option<String> {
-        items(&self.runtime, "approvals")
-            .iter()
-            .find_map(V::as_str)
-            .map(str::to_owned)
+        projects::first_review(&self.runtime).map(str::to_owned)
     }
     pub(super) fn review_count(&self) -> usize {
-        items(&self.runtime, "approvals").len()
+        projects::review_count(&self.runtime)
+    }
+    /// Where the logo leads, in words.
+    pub(super) fn logo_name(&self) -> &'static str {
+        if self.native {
+            "All projects"
+        } else {
+            "Overview"
+        }
+    }
+    pub(super) fn press_logo(&mut self) {
+        self.page = if self.native {
+            Page::Projects
+        } else {
+            Page::Overview
+        };
     }
     /// The sidebar or header around every page.
     pub(super) fn navigation(&mut self, ctx: &egui::Context, p: Paint, status: &str, paused: bool) {
@@ -113,29 +128,36 @@ impl Studio {
         let mut switch = None;
         let words = button(format!("{short}  ⏷"));
         egui::containers::menu::MenuButton::from_button(words).ui(ui, |ui| {
-            for item in items(&self.admin.value, "projects") {
-                if item["archived"] == true {
-                    continue;
-                }
+            let all = items(&self.admin.value, "projects").iter();
+            let listed: Vec<_> = all.filter(|q| q["archived"] != true).collect();
+            for item in &listed {
                 let active = item["id"] == self.board.project;
                 if ui.selectable_label(active, field(item, "name")).clicked() {
                     if !active {
-                        switch = Some(item["id"].clone());
+                        switch = Some(field(item, "id").to_owned());
                     }
                     ui.close();
                 }
             }
-            ui.separator();
-            if ui.button("Manage projects").clicked() {
-                self.admin.tab = 5;
-                self.page = Page::Rooms;
-                ui.close();
+            if !listed.is_empty() {
+                ui.separator();
             }
-            if ui.button("Overview").clicked() {
-                self.page = Page::Overview;
-                ui.close();
+            if !self.closed() {
+                if ui.button("Manage projects").clicked() {
+                    self.admin.tab = 5;
+                    self.page = Page::Rooms;
+                    ui.close();
+                }
+                let close = ui.button("Close project");
+                if close
+                    .on_hover_text("Its team goes on in the background")
+                    .clicked()
+                {
+                    self.close_project();
+                    ui.close();
+                }
+                ui.separator();
             }
-            ui.separator();
             let busy = self.keep_running();
             if busy && ui.button("Keep running in background").clicked() {
                 ui.ctx()
@@ -154,7 +176,9 @@ impl Studio {
             }
         });
         if let Some(id) = switch {
-            if self.dirty() {
+            if self.page == Page::Projects {
+                self.open_project(&id, Entry::Home);
+            } else if self.dirty() {
                 self.admin.tab = 5;
                 self.page = Page::Rooms;
             } else {
@@ -168,7 +192,11 @@ impl Studio {
     /// The caption of the control that pauses, resumes or starts the team,
     /// whether the team is running, and whether the control can be used.
     pub(super) fn run_state(&self, paused: bool) -> (&'static str, bool, bool) {
-        let running = !paused && (!self.native || self.linked());
+        let running = if self.native {
+            projects::running(&self.runtime)
+        } else {
+            !paused
+        };
         let caption = if running {
             "Pause"
         } else if items(&self.runtime, "jobs")
