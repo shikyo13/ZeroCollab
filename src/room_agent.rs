@@ -435,7 +435,7 @@ fn invoke(
                 files::guard(tx, &cmd)?;
                 let recipient = text(&cmd, "owner").trim_start_matches('@').to_owned();
                 ensure!(
-                    c["agents"].get(&recipient).is_some(),
+                    members::member(&c, &recipient),
                     "Choose a teammate for the transfer"
                 );
                 cmd["owner"] = json!(recipient);
@@ -540,7 +540,7 @@ fn invoke(
                         "Choose a different reviewer and specify the revision"
                     );
                     ensure!(
-                        who == "user" || c["agents"].get(who).is_some(),
+                        who == "user" || members::member(&c, who),
                         "Unknown reviewer"
                     );
                     // A fresh revision replaces the pending request, without losing its history.

@@ -2,6 +2,9 @@ use super::*;
 use decisions::linework_activity;
 use scheduler::claim;
 
+#[path = "room_member_tests.rs"]
+mod leaving;
+
 // Test workers issue the same tools as signed-in providers. Keep the assertion
 // boundary at the scheduler so a reply alone can never supply an operation.
 fn stage_test_action(db: &Connection, token: &str, report: &V) -> Result<()> {

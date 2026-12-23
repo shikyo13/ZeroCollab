@@ -9,22 +9,12 @@ fn owner(db: &Connection, id: &str) -> Result<String> {
     .context("This task is no longer open")
 }
 pub(super) fn lead(c: &V) -> Result<&str> {
-    [text(c, "lead"), text(c, "backup")]
-        .into_iter()
-        .chain(
-            c["agents"]
-                .as_object()
-                .into_iter()
-                .flat_map(|o| o.keys().map(String::as_str)),
-        )
-        .find(|k| enabled(c, k))
+    members::heir(&c["agents"], text(c, "lead"), text(c, "backup"))
+        .filter(|k| enabled(c, k))
         .context("Choose an available manager")
 }
 fn agents(c: &V, name: &str) -> Result<()> {
-    ensure!(
-        c["agents"].get(name).is_some(),
-        "Choose a member of this room"
-    );
+    ensure!(members::member(c, name), "Choose a member of this room");
     Ok(())
 }
 pub(super) fn ticket(
@@ -327,20 +317,26 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         let note = text(cmd, "update");
         ensure!(!note.trim().is_empty(), "Provide feedback to the editor");
         let reviewer:String=db.query_row("SELECT actor FROM receipts WHERE task=?1 AND run=?2 AND phase='review' ORDER BY turn DESC LIMIT 1",params![id,text(&edit,"run")],|row|row.get(0))?;
+        // A reviewer who left is replaced by whoever the editor hands it to.
+        let reviewer = Some(reviewer).filter(|k| members::member(c, k));
         let worker = owner(db, &id)?;
         ensure!(
-            enabled(c, &reviewer) && reviewer != worker && scheduler::task_turns(db, c, &id)? != 1,
+            reviewer.as_deref().is_none_or(|k| enabled(c, k) && k != worker)
+                && scheduler::task_turns(db, c, &id)? != 1,
             "Enable the original reviewer and allow two turns to revise a file"
         );
-        scheduler::enqueue(
-            db,
-            c,
-            &id,
-            &worker,
-            ("correct", "File revision requested"),
-            0,
-            &json!({"worker":worker,"reviewer":reviewer,"findings":note,"replacement":edit["candidate"]}),
-        )?;
+        // Without an owner the card is open again and keeps the feedback.
+        if !worker.is_empty() {
+            scheduler::enqueue(
+                db,
+                c,
+                &id,
+                &worker,
+                ("correct", "File revision requested"),
+                0,
+                &json!({"worker":worker,"reviewer":reviewer,"findings":note,"replacement":edit["candidate"]}),
+            )?;
+        }
     }
     if cmd.get("labels").is_some() {
         let labels = strings(cmd, "labels")?;
@@ -495,6 +491,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         };
                         goal_tree(db, c, id, action)?;
                         if action == "resume" {
+                            members::settle_goal(db, c)?;
                             db.execute("UPDATE jobs SET state='queued',due=unixepoch() WHERE task=?1 AND state='blocked'",[id])?;
                             // Resuming reopens paused cards in the tree; the goal card stays where it was put.
                             db.execute("UPDATE work SET status='working' WHERE id=?1", [id])?;
@@ -675,7 +672,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             agents(c, agent)?;
             c["agents"][agent]["paused"] = json!(op == "stop");
             if op == "stop" {
-                scheduler::interrupt(db, agent, "Teammate stopped")?;
+                scheduler::interrupt(db, agent, scheduler::STOPPED)?;
             }
         }
         "team_draft" => requests::draft(db, c, agent, b)?,
@@ -918,6 +915,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     "block" => "blocked",
                     _ => bail!("Unsupported goal action"),
                 };
+                if action == "resume" {
+                    members::settle_goal(db, c)?;
+                }
                 goal_tree(db, c, task, action)?;
                 if matches!(action, "block" | "complete") {
                     ensure!(!text(b, "evidence").is_empty(), "Evidence required");

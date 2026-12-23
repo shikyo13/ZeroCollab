@@ -28,6 +28,8 @@ mod files;
 mod legacy;
 #[path = "room_materials.rs"]
 pub(crate) mod materials;
+#[path = "room_members.rs"]
+pub(crate) mod members;
 #[path = "room_ops.rs"]
 mod ops;
 #[cfg(windows)]
@@ -530,6 +532,13 @@ impl Room {
                 "Project folder changed"
             );
         }
+        // Git may take a moment, so it is asked before the project is locked.
+        let leaving = action == "control" && op == members::LEFT;
+        let folders = if leaving {
+            members::folders(&self.data.db, text(cmd, "agent"))?
+        } else {
+            Vec::new()
+        };
         let tx = self
             .data
             .db
@@ -564,7 +573,9 @@ impl Room {
         }
         let id = match action {
             "control" => {
-                if op != "run" {
+                if leaving {
+                    members::remove(&tx, &mut c, text(cmd, "agent"), b, &folders)?;
+                } else if op != "run" {
                     ops::control(&tx, &mut c, op, text(cmd, "agent"), b)?;
                 }
                 String::new()
@@ -624,6 +635,10 @@ impl Room {
             }
         }
         save(&tx, &c)?;
+        #[cfg(windows)]
+        if leaving {
+            release::revoke(&tx, &c, text(cmd, "agent"))?;
+        }
         tx.commit()?;
         #[cfg(windows)]
         if action == "pause" || (action == "control" && op == "stop") {
@@ -1205,6 +1220,7 @@ pub(crate) fn run(
                     "journal" => view::journal(&room.data.db, b),
                     "message" => view::message(&room.data.db, b),
                     "page_messages" => view::page_messages(&room.data.db, b),
+                    "member" => members::facts(&room.data.db, text(b, "agent")),
                     "preview" => materials::preview(text(b, "path")),
                     "open" => {
                         let post = b["post"].as_i64().context("Choose a message")?;
@@ -1303,7 +1319,7 @@ pub(crate) fn run(
             }
             if room.workers.lab.is_some() && a == "control" {
                 ensure!(
-                    !matches!(op, "connect" | "limits" | "stop"),
+                    !matches!(op, "connect" | "limits" | "stop" | members::LEFT),
                     "Stop the lab before changing its session"
                 );
             }

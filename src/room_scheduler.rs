@@ -1,5 +1,8 @@
 use super::*;
 
+/// Why a turn is held after the user stopped its teammate.
+pub(super) const STOPPED: &str = "Teammate stopped";
+
 // Pin the execution identity when an assignment is offered. Operator changes to
 // availability, exceptions and project practices still take effect immediately.
 pub(super) fn pin_route(info: &mut V, c: &V, actor: &str) {
@@ -13,7 +16,8 @@ pub(super) fn pin_route(info: &mut V, c: &V, actor: &str) {
 fn routed(c: &V, info: &V) -> V {
     let mut result = c.clone();
     for (actor, route) in info["routes"].as_object().into_iter().flatten() {
-        if let Some(a) = result["agents"][actor].as_object_mut() {
+        // Someone who left keeps a route in older turns, and stays gone.
+        if let Some(a) = result["agents"].get_mut(actor).and_then(V::as_object_mut) {
             a.extend(
                 route
                     .as_object()
@@ -348,8 +352,8 @@ fn project_prompt(
     context["turn"] = json!(info["step"].as_u64().unwrap_or(0) + 1);
     context["parent"] = info["parent"].clone();
     context["check"] = info["check"].clone();
-    let mut q=db.prepare_cached("SELECT w.id,w.title,w.owner,w.status,coalesce((SELECT json_extract(data,'$.reply.report.text') FROM receipts WHERE task=w.id ORDER BY id DESC LIMIT 1),'') FROM subtasks s JOIN work w ON w.id=s.child WHERE parent=?1 AND NOT EXISTS(SELECT 1 FROM panel_turns pt WHERE pt.task=w.id)")?;
-    context["tasks"] = json!(q.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"owner":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    let mut q=db.prepare_cached("SELECT w.id,w.title,w.owner,w.status,coalesce((SELECT json_extract(data,'$.reply.report.text') FROM receipts WHERE task=w.id ORDER BY id DESC LIMIT 1),''),iif(w.owner='',(SELECT body FROM history WHERE task=w.id AND kind='remove_member' ORDER BY id DESC LIMIT 1),NULL) FROM subtasks s JOIN work w ON w.id=s.child WHERE parent=?1 AND NOT EXISTS(SELECT 1 FROM panel_turns pt WHERE pt.task=w.id)")?;
+    context["tasks"] = json!(q.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"owner":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?,"note":r.get::<_,Option<String>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     if let Some(panel) = info["panel_wait"].as_str() {
         let report:Option<String>=db.query_row("SELECT body FROM records WHERE ref=?1 AND task=?2 AND kind='decision' ORDER BY id DESC LIMIT 1",params![panel,id],|r|r.get(0)).optional()?;
         context["independent_review"] = json!(
@@ -397,6 +401,19 @@ fn reviewers(c: &V, actor: &str, lead: &str) -> Vec<String> {
     } else {
         preferred
     }
+}
+/// Which provider delivered the work of a run last.
+fn delivered_by(db: &Connection, run: &str, worker: &str) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT json_extract(data,'$.reply.provider') FROM receipts WHERE run=?1 AND actor=?2 AND phase IN ('deliver','correct') ORDER BY turn DESC LIMIT 1",params![run,worker],|r|r.get(0)).optional()?)
+}
+/// Who can check a delivered result in place of a reviewer who left.
+pub(super) fn next_reviewer(db: &Connection, c: &V, run: &str, info: &V) -> Result<Option<String>> {
+    let team = routed(c, info);
+    let worker = text(info, "worker");
+    let delivered = delivered_by(db, run, worker)?;
+    Ok(reviewers(&team, worker, text(info, "lead"))
+        .into_iter()
+        .find(|k| team["agents"][k]["engine"].as_str() != delivered.as_deref()))
 }
 fn parallel(
     db: &Connection,
@@ -551,7 +568,9 @@ fn select_turn(
         let targets = choices(&c, &[&actor]);
         let reviewers = reviewers(&c, &actor, text(&info, "lead"));
         let phase = phase.clone();
-        if phase == "delegate" && targets.is_empty() || phase == "deliver" && reviewers.is_empty() {
+        let picks_reviewer =
+            phase == "deliver" || phase == "correct" && info["reviewer"].is_null();
+        if phase == "delegate" && targets.is_empty() || picks_reviewer && reviewers.is_empty() {
             hold(
                 &tx,
                 &id,
@@ -573,6 +592,7 @@ fn select_turn(
         let instructions=match phase.as_str(){
         "delegate"=>format!("You are the lead. Choose a delegate from {targets:?}. Call room_turn with action delegate and to set to that handle. Explain the assignment, insight and acceptance check in your reply."),
         "deliver"=>format!("Perform the work if you can accept it. Call room_turn with action deliver, accept true and to set to a reviewer from {reviewers:?}. Explain your work. If blocked, use action block and explain why."),
+        "correct" if picks_reviewer=>format!("Address the independent findings. Use room_turn with action deliver, accept true and to set to a reviewer from {reviewers:?}. Explain the corrections."),
         "correct"=>"Address the independent findings. Use room_turn with action deliver, accept true and to set to the same reviewer. Explain the corrections.".to_string(),
         "review"=>"Independently verify the work. Use room_turn with action approve only if the candidate meets the brief, otherwise revise. Report a specific check, its result and any actionable findings.".into(),
         "answer" if info["panel"].is_string()=>format!("{} Inspect the actual source, evidence and supervisor record directly. Keep your conclusions private until submission. Return your report directly as plain text or Markdown. No JSON envelope is needed.",decisions::instruction(info["round"].as_u64().context("Unknown discussion round")?)?),
@@ -606,10 +626,15 @@ fn select_turn(
                 return Ok(None);
             }
         }
-        let notes:Option<String>=tx.query_row("SELECT body FROM history WHERE task=?1 AND kind='update' AND body NOT IN ('open  ','open  '||?2,'working  '||?2) ORDER BY id DESC LIMIT 1",params![id,actor],|r|r.get(0)).optional()?;
+        let notes:Option<String>=tx.query_row("SELECT body FROM history WHERE task=?1 AND kind IN ('update','remove_member') AND body NOT IN ('open  ','open  '||?2,'working  '||?2) ORDER BY id DESC LIMIT 1",params![id,actor],|r|r.get(0)).optional()?;
         let mut context = json!({"title":title,"brief":details,"next":next,"note":notes,"lead":info["lead"],"assignment":info["assignment"],"candidate":info["candidate"],"findings":info["findings"],"reviewer":info["reviewer"],"role":who["role"],"project_context":info["context"]});
         context["recovery"] = info["recovery"].clone();
         context["saved_reply"] = info["saved_reply"].clone();
+        if context["findings"].is_null() {
+            // Changes were asked for and nothing was handed in since.
+            let asked:Option<String>=tx.query_row("SELECT body FROM history h WHERE task=?1 AND kind='revise' AND NOT EXISTS(SELECT 1 FROM history n WHERE n.task=h.task AND n.id>h.id AND n.kind IN ('submit','deliver','approve')) ORDER BY id DESC LIMIT 1",[&id],|r|r.get(0)).optional()?;
+            context["findings"] = json!(asked);
+        }
         if assignments.iter().any(|r| r["id"] == c["goal"]["id"]) {
             context["original_goal"] = c["goal"]["text"].clone();
             context["direction"] = c["goal"]["direction"].clone();
@@ -1268,7 +1293,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                 )?;
             } else {
                 ensure!(
-                    info["reviewer"] == to,
+                    info["reviewer"].is_null() || info["reviewer"] == to,
                     "The original reviewer must check corrections"
                 );
             }
@@ -1292,11 +1317,24 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                 "Review target changed"
             );
             let worker = text(&info, "worker").to_owned();
-            let delivered:String=tx.query_row("SELECT json_extract(data,'$.reply.provider') FROM receipts WHERE run=?1 AND actor=?2 AND phase IN ('deliver','correct') ORDER BY turn DESC LIMIT 1",params![run,worker],|r|r.get(0))?;
+            let delivered = delivered_by(&tx, &run, &worker)?.context("Missing delivery")?;
             ensure!(delivered != engine, "Self review");
             if word == "revise" {
                 info["findings"] = json!(body);
-                next = Some(("correct", worker, "Changes requested"));
+                let goal_lead = if c["goal"]["id"] == task {
+                    text(&c["goal"], "owner")
+                } else {
+                    ""
+                };
+                if members::member(&c, &worker) {
+                    next = Some(("correct", worker, "Changes requested"));
+                } else if members::member(&c, goal_lead) {
+                    next = Some(("delegate", goal_lead.to_owned(), "Changes requested"));
+                } else {
+                    // Its worker left the team, so the card waits for a new owner.
+                    members::end_turn(&tx, &task)?;
+                    activity(&tx, &task, &actor, word, body)?;
+                }
             } else {
                 result = files::bind(&tx, &task, &run, &info)?.or_else(|| {
                     Some(format!(
