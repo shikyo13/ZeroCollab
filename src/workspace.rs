@@ -130,6 +130,14 @@ impl Workspace {
         Ok(Self { db })
     }
 
+    /// A workspace that is never saved.
+    fn in_memory() -> Result<Self> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db })
+    }
+
     pub fn revision(&self) -> Result<i64> {
         Ok(self
             .db

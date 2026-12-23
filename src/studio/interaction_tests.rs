@@ -139,9 +139,14 @@ fn mouse_click_send_restores_chat_composer_focus() {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
         None => tempfile::tempdir().unwrap(),
     };
+    let path = dir.path().join("Studio");
+    crate::workspace::room::Room::open(path.clone(), true)
+        .unwrap()
+        .add_project(&json!({"name":"Studio","open":true}))
+        .unwrap();
     let mut app = Studio::new(Source::Room {
-        path: dir.path().join("Studio"),
-        create: true,
+        path,
+        create: false,
     });
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

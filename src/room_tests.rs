@@ -21,15 +21,25 @@ fn finish(db: &mut Connection, token: &str, delivery: &V) -> Result<()> {
     scheduler::finish(db, token, delivery)
 }
 
-fn temporary_room() -> std::io::Result<tempfile::TempDir> {
+pub(super) fn temporary_room() -> std::io::Result<tempfile::TempDir> {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root),
         None => tempfile::tempdir(),
     }
 }
+/// A room as it was made while every new one came with the project Studio.
+pub(super) fn with_studio(root: PathBuf) -> Result<Room> {
+    let mut room = Room::open(root.clone(), true)?;
+    room.catalog
+        .db
+        .execute("INSERT INTO projects VALUES('home','Studio','',0,0)", [])?;
+    new_project(&root, "home", Some(&defaults()))?;
+    room.select_project("home")?;
+    Ok(room)
+}
 pub(super) fn home() -> (tempfile::TempDir, Room) {
     let t = temporary_room().unwrap();
-    let room = Room::open(t.path().join("Studio"), true).unwrap();
+    let room = with_studio(t.path().join("Studio")).unwrap();
     (t, room)
 }
 pub(super) fn send(room: &mut Room, mut cmd: V) -> Result<String> {
@@ -50,7 +60,7 @@ fn ready(room: &mut Room, who: &str) -> String {
     .unwrap();
     id
 }
-fn reply(f: &V, word: &str, to: &str) -> V {
+pub(super) fn reply(f: &V, word: &str, to: &str) -> V {
     json!({"key":f["key"],"provider":f["provider"],"model":f["model"],"input_hash":providers::digest(text(f,"prompt")),"ms":100,"stream_hash":"a".repeat(64),"session_hash":"b".repeat(64),"report":{"decision":word,"accept":true,"to":to,"text":format!("Result of {word} for {to}")}})
 }
 fn call(room: &mut Room, n: u64, engine: &str) -> V {
@@ -2270,7 +2280,7 @@ fn signed_in_research_panel() -> Result<()> {
         )
         .join(nonce()?);
         std::fs::create_dir(&path)?;
-        let mut room = Room::open(path.join("Studio"), true)?;
+        let mut room = with_studio(path.join("Studio"))?;
         let (stamp, calibration) = research_case(&path, &mut room)?;
         (path, room, stamp, calibration)
     };
@@ -3061,7 +3071,7 @@ fn signed_in_agent_tools() -> Result<()> {
             .join(nonce()?);
     fs::create_dir(&path)?;
     eprintln!("Evidence {}", path.display());
-    let mut room = Room::open(path.join("Studio"), true)?;
+    let mut room = with_studio(path.join("Studio"))?;
     let mut settings = config(&room.data.db)?;
     settings["agents"]["opus"]["model"] = json!(providers::model("opus")?);
     save(&room.data.db, &settings)?;
@@ -3626,7 +3636,7 @@ fn signed_in_chat_resume() -> Result<()> {
     fs::create_dir(&path)?;
     eprintln!("Evidence {}", path.display());
     let root = path.join("Studio");
-    let mut room = Room::open(root.clone(), true)?;
+    let mut room = with_studio(root.clone())?;
     let first = nonce()?;
     let second = nonce()?;
     let project = path.join("Work");

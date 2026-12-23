@@ -2,6 +2,7 @@
 use eframe::egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use rusqlite::Connection;
+use serde_json::json;
 use std::time::{Duration, Instant};
 use zerocollab::{session::Source, studio::Studio, workspace::room::Room};
 
@@ -19,11 +20,13 @@ fn temp_dir() -> tempfile::TempDir {
 fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height() {
     let dir = temp_dir();
     let room_root = dir.path().join("Studio");
+    let project = Room::open(room_root.clone(), true)
+        .unwrap()
+        .add_project(&json!({"name":"Studio","open":true}))
+        .unwrap();
+    let db_path = room_root.join(format!("project-{project}.zcwork"));
     {
-        let _seeded = Room::open(room_root.clone(), true).unwrap();
-    }
-    {
-        let db = Connection::open(room_root.join("project-home.zcwork")).unwrap();
+        let db = Connection::open(&db_path).unwrap();
         db.execute(
             "INSERT INTO work(id,title,owner,status,details,next,priority,changed,updated) VALUES('t-kanban','Verify five Kanban columns','codex','open','Check columns','Next',2,1,1.0)",
             [],
@@ -76,7 +79,6 @@ fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height
 
     h.get_by_label("Send").click();
     // Wait until the first post lands in SQLite while stepping UI frames cleanly.
-    let db_path = room_root.join("project-home.zcwork");
     let wait_post = |expected: &str, h: &mut Harness<'_, Studio>| {
         let limit = Instant::now() + PATIENCE;
         loop {
