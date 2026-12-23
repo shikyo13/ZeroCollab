@@ -1,6 +1,6 @@
-//! Taking a teammate out of a project. Nothing keeps waiting for someone who is
-//! gone, their finished work and words stay under their name, and their work
-//! folder is never touched.
+//! Who leads a project's team, and taking a teammate out of it. Nothing keeps
+//! waiting for someone who is gone, their finished work and words stay under
+//! their name, and their work folder is never touched.
 use super::*;
 
 /// History entries about someone who left. A card's next worker reads the last one.
@@ -27,8 +27,22 @@ pub(crate) fn heir<'a>(agents: &'a V, lead: &'a str, backup: &'a str) -> Option<
         .find(|who| agents[*who]["paused"] == false)
         .or_else(|| order().next())
 }
-fn leader(c: &V) -> Option<String> {
+pub(super) fn leader(c: &V) -> Option<String> {
     heir(&c["agents"], text(c, "lead"), text(c, "backup")).map(str::to_owned)
+}
+/// Names the lead of a team that had none, so that the next one to join does
+/// not take over. `wished` holds the lead and backup to prefer.
+pub(super) fn first_lead(c: &mut V, wished: &V) {
+    for role in ["lead", "backup"] {
+        let who = Some(text(wished, role)).filter(|who| member(c, who));
+        c[role] = json!(who.unwrap_or_default());
+    }
+    if text(c, "lead").is_empty() {
+        c["lead"] = json!(leader(c).unwrap_or_default());
+    }
+    if c["backup"] == c["lead"] {
+        c["backup"] = json!("");
+    }
 }
 
 /// What a work folder holds that the project does not have yet, in words.
@@ -120,7 +134,7 @@ const OPEN_CARDS: &str = "FROM work w WHERE w.owner=?1 AND w.status!='done'
 /// What the window has to know and say before a teammate is removed.
 pub(super) fn facts(db: &Connection, who: &str) -> Result<V> {
     let c = config(db)?;
-    ensure!(member(&c, who), "Choose a member of this room");
+    ops::agents(&c, who)?;
     let count = |sql: &str| db.query_row(sql, [who], |r| r.get::<_, i64>(0));
     let goal = c["goal"]["owner"] == who && unfinished_goal(&c);
     let cards = count(&format!(
@@ -136,7 +150,7 @@ pub(super) fn facts(db: &Connection, who: &str) -> Result<V> {
 }
 
 pub(super) fn remove(db: &Connection, c: &mut V, who: &str, b: &V, folders: &[V]) -> Result<()> {
-    ensure!(member(c, who), "Choose a member of this room");
+    ops::agents(c, who)?;
     ensure!(!working(db, who)?, "@{who} is working. Stop it first.");
     let open = decision(db, who)?;
     ensure!(
@@ -326,7 +340,7 @@ pub(super) fn settle_goal(db: &Connection, c: &mut V) -> Result<()> {
     if member(c, &owner) {
         return Ok(());
     }
-    ensure!(leader(c).is_some(), "Add a teammate first");
+    ensure!(leader(c).is_some(), start::Missing::Teammate.words());
     give_goal(db, c, &owner, "This goal had no lead.")
 }
 

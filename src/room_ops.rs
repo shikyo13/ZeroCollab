@@ -9,12 +9,18 @@ fn owner(db: &Connection, id: &str) -> Result<String> {
     .context("This task is no longer open")
 }
 pub(super) fn lead(c: &V) -> Result<&str> {
+    start::check(start::team(&c["agents"]))?;
     members::heir(&c["agents"], text(c, "lead"), text(c, "backup"))
         .filter(|k| enabled(c, k))
-        .context("Choose an available manager")
+        .context("Choose a lead who is not stopped")
 }
-fn agents(c: &V, name: &str) -> Result<()> {
-    ensure!(members::member(c, name), "Choose a member of this room");
+pub(super) fn agents(c: &V, name: &str) -> Result<()> {
+    if !members::member(c, name) {
+        // On an empty team no name helps, so the refusal says that instead.
+        start::check(start::team(&c["agents"]).filter(|m| *m == start::Missing::Teammate))?;
+        ensure!(!name.is_empty(), "Choose a teammate first");
+        bail!("@{name} is not on the team");
+    }
     Ok(())
 }
 pub(super) fn ticket(
@@ -81,7 +87,8 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
         {
             recipients.clear();
         } else {
-            ensure!(!recipients.is_empty() && cmd["confirmed_team"] == json!(recipients),
+            start::check(start::team(&c["agents"]))?;
+            ensure!(cmd["confirmed_team"] == json!(recipients),
                 "Confirm the current team before asking everyone");
         }
     } else {
@@ -643,6 +650,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             );
             let on = audit["enabled"] == true;
             if on {
+                start::check(start::team(&c["agents"]))?;
                 ensure!(enabled(c, a), "Choose an active lead");
             }
             c["lead"] = json!(a);
@@ -682,6 +690,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             label(name)?;
             let engine = text(b, "engine");
             let editing = op == "edit_member";
+            let unled = members::leader(c).is_none();
             let mut member = if editing {
                 agents(c, name)?;
                 let mut old = c["agents"][name].clone();
@@ -713,6 +722,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             }
             c["agents"][name] = member;
             c["agents"][name]["role"] = json!(msg);
+            if unled {
+                members::first_lead(c, &V::Null);
+            }
         }
         "skill" => {
             agents(c, agent)?;
@@ -871,13 +883,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 let project = b["folder"].is_string();
                 let budget = b["max_rounds"].as_i64().unwrap_or(0);
                 ensure!(budget >= 0, "Choose a valid turn count");
-                let phase = if project {
-                    "project"
-                } else if (1..3).contains(&budget) {
-                    "answer"
-                } else {
-                    "delegate"
-                };
+                let phase = start::goal_phase(project, budget);
                 c["goal"] = json!({"id":task,"owner":who,"text":msg,"status":"active","rounds":0,"max_rounds":budget,"folder":b["folder"]});
                 scheduler::enqueue(
                     db,

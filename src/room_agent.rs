@@ -446,20 +446,8 @@ fn invoke(
                 }
                 _ => {}
             }
-            // The planning and review steps of a card need a second provider.
-            // Without one its owner simply gets a working turn.
-            if cmd["next_action_state"] == "ready" {
-                let owner = match cmd["owner"].as_str() {
-                    Some(owner) => owner.to_owned(),
-                    None => {
-                        tx.query_row("SELECT owner FROM work WHERE id=?1", [target], |r| r.get(0))?
-                    }
-                };
-                let folder = handout::workspace(info);
-                if folder.is_string() && scheduler::alone(&c, &owner) {
-                    cmd["folder"] = folder.clone();
-                }
-            }
+            let folder = handout::workspace(info).as_str().unwrap_or_default();
+            start::work_alone(tx, &c, &mut cmd, folder)?;
             let id = if cmd.is_null() {
                 task.to_owned()
             } else if let Some(id) = cmd["created"].as_str() {

@@ -43,9 +43,11 @@ mod requests;
 mod scheduler;
 #[path = "room_sessions.rs"]
 mod sessions;
+#[path = "room_start.rs"]
+pub(crate) mod start;
 #[cfg(test)]
 #[path = "room_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 #[path = "room_verification_tests.rs"]
 mod verification_tests;
@@ -155,14 +157,11 @@ fn enabled(c: &V, who: &str) -> bool {
 fn profile(who: &str) -> V {
     json!({"engine":who,"paused":false,"role":""})
 }
+/// A new project. Its team is empty, and whoever joins first leads it.
 fn defaults() -> V {
-    let mut v = json!({"lead":"codex","backup":"opus","channel":"general","agents":{},"goal":null,
+    json!({"lead":"","backup":"","channel":"general","agents":{},"goal":null,
         "limits":{"version":2,"ready_task_wakes":1,"agent_turns":0,"input_chars":0,"turn_seconds":0,"parallel_agents":0,"project_seconds":0},
-        "exceptions":{},"exception_keys":2,"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}});
-    for k in providers::NAMES {
-        v["agents"][k] = profile(k);
-    }
-    v
+        "exceptions":{},"exception_keys":2,"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}})
 }
 fn activity(db: &Connection, id: &str, who: &str, kind: &str, msg: &str) -> Result<i64> {
     let n = revision(db)?.checked_add(1).context("Revision overflow")?;
@@ -407,25 +406,7 @@ impl Room {
                         "INSERT INTO projects VALUES(?1,?2,?3,0,0)",
                         params![key, name, folder],
                     )?;
-                    let mut init = defaults();
-                    let current = config(&self.data.db)?;
-                    if b["team"] == "current" {
-                        for key in ["agents", "lead", "backup"] {
-                            init[key] = current[key].clone();
-                        }
-                        if let Some(agents) = init["agents"].as_object_mut() {
-                            for agent in agents.values_mut() {
-                                if let Some(p) = agent.as_object_mut() {
-                                    p.remove("skills");
-                                    p.remove("env_account");
-                                    if b["include_roles"] != true {
-                                        p.insert("role".into(), json!(""));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    new_project(&self.root, &key, Some(&init))?;
+                    new_project(&self.root, &key, Some(&defaults()))?;
                 }
             }
             "project_archive" => {
@@ -535,6 +516,11 @@ impl Room {
                 "Project folder changed"
             );
         }
+        let folder = if cmd["next_action_state"] == "ready" {
+            self.repository()?
+        } else {
+            String::new()
+        };
         // Git may take a moment, so it is asked before the project is locked.
         let leaving = action == "control" && op == members::LEFT;
         let folders = if leaving {
@@ -578,7 +564,9 @@ impl Room {
             "control" => {
                 if leaving {
                     members::remove(&tx, &mut c, text(cmd, "agent"), b, &folders)?;
-                } else if op != "run" {
+                } else if op == "run" {
+                    start::check(start::team(&c["agents"]))?;
+                } else {
                     ops::control(&tx, &mut c, op, text(cmd, "agent"), b)?;
                 }
                 String::new()
@@ -619,7 +607,11 @@ impl Room {
                 }
                 result
             }
-            _ => ops::task(&tx, &c, cmd)?,
+            _ => {
+                let mut card = cmd.clone();
+                start::work_alone(&tx, &c, &mut card, &folder)?;
+                ops::task(&tx, &c, &card)?
+            }
         };
         if starts_team(cmd) {
             if paused(&tx)? {

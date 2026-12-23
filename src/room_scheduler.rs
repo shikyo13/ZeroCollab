@@ -101,12 +101,11 @@ pub(super) fn enqueue(
     delay: i64,
     extra: &V,
 ) -> Result<()> {
-    ensure!(
-        delay >= 0
-            && (enabled(c, actor)
-                || (extra["panel"].is_string() && extra["panel_profile"].is_object())),
-        "Choose an enabled teammate and a valid delay"
-    );
+    ensure!(delay >= 0, "Choose a valid delay");
+    if !(extra["panel"].is_string() && extra["panel_profile"].is_object()) {
+        start::available(c, actor)?;
+        start::check(start::work(&c["agents"], actor, phase, extra["verify"] == true))?;
+    }
     let mut plan = extra.clone();
     plan["reason"] = json!(why);
     if !plan["channel"].is_string() {
@@ -404,10 +403,6 @@ fn project_prompt(
     ))
 }
 
-/// Whether nobody from another provider can check this teammate's work.
-pub(super) fn alone(c: &V, who: &str) -> bool {
-    choices(c, &[who]).is_empty()
-}
 fn reviewers(c: &V, actor: &str, lead: &str) -> Vec<String> {
     let preferred = choices(c, &[actor, lead]);
     if preferred.is_empty() {
@@ -541,13 +536,13 @@ fn select_turn(
         let phase = phase.clone();
         let picks_reviewer =
             phase == "deliver" || phase == "correct" && info["reviewer"].is_null();
-        if phase == "delegate" && targets.is_empty() || picks_reviewer && reviewers.is_empty() {
-            hold(
-                &tx,
-                &id,
-                "failed",
-                "Independent review requires another available provider.",
-            )?;
+        let why = if phase == "delegate" && targets.is_empty() {
+            Some(start::Missing::Checker.words())
+        } else {
+            (picks_reviewer && reviewers.is_empty()).then_some(start::UNCHECKED)
+        };
+        if let Some(why) = why {
+            hold(&tx, &id, "failed", why)?;
             tx.commit()?;
             return Ok(None);
         }
@@ -1181,12 +1176,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                     "UPDATE jobs SET info=?2 WHERE task=?1",
                     params![task, info.to_string()],
                 )?;
-                hold(
-                    &tx,
-                    &task,
-                    "blocked",
-                    "Independent check pending · choose another provider",
-                )?;
+                hold(&tx, &task, "blocked", start::UNCHECKED)?;
                 if goal {
                     c["goal"]["status"] = json!("blocked");
                     c["goal"]["evidence"] = json!(body);

@@ -6,6 +6,8 @@ use scheduler::claim;
 mod handing_out;
 #[path = "room_member_tests.rs"]
 mod leaving;
+#[path = "room_start_tests.rs"]
+mod starting;
 
 // Test workers issue the same tools as signed-in providers. Keep the assertion
 // boundary at the scheduler so a reply alone can never supply an operation.
@@ -32,9 +34,24 @@ fn temporary_room() -> std::io::Result<tempfile::TempDir> {
         None => tempfile::tempdir(),
     }
 }
+/// One teammate of each provider, led by codex. A new project has nobody.
+fn seat_everyone(room: &Room) -> Result<()> {
+    let mut c = config(&room.data.db)?;
+    for k in providers::NAMES {
+        c["agents"][k] = profile(k);
+    }
+    c["lead"] = json!("codex");
+    c["backup"] = json!("opus");
+    save(&room.data.db, &c)
+}
+pub(crate) fn with_studio(root: PathBuf) -> Result<Room> {
+    let room = Room::open(root, true)?;
+    seat_everyone(&room)?;
+    Ok(room)
+}
 pub(super) fn home() -> (tempfile::TempDir, Room) {
     let t = temporary_room().unwrap();
-    let room = Room::open(t.path().join("Studio"), true).unwrap();
+    let room = with_studio(t.path().join("Studio")).unwrap();
     (t, room)
 }
 pub(super) fn send(room: &mut Room, mut cmd: V) -> Result<String> {
@@ -1107,12 +1124,7 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     options["agents"]["codex"]["role"] = json!("Private A");
     options["agents"]["codex"]["env_account"] = json!(true);
     save(&r.data.db, &options).unwrap();
-    control(
-        &mut r,
-        "project_add",
-        json!({"name":"Next","team":"current"}),
-    )
-    .unwrap();
+    control(&mut r, "project_add", json!({"name":"Next"})).unwrap();
     let other: String = r
         .catalog
         .db
@@ -1123,10 +1135,7 @@ fn direct_answer_is_one_turn_and_project_names_do_not_leak() {
     let old = r.stream.clone();
     assert!(!paused(&r.data.db).unwrap());
     control(&mut r, "project_switch", json!({"id":other})).unwrap();
-    assert_ne!(
-        config(&r.data.db).unwrap()["agents"]["codex"]["env_account"],
-        true
-    );
+    assert_eq!(config(&r.data.db).unwrap()["agents"], json!({}));
     assert!(
         !config(&r.data.db)
             .unwrap()
@@ -2280,7 +2289,7 @@ fn signed_in_research_panel() -> Result<()> {
         )
         .join(nonce()?);
         std::fs::create_dir(&path)?;
-        let mut room = Room::open(path.join("Studio"), true)?;
+        let mut room = with_studio(path.join("Studio"))?;
         let (stamp, calibration) = research_case(&path, &mut room)?;
         (path, room, stamp, calibration)
     };
@@ -3071,7 +3080,7 @@ fn signed_in_agent_tools() -> Result<()> {
             .join(nonce()?);
     fs::create_dir(&path)?;
     eprintln!("Evidence {}", path.display());
-    let mut room = Room::open(path.join("Studio"), true)?;
+    let mut room = with_studio(path.join("Studio"))?;
     let mut settings = config(&room.data.db)?;
     settings["agents"]["opus"]["model"] = json!(providers::model("opus")?);
     save(&room.data.db, &settings)?;
@@ -3636,7 +3645,7 @@ fn signed_in_chat_resume() -> Result<()> {
     fs::create_dir(&path)?;
     eprintln!("Evidence {}", path.display());
     let root = path.join("Studio");
-    let mut room = Room::open(root.clone(), true)?;
+    let mut room = with_studio(root.clone())?;
     let first = nonce()?;
     let second = nonce()?;
     let project = path.join("Work");

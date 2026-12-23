@@ -73,7 +73,7 @@ fn removed_teammates_stay_gone_after_a_restart() -> Result<()> {
     );
     remove(&mut room, "codex", json!({"lead":"opus"}))?;
     remove(&mut room, "gemini", json!({}))?;
-    refused(remove(&mut room, "gemini", json!({})), "Choose a member");
+    refused(remove(&mut room, "gemini", json!({})), "not on the team");
     drop(room);
     let mut room = Room::open(dir.path().join("Studio"), false)?;
     let seen = window(&mut room);
@@ -90,13 +90,13 @@ fn removed_teammates_stay_gone_after_a_restart() -> Result<()> {
     let say = |text: &str| json!({"action":"message","channel":"general","update":text});
     refused(
         send(&mut room, say("@codex are you there?")),
-        "Choose a member",
+        "@codex is not on the team",
     );
     send(&mut room, say("@manager are you there?"))?;
     // The last one can go too, and the project still opens.
     remove(&mut room, "opus", json!({"lead":"","backup":""}))?;
     assert_eq!(window(&mut room)["agents"], json!({}));
-    refused(send(&mut room, say("@manager hello")), "available manager");
+    refused(send(&mut room, say("@manager hello")), "Nobody is on the team");
     Ok(())
 }
 

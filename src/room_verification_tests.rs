@@ -1,4 +1,4 @@
-use super::*;
+use super::{tests::with_studio, *};
 use crate::{bridge::network, transport::Run};
 
 fn temp_room_dir() -> std::io::Result<tempfile::TempDir> {
@@ -10,7 +10,7 @@ fn temp_room_dir() -> std::io::Result<tempfile::TempDir> {
 
 fn open_room() -> (tempfile::TempDir, Room) {
     let dir = temp_room_dir().unwrap();
-    let room = Room::open(dir.path().join("Studio"), true).unwrap();
+    let room = with_studio(dir.path().join("Studio")).unwrap();
     (dir, room)
 }
 
@@ -231,7 +231,7 @@ fn legacy_import_preserves_55_closed_decisions_pagination_safety_and_multi_proje
     let alpha_dir = build_legacy_fixture(&legacy_data, "alpha", "sess-alpha", 55, 3, 3)?;
     let beta_dir = build_legacy_fixture(&legacy_data, "beta", "sess-beta", 12, 5, 2)?;
 
-    let mut room = Room::open(dir.path().join("Studio"), true)?;
+    let mut room = with_studio(dir.path().join("Studio"))?;
     // Room starts paused and empty -> import Alpha into Project A ("home").
     send_ctrl(
         &mut room,
@@ -454,7 +454,7 @@ fn legacy_import_preserves_typed_notes_in_records_and_management_view() -> Resul
     }
     drop(db);
 
-    let mut room = Room::open(dir.path().join("StudioNotes"), true)?;
+    let mut room = with_studio(dir.path().join("StudioNotes"))?;
     send_ctrl(
         &mut room,
         "import_legacy",
@@ -1473,7 +1473,7 @@ fn stashed_reply_recovers_once_on_restart_and_invalid_stash_retries() -> Result<
     let folder = workdir.to_str().unwrap().to_owned();
     let goal;
     {
-        let mut room = Room::open(root.clone(), true)?;
+        let mut room = with_studio(root.clone())?;
         goal = start_goal(&mut room, &folder, "Crash recovery test A", 5)?;
         let frame = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?
             .context("claim turn")?;
@@ -1516,7 +1516,7 @@ fn stashed_reply_recovers_once_on_restart_and_invalid_stash_retries() -> Result<
     let folder_b = workdir_b.to_str().unwrap().to_owned();
     let goal_b;
     {
-        let mut room = Room::open(root_b.clone(), true)?;
+        let mut room = with_studio(root_b.clone())?;
         goal_b = start_goal(&mut room, &folder_b, "Crash recovery invalid stash", 5)?;
         let frame = scheduler::claim_for(&mut room.data.db, 0, Some(&folder_b))?
             .context("claim turn B")?;

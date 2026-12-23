@@ -880,6 +880,10 @@ impl Room {
             ensure!(!editable.is_empty(), "Select at least one editable file");
             let c = config(&tx)?;
             let lead = ops::lead(&c)?;
+            ensure!(
+                !start::alone(&c["agents"], lead),
+                "A teammate from another provider checks every file change, and none is available. Add one first."
+            );
             let s = &originals[0];
             let path = paths[0];
             let bundle =
