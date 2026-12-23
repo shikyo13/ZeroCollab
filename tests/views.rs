@@ -896,7 +896,7 @@ fn console_small_pages() {
     every_page("console-small", look(Style::Console, true, false), SMALL);
 }
 /// Taking a teammate off the team, from its card and from Settings.
-fn leaving(name: &str, look: Appearance) {
+fn leaving(name: &str, look: Appearance, size: eframe::egui::Vec2) {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
     let picture = |h: &mut Harness<'static, Studio>, part: &str| {
         if let Some(dir) = &save {
@@ -909,7 +909,7 @@ fn leaving(name: &str, look: Appearance) {
     profiles(&mut app);
     app.runtime["responders"]["configured"] = json!({"lead":"codex","backup":"opus"});
     app.runtime["release_manager"] = json!("codex");
-    let mut h = ready(app, save.is_some(), WIDE);
+    let mut h = ready(app, save.is_some(), size);
     h.get_by_label("Team").click();
     h.run_steps(4);
     if look.style == Style::Comic {
@@ -917,7 +917,9 @@ fn leaving(name: &str, look: Appearance) {
         h.run_steps(4);
     }
     picture(&mut h, "team");
-    h.get_by_label("Remove codex from the team").click();
+    // In a low window the key lies below the edge.
+    h.get_by_label("Remove codex from the team")
+        .click_accesskit();
     h.run_steps(4);
     h.get_by_label_contains("Looking at its open work");
     let stream = h.state().board.stream.clone();
@@ -937,7 +939,7 @@ fn leaving(name: &str, look: Appearance) {
     ] {
         h.get_by_label_contains(said);
     }
-    h.get_by_label("Cancel").click();
+    h.get_by_label("Cancel").click_accesskit();
     h.run_steps(4);
     assert!(h.query_by_label("Cancel").is_none());
     h.get_by_label("Settings").click();
@@ -949,19 +951,21 @@ fn leaving(name: &str, look: Appearance) {
 }
 #[test]
 fn comic_leaving() {
-    leaving("comic", look(Style::Comic, false, false));
+    leaving("comic", look(Style::Comic, false, false), WIDE);
+    leaving("comic-small", look(Style::Comic, false, false), SMALL);
 }
 #[test]
 fn comic_night_leaving() {
-    leaving("comic-night", look(Style::Comic, false, true));
+    leaving("comic-night", look(Style::Comic, false, true), WIDE);
 }
 #[test]
 fn console_leaving() {
-    leaving("console", look(Style::Console, true, false));
+    leaving("console", look(Style::Console, true, false), WIDE);
+    leaving("console-small", look(Style::Console, true, false), SMALL);
 }
 #[test]
 fn console_black_leaving() {
-    leaving("console-black", look(Style::Console, false, false));
+    leaving("console-black", look(Style::Console, false, false), WIDE);
 }
 /// What came back for review can be read without scrolling, also on a low screen.
 #[test]

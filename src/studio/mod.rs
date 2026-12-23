@@ -594,6 +594,7 @@ impl Studio {
         self.views = views::Views::default();
         self.finder = finder::Finder::default();
         self.runtime = V::Null;
+        self.leaving = None;
         self.settings = V::Null;
         self.selected.clear();
         self.channel.clear();

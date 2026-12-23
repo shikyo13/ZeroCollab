@@ -56,6 +56,14 @@ impl Leaving {
             self.facts = facts;
         }
     }
+    /// Whether the room has said what is still open.
+    pub fn known(&self) -> bool {
+        self.facts.is_object()
+    }
+    /// Whether one teammate was chosen for both places.
+    fn clash(&self) -> bool {
+        !self.lead.is_empty() && self.lead == self.backup
+    }
 }
 
 /// What the removal does to open work, a sentence each.
@@ -146,8 +154,11 @@ impl Studio {
         let title = format!("Remove {} from the team?", sentence(&name));
         dialog(ctx, p, &title, WIDTH, |ui| {
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 130.).max(96.))
-                .show(ui, |ui| press = self.leave_form(ui, p, &mut leaving, working));
+                .max_height((ctx.content_rect().height() - 210.).max(96.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.leave_story(ui, p, &mut leaving));
+            ui.add_space(6.);
+            press = self.leave_keys(ui, p, &leaving, working);
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             press = Some(Press::Cancel);
@@ -170,15 +181,9 @@ impl Studio {
         }
         self.leaving = Some(leaving);
     }
-    fn leave_form(
-        &self,
-        ui: &mut egui::Ui,
-        p: Paint,
-        leaving: &mut Leaving,
-        working: bool,
-    ) -> Option<Press> {
+    /// What will happen, and who takes over.
+    fn leave_story(&self, ui: &mut egui::Ui, p: Paint, leaving: &mut Leaving) {
         let name = leaving.name.clone();
-        let who = sentence(&name);
         let mut rest = self.runtime["agents"].clone();
         if let Some(team) = rest.as_object_mut() {
             team.remove(&name);
@@ -189,8 +194,7 @@ impl Studio {
             field(roles, "lead") == name,
             field(roles, "backup") == name,
         );
-        let mut press = None;
-        let known = leaving.facts.is_object();
+        let known = leaving.known();
         ui.horizontal_top(|ui| {
             handoff::emblem(ui, p, &self.crew, &name, FACE);
             ui.add_space(6.);
@@ -215,8 +219,7 @@ impl Studio {
                 member(ui, "New backup", &mut leaving.backup, &team, "Automatic");
             });
         }
-        let clash = !leaving.lead.is_empty() && leaving.lead == leaving.backup;
-        if clash {
+        if leaving.clash() {
             ui.colored_label(p.stages[2], "Choose a different backup.");
         } else if leads {
             let heir = members::heir(&team["agents"], &leaving.lead, &leaving.backup);
@@ -232,7 +235,17 @@ impl Studio {
         if !folders.is_empty() {
             ui.label(format!("Add {name} again to go on from there."));
         }
-        ui.add_space(6.);
+    }
+    /// What stands in the way, and the keys.
+    fn leave_keys(
+        &self,
+        ui: &mut egui::Ui,
+        p: Paint,
+        leaving: &Leaving,
+        working: bool,
+    ) -> Option<Press> {
+        let who = sentence(&leaving.name);
+        let mut press = None;
         let decision = &leaving.facts["decision"];
         if working {
             ui.colored_label(p.stages[2], format!("{who} is working. Stop it first."));
@@ -254,8 +267,11 @@ impl Studio {
                 if primary(ui, p, "Open chat", free) {
                     press = Some(Press::Chat(field(decision, "chat").to_owned()));
                 }
-            } else if primary(ui, p, &format!("Remove {who}"), free && known && !clash) {
-                press = Some(Press::Remove);
+            } else {
+                let ready = free && leaving.known() && !leaving.clash();
+                if primary(ui, p, &format!("Remove {who}"), ready) {
+                    press = Some(Press::Remove);
+                }
             }
             if ui.button("Cancel").clicked() {
                 press = Some(Press::Cancel);
@@ -297,5 +313,34 @@ impl Studio {
         if self.leaving.as_ref().is_some_and(|l| left(&l.name)) {
             self.leaving = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_backup_is_suggested_as_the_new_lead() {
+        let roles = json!({"lead":"codex","backup":"opus"});
+        let of = |name| Leaving::new(name, &roles).successors(&roles);
+        assert_eq!(of("codex"), json!({"lead":"opus","backup":""}));
+        assert_eq!(of("opus"), json!({"backup":""}));
+        assert_eq!(of("gemini"), json!({}));
+        let mut leaving = Leaving::new("codex", &roles);
+        leaving.backup = "opus".into();
+        assert!(leaving.clash());
+        leaving.receive(json!({"agent":"gemini"}));
+        assert!(!leaving.known());
+    }
+    #[test]
+    fn the_dialog_names_only_what_happens() {
+        let quiet = consequences(&json!({"cards":0,"goal":false}), Some("opus"), false);
+        assert_eq!(quiet[0], "It has no open work.");
+        assert_eq!(quiet.len(), 2);
+        let last = consequences(&json!({"cards":2,"goal":true}), None, true);
+        assert!(last[0].starts_with("2 open cards lose their owner"));
+        assert!(last[1].starts_with("The goal pauses"));
+        assert!(last[2].starts_with("Its right to update"));
     }
 }

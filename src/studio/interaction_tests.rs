@@ -133,31 +133,111 @@ fn home_and_project_settings_open_from_the_sidebar() {
 /// How long a room may take to open or save on a busy machine.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-#[test]
-fn mouse_click_send_restores_chat_composer_focus() {
-    let dir = match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
+fn temporary() -> tempfile::TempDir {
+    match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
         None => tempfile::tempdir().unwrap(),
-    };
-    let mut app = Studio::new(Source::Room {
-        path: dir.path().join("Studio"),
-        create: true,
+    }
+}
+/// A window over a room in `path`, once it shows the project.
+fn open_room(
+    ctx: &egui::Context,
+    path: std::path::PathBuf,
+    create: bool,
+    time: &mut f64,
+) -> Studio {
+    let mut app = Studio::new(Source::Room { path, create });
+    until(ctx, &mut app, time, "the first sync", |app| {
+        app.connected
+            && !app.channel.is_empty()
+            && app.settings["project_id"] == app.board.project
+            && !app.board.project.is_empty()
     });
+    app
+}
+/// Lets the window run until `reached`.
+fn until(
+    ctx: &egui::Context,
+    app: &mut Studio,
+    time: &mut f64,
+    what: &str,
+    reached: impl Fn(&Studio) -> bool,
+) {
+    let deadline = Instant::now() + PATIENCE;
+    while !reached(app) {
+        assert!(Instant::now() < deadline, "No {what}: {}", app.error);
+        *time += 0.02;
+        step(ctx, app, vec![], *time);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+/// Presses the control called `label`, once it stands still.
+fn press(ctx: &egui::Context, app: &mut Studio, label: &str, time: &mut f64) {
+    let mut out = None;
+    for _ in 0..4 {
+        *time += 0.02;
+        out = Some(step(ctx, app, vec![], *time));
+    }
+    let at = find_bounds_by_label(&out.unwrap(), label)
+        .unwrap_or_else(|| panic!("No control called {label}: {}", app.error));
+    click_at(ctx, app, at.center(), time);
+}
+
+#[test]
+fn removed_teammates_stay_gone_after_a_restart() {
+    let dir = temporary();
+    let path = dir.path().join("Studio");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.;
+    let mut app = open_room(&ctx, path.clone(), true, &mut t);
+    app.appearance.style = Style::Console;
+    app.page = Page::Crew;
+    app.admin.lead = "codex".into();
+    app.draft.owner = "gemini".into();
+    for (name, key) in [("codex", "Remove Codex"), ("gemini", "Remove Gemini")] {
+        press(&ctx, &mut app, &format!("Remove {name} from the team"), &mut t);
+        until(&ctx, &mut app, &mut t, "facts", |app| {
+            app.available() && app.leaving.as_ref().is_some_and(|l| l.known())
+        });
+        press(&ctx, &mut app, key, &mut t);
+        until(&ctx, &mut app, &mut t, "removal", |app| {
+            app.available()
+                && app.leaving.is_none()
+                && app.runtime["agents"].get(name).is_none()
+        });
+    }
+    let only_opus = |app: &Studio| {
+        assert_eq!(app.roster(), ["opus"]);
+        let roles = &app.runtime["responders"]["configured"];
+        assert_eq!(*roles, json!({"lead":"opus","backup":""}));
+        let offered = crate::mentions::choices(&app.runtime["agents"]);
+        for gone in ["codex", "gemini", "neon"] {
+            assert!(!offered.contains(&gone), "{offered:?}");
+        }
+    };
+    only_opus(&app);
+    assert!(app.admin.lead != "codex" && app.draft.owner.is_empty());
+    drop(app);
+    // The closed window lets go of its room a moment later.
+    let lock = std::fs::File::open(path.join("owner.lock")).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "The first window kept the room");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(lock);
+    let app = open_room(&ctx, path, false, &mut t);
+    only_opus(&app);
+}
+
+#[test]
+fn mouse_click_send_restores_chat_composer_focus() {
+    let dir = temporary();
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut t = 0.0;
-
-    let deadline = Instant::now() + PATIENCE;
-    while !app.connected
-        || app.channel.is_empty()
-        || app.settings["project_id"] != app.board.project
-        || app.board.project.is_empty()
-    {
-        assert!(Instant::now() < deadline, "Room session failed to finish initial sync");
-        t += 0.02;
-        step(&ctx, &mut app, vec![], t);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let mut app = open_room(&ctx, dir.path().join("Studio"), true, &mut t);
 
     app.page = Page::Chat;
     app.desk.route = 0; // Just post: sends directly without waking external providers.

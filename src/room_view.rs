@@ -472,14 +472,7 @@ impl Room {
         state["project_name"] = project["name"].clone();
         let mut audit = c["audit"].clone();
         audit["project_id"] = json!(self.id);
-        let first = [text(&c, "lead"), text(&c, "backup")]
-            .into_iter()
-            .chain(
-                cfg.as_object()
-                    .into_iter()
-                    .flat_map(|o| o.keys().map(String::as_str)),
-            )
-            .find(|a| enabled(&c, a) && !is_paused);
+        let first = ops::lead(&c).ok().filter(|_| !is_paused);
         #[cfg(windows)]
         let release_manager = release::manager(db).unwrap_or_default();
         #[cfg(not(windows))]
