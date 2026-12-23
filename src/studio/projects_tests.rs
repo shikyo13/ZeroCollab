@@ -60,18 +60,26 @@ impl Desk {
         self.frame();
         find_bounds_by_label(&self.frame(), label).is_some()
     }
+    /// Presses what is labelled so. A tile shows once the room has told of it.
     fn click(&mut self, label: &str) {
         self.frame();
-        let r = find_bounds_by_label(&self.frame(), label);
-        let r = r.unwrap_or_else(|| panic!("{label} is missing"));
+        let deadline = Instant::now() + PATIENCE;
+        let r = loop {
+            if let Some(r) = find_bounds_by_label(&self.frame(), label) {
+                break r;
+            }
+            let late = Instant::now() >= deadline;
+            assert!(!late, "{label} is missing: {}", self.app.error);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        };
         // Left of the middle, where no tile has a control of its own.
         let at = r.left_center() + egui::vec2(r.width().min(40.) / 2., 0.);
         click_at(&self.ctx, &mut self.app, at, &mut self.time);
     }
-    /// Waits until the start window lists as many projects as the room has.
+    /// Waits until the start window shows, with the projects the room told.
     fn start_window(&mut self) {
         self.until("the start window", |app| {
-            app.closed() && app.page == Page::Projects && app.available()
+            app.closed() && app.page == Page::Projects && app.available() && app.projects.known
         });
         assert!(self.app.destinations().is_empty());
         assert!(!self.shows("Board") && !self.shows("Run team"));
@@ -107,7 +115,7 @@ fn projects_are_created_closed_and_opened_from_the_start_window() {
 
     // The logo leads to all projects and a tile back into its project.
     desk.click("All projects");
-    assert!(desk.app.page == Page::Projects && desk.shows("Open Garden"));
+    assert!(desk.app.page == Page::Projects);
     desk.click("Open Garden");
     assert!(desk.app.page == Page::Overview);
 

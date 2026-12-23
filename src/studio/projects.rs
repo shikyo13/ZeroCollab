@@ -189,7 +189,7 @@ pub struct Projects {
     /// The projects as the room last told them, the one opened last first.
     rows: Vec<V>,
     /// The room answered at least once.
-    known: bool,
+    pub known: bool,
     asked: bool,
     /// When to ask again.
     due: f64,
