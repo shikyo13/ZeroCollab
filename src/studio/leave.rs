@@ -190,10 +190,7 @@ impl Studio {
         }
         let team = json!({"agents":rest});
         let roles = &self.runtime["responders"]["configured"];
-        let (leads, backs) = (
-            field(roles, "lead") == name,
-            field(roles, "backup") == name,
-        );
+        let (leads, backs) = (field(roles, "lead") == name, field(roles, "backup") == name);
         let known = leaving.known();
         ui.horizontal_top(|ui| {
             handoff::emblem(ui, p, &self.crew, &name, FACE);
@@ -251,7 +248,8 @@ impl Studio {
             ui.colored_label(p.stages[2], format!("{who} is working. Stop it first."));
         } else if decision.is_object() {
             let chat = field(decision, "title");
-            let taken = format!("{who} takes part in the open team decision in {chat}. End it first.");
+            let taken =
+                format!("{who} takes part in the open team decision in {chat}. End it first.");
             ui.colored_label(p.stages[2], taken);
         }
         if !self.error.is_empty() {

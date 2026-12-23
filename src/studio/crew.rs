@@ -148,13 +148,6 @@ impl Crew {
 }
 impl Studio {
     pub(super) fn roster(&self) -> Vec<String> {
-        // This computer's room knows its team. Names on old cards and turns
-        // may belong to someone who left it.
-        if self.native
-            && let Some(team) = self.runtime["agents"].as_object()
-        {
-            return team.keys().cloned().collect();
-        }
         let mut agents = BTreeSet::new();
         if let Some(roster) = self.runtime["agents"].as_object() {
             agents.extend(
@@ -163,6 +156,11 @@ impl Studio {
                     .filter(|(_, v)| v["archived"] != true)
                     .map(|(k, _)| k.as_str()),
             );
+            // This computer's room knows its whole team. Names on old cards
+            // and turns may belong to someone who left it.
+            if self.native {
+                return agents.into_iter().map(str::to_owned).collect();
+            }
         }
         agents.extend(self.live.people.keys().map(String::as_str));
         for card in self.board.all.values() {
