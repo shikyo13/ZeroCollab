@@ -44,7 +44,11 @@ impl Goal {
         agent::call(&path, text(turn, "key"), name, &args)
     }
     fn hand_out(&self, turn: &V, tasks: V) -> Result<V> {
-        self.tool(turn, "room_turn", json!({"action":"delegate","tasks":tasks}))
+        self.tool(
+            turn,
+            "room_turn",
+            json!({"action":"delegate","tasks":tasks}),
+        )
     }
     /// Ends a turn with the choice it has already made.
     fn reply(&mut self, turn: &V) -> Result<()> {
@@ -99,7 +103,11 @@ fn cards_on_the_board_start_at_once_and_stay_one_card() -> Result<()> {
     assert_eq!(team.keys().collect::<Vec<_>>(), ["gemini", "opus"]);
     assert_eq!(goal.count("work"), cards);
     let told = text(&team["gemini"], "prompt");
-    for words in ["Finish the open cards", "Every log of May", "Start with the newest"] {
+    for words in [
+        "Finish the open cards",
+        "Every log of May",
+        "Start with the newest",
+    ] {
         assert!(told.contains(words), "{words}");
     }
     assert_eq!(
@@ -120,7 +128,10 @@ fn cards_on_the_board_start_at_once_and_stay_one_card() -> Result<()> {
     goal.end(&team["gemini"], "finish")?;
     let last = goal.next()?.unwrap();
     assert_eq!(goal.look(&third)["state"], "running");
-    assert!(goal.next()?.is_none(), "The lead waits for every assignment");
+    assert!(
+        goal.next()?.is_none(),
+        "The lead waits for every assignment"
+    );
     goal.end(&last, "finish")?;
     assert_eq!(goal.next()?.unwrap()["provider"], "codex");
     Ok(())
@@ -185,7 +196,9 @@ fn the_same_work_never_starts_twice() -> Result<()> {
     let key = text(&lead, "key");
     scheduler::failure(&mut goal.room.data.db, key, "network interrupted")?;
     goal.room.data.db.execute("UPDATE jobs SET due=0", [])?;
-    let lead = goal.next()?.context("The lead goes on while gemini works")?;
+    let lead = goal
+        .next()?
+        .context("The lead goes on while gemini works")?;
     assert_eq!(lead["provider"], "codex");
     goal.hand_out(&lead, work.clone())?;
     goal.tool(
@@ -196,11 +209,17 @@ fn the_same_work_never_starts_twice() -> Result<()> {
     // A later choice neither takes the work back nor repeats it.
     goal.end(&lead, "continue")?;
     assert!(goal.next()?.is_none());
-    assert_eq!((goal.count("work"), goal.count("attempts")), (cards, turns + 1));
+    assert_eq!(
+        (goal.count("work"), goal.count("attempts")),
+        (cards, turns + 1)
+    );
     goal.end(&team["gemini"], "finish")?;
     let lead = goal.next()?.unwrap();
     assert_eq!(lead["provider"], "codex");
-    refused(goal.hand_out(&lead, json!([{"to":"gemini","task_id":logs}])), "waits for review");
+    refused(
+        goal.hand_out(&lead, json!([{"to":"gemini","task_id":logs}])),
+        "waits for review",
+    );
     Ok(())
 }
 
@@ -208,7 +227,11 @@ fn the_same_work_never_starts_twice() -> Result<()> {
 fn a_hand_out_that_cannot_start_says_why() -> Result<()> {
     let mut goal = Goal::start("Finish the open cards")?;
     let done = goal.card(json!({"title":"Old card"}))?;
-    control(&mut goal.room, "move_card", json!({"task_id":done,"status":"done"}))?;
+    control(
+        &mut goal.room,
+        "move_card",
+        json!({"task_id":done,"status":"done"}),
+    )?;
     let busy = goal.card(json!({"title":"Busy card"}))?;
     let first = goal.card(json!({"title":"First step"}))?;
     let later = goal.card(json!({"title":"Second step","depends_on":[first]}))?;
@@ -220,15 +243,30 @@ fn a_hand_out_that_cannot_start_says_why() -> Result<()> {
     let (jobs, id) = (goal.count("jobs"), goal.id.clone());
     for (work, says) in [
         (json!({"to":"gemini","task_id":done}), "“Old card” is done"),
-        (json!({"to":"codex","task_id":busy}), "“Busy card” is already with @gemini"),
+        (
+            json!({"to":"codex","task_id":busy}),
+            "“Busy card” is already with @gemini",
+        ),
         (json!({"to":"opus","task_id":open}), "@opus is stopped"),
-        (json!({"to":"atlas","task_id":open}), "@atlas is not on the team"),
-        (json!({"to":"gemini","task_id":"nothing"}), "There is no card nothing"),
-        (json!({"to":"gemini","task_id":id}), "“Finish the open cards” is the card this work belongs to"),
+        (
+            json!({"to":"atlas","task_id":open}),
+            "@atlas is not on the team",
+        ),
+        (
+            json!({"to":"gemini","task_id":"nothing"}),
+            "There is no card nothing",
+        ),
+        (
+            json!({"to":"gemini","task_id":id}),
+            "“Finish the open cards” is the card this work belongs to",
+        ),
     ] {
         // Nothing of the call starts, so the lead can correct and repeat it.
         let tasks = json!([{"to":"gemini","task_id":open}, work]);
-        refused(goal.hand_out(&lead, tasks), &format!("Nothing was started. Assignment 2: {says}"));
+        refused(
+            goal.hand_out(&lead, tasks),
+            &format!("Nothing was started. Assignment 2: {says}"),
+        );
         assert_eq!(goal.count("jobs"), jobs);
     }
     let told = goal.hand_out(&lead, json!([{"to":"gemini","task_id":later}]))?;
@@ -236,7 +274,10 @@ fn a_hand_out_that_cannot_start_says_why() -> Result<()> {
     assert!(text(&told["assignments"][0], "note").contains("First step"));
     // A card does not reach Working by hand while nobody works on it.
     let mut by_hand = json!({"action":"update","task_id":open,"status":"working"});
-    refused(goal.tool(&lead, "room_task", by_hand.clone()), "Hand it out");
+    refused(
+        goal.tool(&lead, "room_task", by_hand.clone()),
+        "Hand it out",
+    );
     by_hand["owner"] = json!("gemini");
     refused(goal.tool(&lead, "room_task", by_hand), "Hand it out");
     Ok(())
@@ -257,7 +298,10 @@ fn a_question_in_chat_can_start_a_card() -> Result<()> {
         json!({"action":"delegate","task_id":card,"owner":"gemini"}),
     )?;
     let started = goal.next()?.unwrap();
-    assert_eq!((&started["provider"], &started["project"]), (&json!("gemini"), &json!(true)));
+    assert_eq!(
+        (&started["provider"], &started["project"]),
+        (&json!("gemini"), &json!(true))
+    );
     // The question is not a card, so nothing on the board belongs to it.
     assert!(goal.look(&card)["parent"].is_null());
     Ok(())
@@ -303,15 +347,30 @@ fn queues_from_version_1_1_1_go_on() -> Result<()> {
     let saved = reply(&lead, "note", "");
     scheduler::stash_reply(&goal.room.data.db, text(&lead, "key"), &saved)?;
     forget(&goal.room)?;
-    let Goal { dir, room, folder, id, turns } = goal;
+    let Goal {
+        dir,
+        room,
+        folder,
+        id,
+        turns,
+    } = goal;
     drop(room);
     let room = Room::open(dir.path().join("Studio"), false)?;
-    let mut goal = Goal { dir, room, folder, id, turns };
+    let mut goal = Goal {
+        dir,
+        room,
+        folder,
+        id,
+        turns,
+    };
     let team = goal.everyone()?;
     assert_eq!(team.keys().collect::<Vec<_>>(), ["codex", "gemini", "opus"]);
     goal.end(&team["codex"], "continue")?;
     // A lead that already waits goes on waiting, and wakes with the results.
-    goal.room.data.db.execute_batch("UPDATE jobs SET info=json_remove(info,'$.unfinished','$.workspace')")?;
+    goal.room
+        .data
+        .db
+        .execute_batch("UPDATE jobs SET info=json_remove(info,'$.unfinished','$.workspace')")?;
     assert!(goal.next()?.is_none());
     goal.end(&team["gemini"], "finish")?;
     goal.end(&team["opus"], "finish")?;

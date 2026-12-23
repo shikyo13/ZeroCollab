@@ -28,7 +28,9 @@ impl Turn {
     fn of(db: &Connection, card: &str) -> Result<Option<Self>> {
         let found = db
             .prepare_cached("SELECT actor,state,info FROM jobs WHERE task=?1")?
-            .query_row([card], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))
+            .query_row([card], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+            })
             .optional()?;
         found
             .map(|(actor, state, info)| {
@@ -59,7 +61,11 @@ impl Lead<'_> {
                 Err(e) => problems.push(format!("Assignment {}: {e}", i + 1)),
             }
         }
-        ensure!(problems.is_empty(), "Nothing was started. {}", problems.join(" "));
+        ensure!(
+            problems.is_empty(),
+            "Nothing was started. {}",
+            problems.join(" ")
+        );
         cards
             .into_iter()
             .map(|(card, before)| self.standing(&card, before))
@@ -88,7 +94,11 @@ impl Lead<'_> {
         let on_board = Some(named.to_owned()).filter(|id| !id.is_empty()).or(known);
         let card = if let Some(card) = &on_board {
             if !named.is_empty() {
-                words = [title, brief].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                words = [title, brief]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
             }
             self.check(card)?;
             if let Some(turn) = Turn::of(self.db, card)? {
@@ -128,7 +138,14 @@ impl Lead<'_> {
             self.c,
             &card,
             who,
-            (if folder.is_string() { "project" } else { "answer" }, "Agent assignment"),
+            (
+                if folder.is_string() {
+                    "project"
+                } else {
+                    "answer"
+                },
+                "Agent assignment",
+            ),
             0,
             &json!({"parent":parent,"folder":folder,"channel":self.info["channel"],"recovery":recovery,
                 "assignment":Some(&words).filter(|s| !s.is_empty()),"scope_warning":warning}),
@@ -179,7 +196,10 @@ impl Lead<'_> {
             );
             return Ok(());
         }
-        let team = self.c["agents"].as_object().into_iter().flat_map(|o| o.keys());
+        let team = self.c["agents"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys());
         let team = team
             .filter(|k| enabled(self.c, k))
             .map(|k| format!("@{k}"))
@@ -200,7 +220,10 @@ impl Lead<'_> {
             .optional()?
             .with_context(|| format!("There is no card {card} on this board."))?;
         ops::existing_card(self.db, card).with_context(|| format!("“{title}” was deleted."))?;
-        ensure!(status != "done", "“{title}” is done. Create a new card for further work.");
+        ensure!(
+            status != "done",
+            "“{title}” is done. Create a new card for further work."
+        );
         ensure!(
             status != "review",
             "“{title}” has a result that waits for review. Set it to open first if it needs more work."
@@ -233,7 +256,10 @@ impl Lead<'_> {
             turn.state != "budget",
             "“{title}” has used all turns the user allows for it."
         );
-        ensure!(turn.state != "goal_pause", "“{title}” is paused with its goal.");
+        ensure!(
+            turn.state != "goal_pause",
+            "“{title}” is paused with its goal."
+        );
         ensure!(turn.info["manual_pause"] != 1, "The user paused “{title}”.");
         ensure!(
             turn.info["record"].is_null() && turn.info["panel"].is_null(),
@@ -278,7 +304,9 @@ impl Lead<'_> {
     fn stay(&self, card: &str) -> Result<Option<String>> {
         let parent = self
             .db
-            .query_row("SELECT parent FROM subtasks WHERE child=?1", [card], |r| r.get(0))
+            .query_row("SELECT parent FROM subtasks WHERE child=?1", [card], |r| {
+                r.get(0)
+            })
             .optional()?;
         let goal = &self.c["goal"];
         let of_goal: bool = self.db.query_row(
@@ -289,7 +317,8 @@ impl Lead<'_> {
         )?;
         match text(goal, "status") {
             "complete" | "withdrawn" if of_goal => {
-                self.db.execute("DELETE FROM subtasks WHERE child=?1", [card])?;
+                self.db
+                    .execute("DELETE FROM subtasks WHERE child=?1", [card])?;
                 Ok(None)
             }
             "paused" | "blocked" if of_goal => bail!(
@@ -323,15 +352,19 @@ impl Lead<'_> {
         let turn = Turn::of(self.db, card)?;
         let to = match &turn {
             Some(turn) => turn.actor.clone(),
-            None => self.db.query_row("SELECT owner FROM work WHERE id=?1", [card], |r| r.get(0))?,
+            None => self
+                .db
+                .query_row("SELECT owner FROM work WHERE id=?1", [card], |r| r.get(0))?,
         };
         let (state, note) = match &turn {
             None => ("finished", "Its result is on the card.".to_owned()),
             Some(turn) if turn.state == "running" => ("running", format!("@{to} works on it.")),
             Some(_) => self.waiting(card, &to)?,
         };
-        Ok(json!({"task_id":card,"title":title(self.db, card)?,"to":to,"state":state,
-            "note":format!("{before} {note}").trim_start()}))
+        Ok(
+            json!({"task_id":card,"title":title(self.db, card)?,"to":to,"state":state,
+            "note":format!("{before} {note}").trim_start()}),
+        )
     }
 
     /// What a queued card waits for.
@@ -352,9 +385,14 @@ impl Lead<'_> {
             .query_map([who], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
         if let Some((now, _)) = running.iter().find(|(_, own)| *own) {
-            return Ok(("queued", format!("@{who} finishes the turn on “{now}” first.")));
+            return Ok((
+                "queued",
+                format!("@{who} finishes the turn on “{now}” first."),
+            ));
         }
-        let places = self.c["limits"]["parallel_agents"].as_u64().unwrap_or_default() as usize;
+        let places = self.c["limits"]["parallel_agents"]
+            .as_u64()
+            .unwrap_or_default() as usize;
         if places != 0 && running.len() >= places {
             let note = format!("The project runs {places} at once. Starts when a place is free.");
             return Ok(("queued", note));
@@ -366,7 +404,10 @@ impl Lead<'_> {
                 return Ok(if r.get_ref("task")?.as_str()? == card {
                     ("starting", format!("@{who} starts now."))
                 } else {
-                    ("queued", format!("@{who} starts with “{}”.", r.get::<_, String>("title")?))
+                    (
+                        "queued",
+                        format!("@{who} starts with “{}”.", r.get::<_, String>("title")?),
+                    )
                 });
             }
         }
