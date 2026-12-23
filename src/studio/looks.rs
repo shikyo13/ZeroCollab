@@ -78,6 +78,8 @@ impl Appearance {
                     0xc9acff, 0x6be59a, 0xf23a52, 0xffd83a, 0x46a6f5,
                 ],
             ),
+            // Cards and displays are dark in this finish too, so they take
+            // the priorities of the next one. The three here are for metal.
             (Style::Console, true, _) => (
                 true,
                 [

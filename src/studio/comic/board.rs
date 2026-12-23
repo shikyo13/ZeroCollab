@@ -74,14 +74,14 @@ impl CardText<'_> {
             self.marks as f32 * MARK
         };
         let quiet = if self.trouble { c.red } else { p.quiet };
-        let level = if self.level_below(width).is_some() {
-            LEVEL_ROOM
-        } else {
-            0.
+        // The box takes part of the first row, so the hint gets one more.
+        let (level, most) = match self.level_below(width) {
+            Some(_) => (LEVEL_ROOM, (HINT.0, HINT.1 + 1)),
+            None => (0., HINT),
         };
         [
             lay(self.title, TITLE, c.words, 0., 0.),
-            lay(self.hint, HINT, quiet, marks, level),
+            lay(self.hint, most, quiet, marks, level),
         ]
     }
     /// Room for the band of its priority.
