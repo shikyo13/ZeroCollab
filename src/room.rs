@@ -402,7 +402,8 @@ impl Room {
         })
     }
     /// Whether this can be done now. Without an open project there is nothing
-    /// to do but look at the projects and create, open or arrange them.
+    /// to do but look at the projects and create, open or arrange them. What
+    /// was still asked of an earlier project passes, and is ignored later on.
     fn admit(&self, input: &V) -> Result<()> {
         const ARRANGE: [&str; 5] = [
             "project_add",
@@ -413,6 +414,7 @@ impl Room {
         ];
         let allowed = match text(input, "action") {
             "refresh" | "management" | "composing" | "overview" => true,
+            "trail" | "browser" => input["stream"] != self.stream,
             "control" => ARRANGE.contains(&text(input, "op")),
             _ => false,
         };

@@ -227,6 +227,17 @@ fn a_tile_opens_the_agent_or_the_decision_that_was_pressed() {
     assert!(desk.app.page == Page::Board);
     assert_eq!(desk.app.selected, "t");
 
+    // An error of another project's team does not hold it up.
+    desk.app.open_project("attic", Entry::Home);
+    desk.app
+        .accept(json!({"type":"room_error","text":"The folder is gone"}));
+    arrive(&mut desk.app, "attic");
+    desk.frame();
+    assert!(desk.app.page == Page::Overview);
+    desk.app.open_project("garden", Entry::Home);
+    arrive(&mut desk.app, "garden");
+    desk.frame();
+
     // What the room refused does not open later by another way.
     desk.app.open_project("attic", Entry::Decision);
     desk.app

@@ -947,7 +947,8 @@ impl Studio {
             }
             "room_error" => {
                 self.pending = false;
-                self.projects.stay(self.clock);
+                // It may be about another project, so the way to one goes on.
+                self.projects.ask_later(self.clock);
                 if self.motion.undo.as_ref().is_some_and(|u| !u.confirmed) {
                     self.motion.undo = None;
                 }

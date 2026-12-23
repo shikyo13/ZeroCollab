@@ -213,6 +213,32 @@ fn a_team_goes_on_while_no_project_is_open() -> Result<()> {
 }
 
 #[test]
+fn a_team_archived_at_work_by_an_older_version_rests() -> Result<()> {
+    let (dir, mut room) = home();
+    let root = dir.path().join("Studio");
+    let quiet = |_| Ok(());
+    let _turn = answering(&mut room)?;
+    control(&mut room, "project_close", json!({}))?;
+    // Version 1.1.1 only marked the project and let its team go on.
+    room.catalog
+        .db
+        .execute("UPDATE projects SET archived=1 WHERE id='home'", [])?;
+    drop(room);
+    let mut room = Room::open(root.clone(), false)?;
+    room.resume_projects(&quiet)?;
+    assert!(room.background.is_empty());
+
+    // Taken back, it does not start by itself either.
+    control(&mut room, "project_archive", json!({"id":"home"}))?;
+    drop(room);
+    let mut room = Room::open(root, false)?;
+    room.resume_projects(&quiet)?;
+    assert_eq!(names(&room)?, ["Studio"]);
+    assert!(room.background.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_tile_counts_and_waits_like_home() -> Result<()> {
     let (_dir, mut room) = home();
     let mut cards = Vec::new();
@@ -337,8 +363,18 @@ fn only_the_projects_can_be_arranged_while_none_is_open() -> Result<()> {
         ask.send(with(command))?;
         assert_eq!(wait("refused")?["text"], "Open or create a project first");
     }
+    // What was still asked of a project that is closed by now is no mistake.
+    ask.send(json!({"action":"trail","stream":"earlier","task_id":"t"}))?;
+    ask.send(json!({"action":"browser","stream":"earlier","room":"earlier","body":{}}))?;
     ask.send(json!({"action":"overview"}))?;
-    assert_eq!(wait("overview")?["data"]["projects"], json!([]));
+    let answer = loop {
+        let event = events.recv_timeout(Duration::from_secs(60))?;
+        assert_ne!(event["type"], "refused");
+        if event["type"] == "overview" {
+            break event;
+        }
+    };
+    assert_eq!(answer["data"]["projects"], json!([]));
     ask.send(with(
         json!({"action":"control","op":"project_add","body":{"name":"First","open":true}}),
     ))?;

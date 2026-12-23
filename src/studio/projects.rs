@@ -213,6 +213,10 @@ impl Projects {
     /// The room refused something, or is gone.
     pub fn stay(&mut self, now: f64) {
         self.arrival = None;
+        self.ask_later(now);
+    }
+    /// The last question may have gone unanswered.
+    pub fn ask_later(&mut self, now: f64) {
         self.asked = false;
         self.due = now + EVERY;
     }

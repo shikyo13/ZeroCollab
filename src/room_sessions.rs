@@ -236,7 +236,7 @@ impl Room {
     pub(super) fn resume_projects(&mut self, publish: &impl Fn(V) -> Result<()>) -> Result<()> {
         self.reconnect();
         let ids = self.catalog.db.prepare(
-            "SELECT b.project FROM background_projects b JOIN projects p ON b.project=p.id WHERE p.active=0"
+            "SELECT b.project FROM background_projects b JOIN projects p ON b.project=p.id WHERE p.active=0 AND p.archived=0"
         )?.query_map([],|r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
             match Background::open(&self.root, id.clone()) {
@@ -309,7 +309,8 @@ impl Room {
     }
 
     /// Puts a project away or takes it back. An archived project is not open
-    /// and has no team at work out of sight.
+    /// and has no team at work out of sight. Taken back, its team rests until
+    /// the project is opened.
     pub(super) fn archive_project(&mut self, id: &str) -> Result<()> {
         let archived: bool = self
             .catalog
@@ -335,10 +336,10 @@ impl Room {
                 self.select_project(NONE)?;
             }
             self.background.retain(|p| p.id != id);
-            self.catalog
-                .db
-                .execute("DELETE FROM background_projects WHERE project=?1", [id])?;
         }
+        self.catalog
+            .db
+            .execute("DELETE FROM background_projects WHERE project=?1", [id])?;
         self.catalog.db.execute(
             "UPDATE projects SET archived=?2 WHERE id=?1",
             params![id, !archived],
