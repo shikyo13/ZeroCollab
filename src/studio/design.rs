@@ -23,6 +23,21 @@ pub fn rgb(n: u32) -> C {
 pub fn alpha(c: C, a: u8) -> C {
     C::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
+/// How well two colours can be told apart by their brightness, from 1 to 21.
+/// Text needs 4.5.
+pub fn contrast(a: C, b: C) -> f32 {
+    let part = |v: u8| {
+        let v = f32::from(v) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let bright = |c: C| 0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b()) + 0.05;
+    let (a, b) = (bright(a), bright(b));
+    a.max(b) / a.min(b)
+}
 impl Paint {
     pub fn crew(self, i: usize) -> C {
         if let Some(a) = self.face

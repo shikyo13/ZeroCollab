@@ -22,7 +22,7 @@ pub fn draw(ui: &mut Ui, r: Rect, t: &Summary, art: &Art, p: Paint) -> Rect {
     let caption = format!(
         "{}, {}, {}",
         t.stage,
-        task_form::priority_name(t.priority),
+        priority::name(t.priority),
         t.age
     );
     let mut said = format!("{}: {}", t.title, t.says);

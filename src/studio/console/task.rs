@@ -33,7 +33,11 @@ pub fn draw(ui: &mut egui::Ui, r: Rect, t: &Summary, p: Paint) -> Rect {
     let mut facts = vec![
         ("OWNER", t.who(), AMBER),
         ("COLUMN", t.stage.to_owned(), hue),
-        ("PRIORITY", task_form::priority_name(t.priority), AMBER),
+        (
+            "PRIORITY",
+            priority::name(t.priority),
+            p.on_dark().priority(t.priority),
+        ),
         ("CHANGED", format!("{} ago", t.age), AMBER),
     ];
     if !t.after.is_empty() {

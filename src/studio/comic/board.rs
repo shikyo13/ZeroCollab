@@ -20,6 +20,18 @@ const TITLE: (f32, usize) = (15.2, 3);
 const HINT: (f32, usize) = (13., 2);
 /// Room a mark takes.
 const MARK: f32 = 20.;
+/// The band in a card's left edge that shows its priority, and the ink line
+/// that keeps it apart from the owner's colour.
+const BAND: f32 = 6.;
+const BAND_INK: f32 = 2.;
+/// Room the band takes from a card's contents.
+pub const EDGE: f32 = 7.;
+/// The box that names a priority, and the space beside it.
+const LEVEL: Vec2 = vec2(25., 18.);
+pub const LEVEL_ROOM: f32 = LEVEL.x + 6.;
+/// Width below which a card's first row has no room for that box beside the
+/// owner's name and the age.
+const NARROW: f32 = 170.;
 /// The box that says what a working agent is doing.
 const DOING: f32 = 22.;
 /// Tilt of the sticker on a card that waits, and how far it swings.
@@ -34,6 +46,7 @@ pub struct CardText<'a> {
     pub hint: &'a str,
     /// The last turn went wrong, so the hint says why.
     pub trouble: bool,
+    /// How pressing it is, unless it is finished.
     pub priority: Option<u64>,
     pub age: String,
     /// Finished work that waits for the owner's decision.
@@ -48,9 +61,10 @@ impl CardText<'_> {
     /// The title and the hint, laid out for a card this wide.
     fn words(&self, g: &Painter, width: f32, p: Paint) -> [Arc<egui::Galley>; 2] {
         let c = Palette::new(p.look);
-        let lay = |text: &str, (size, rows): (f32, usize), ink: C, less: f32| {
-            let room = width - PAD * 2. - less;
-            let mut job = LayoutJob::simple(text.into(), hand(size), ink, room);
+        let lay = |text: &str, (size, rows): (f32, usize), ink: C, less: f32, start: f32| {
+            let mut job = LayoutJob::default();
+            job.append(text, start, egui::TextFormat::simple(hand(size), ink));
+            job.wrap.max_width = width - PAD * 2. - self.edge() - less;
             job.wrap.max_rows = rows;
             g.layout_job(job)
         };
@@ -60,23 +74,41 @@ impl CardText<'_> {
             self.marks as f32 * MARK
         };
         let quiet = if self.trouble { c.red } else { p.quiet };
+        let level = if self.level_below(width).is_some() {
+            LEVEL_ROOM
+        } else {
+            0.
+        };
         [
-            lay(self.title, TITLE, c.words, 0.),
-            lay(self.hint, HINT, quiet, marks),
+            lay(self.title, TITLE, c.words, 0., 0.),
+            lay(self.hint, HINT, quiet, marks, level),
         ]
     }
+    /// Room for the band of its priority.
+    fn edge(&self) -> f32 {
+        self.priority.map_or(0., |_| EDGE)
+    }
+    /// A narrow card, or one with the sticker for waiting, has no room beside
+    /// the owner, so there the priority starts the line under the title.
+    fn level_below(&self, width: f32) -> Option<u64> {
+        self.priority.filter(|_| self.waits || width < NARROW)
+    }
+    fn has_hint(&self, width: f32) -> bool {
+        !self.hint.is_empty() || self.level_below(width).is_some()
+    }
     /// Marks without tags stand at the end of the hint's last line.
-    fn chip_row(&self) -> bool {
-        self.tags || self.marks > 0 && self.hint.is_empty()
+    fn chip_row(&self, width: f32) -> bool {
+        self.tags || self.marks > 0 && !self.has_hint(width)
     }
     /// Height of the card at this width, with its shadow.
     pub fn height(&self, g: &Painter, width: f32, p: Paint) -> f32 {
-        let [title, hint] = self.words(g, width - DROP, p);
+        let width = width - DROP;
+        let [title, hint] = self.words(g, width, p);
         let mut h = PAD * 2. + WHO + title.size().y + DROP;
-        if !self.hint.is_empty() {
+        if self.has_hint(width) {
             h += hint.size().y + 2.;
         }
-        if self.chip_row() {
+        if self.chip_row(width) {
             h += board_view::CHIP_ROW;
         }
         if self.doing.is_some() {
@@ -127,6 +159,18 @@ pub fn ground(g: &Painter, r: Rect, face: &CardFace, p: Paint) -> Rect {
     if face.focus {
         g.rect_stroke(body, 2., (CARD_INK + 1., c.blue), StrokeKind::Inside);
     }
+    if let Some(level) = face.priority {
+        let mut inner = body.shrink(CARD_INK);
+        let line = inner.left() + BAND;
+        if face.focus {
+            // An ink line keeps the band apart from the frame of an open card.
+            inner = inner.shrink(1.);
+            g.rect_filled(inner.with_max_x(line), 0., c.ink);
+            inner = inner.shrink(1.);
+        }
+        g.rect_filled(inner.with_max_x(line), 0., p.priority(level));
+        g.rect_filled(rect(line, inner.top(), BAND_INK, inner.height()), 0., c.ink);
+    }
     body
 }
 /// A card on a column. `chips` draws the marks and tags between two edges
@@ -141,7 +185,9 @@ pub fn card(
 ) {
     let c = Palette::new(p.look);
     let body = ground(g, r, face, p);
-    let (left, right) = (body.left() + PAD, body.right() - PAD);
+    let (left, right) = (body.left() + PAD + text.edge(), body.right() - PAD);
+    let width = body.width();
+    let below = text.level_below(width);
     let y = body.top() + PAD + FACE / 2. - 1.;
     let at = pos2(left + FACE / 2., y);
     match text.look {
@@ -172,8 +218,10 @@ pub fn card(
         if !text.age.is_empty() {
             edge = design::right(g, edge, y, &text.age, hand(12.5), c.words) - 7.;
         }
-        if let Some(n) = text.priority {
-            edge = priority(g, edge, y, n, &c) - 5.;
+        if let Some(n) = text.priority.filter(|_| below.is_none()) {
+            edge -= LEVEL.x;
+            level(g, pos2(edge, y), n, p);
+            edge -= 5.;
         }
     }
     let name = left + FACE + 7.;
@@ -185,18 +233,22 @@ pub fn card(
         c.words,
         1,
     );
-    let [title, hint] = text.words(g, body.width(), p);
+    let [title, hint] = text.words(g, width, p);
     let mut y = body.top() + PAD + WHO;
     let ink = c.words;
     let tall = title.size().y;
     g.galley(pos2(left, y), title, ink);
     y += tall;
-    if !text.hint.is_empty() {
+    if text.has_hint(width) {
         let tall = hint.size().y;
+        if let Some(n) = below {
+            let row = hint.rows.first().map_or(tall, |row| row.height());
+            level(g, pos2(left, y + 2. + row / 2.), n, p);
+        }
         g.galley(pos2(left, y + 2.), hint, ink);
         y += tall + 2.;
     }
-    if text.chip_row() {
+    if text.chip_row(width) {
         chips(left, right, y);
         y += board_view::CHIP_ROW;
     } else if text.marks > 0 {
@@ -209,25 +261,29 @@ pub fn card(
         design::text_rect(g, inside, doing, hand(12.5), c.words, 1);
     }
 }
-/// How pressing a card is, in a small box that ends at `right`. Returns its
-/// left edge.
-fn priority(g: &Painter, right: f32, y: f32, n: u64, c: &Palette) -> f32 {
-    let (fill, ink) = if n <= 1 {
-        (c.red, C::WHITE)
-    } else {
-        (c.yellow, c.ink)
-    };
-    let r = rect(right - 25., y - 9., 25., 18.);
+/// How pressing a card is, in a small box of that colour. `at` is the middle
+/// of its left side.
+pub fn level(g: &Painter, at: Pos2, n: u64, p: Paint) {
+    let c = Palette::new(p.look);
+    let fill = p.priority(n);
+    let r = Rect::from_min_size(at - vec2(0., LEVEL.y / 2.), LEVEL);
     g.rect(r, 2., fill, (2., c.ink), StrokeKind::Inside);
     design::center(
         g,
         r.center().x,
-        y - 0.5,
+        at.y - 0.5,
         format!("P{n}"),
         lettering(12.),
-        ink,
+        lettering_on(fill, &c),
     );
-    r.left()
+}
+/// White or ink, whichever reads better on `fill`.
+fn lettering_on(fill: C, c: &Palette) -> C {
+    if design::contrast(C::WHITE, fill) > design::contrast(c.ink, fill) {
+        C::WHITE
+    } else {
+        c.ink
+    }
 }
 /// The sticker on a card that waits for the owner's decision. Returns the
 /// room it takes from the right.
@@ -243,4 +299,24 @@ fn needs_you(g: &Painter, right: f32, y: f32, p: Paint) -> f32 {
             .with_angle_and_anchor(tilt, Align2::CENTER_CENTER),
     );
     half.x * 2. - PAD + 4.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_priority_can_be_read_in_its_box() {
+        for night in [false, true] {
+            let look = Appearance {
+                night,
+                ..Default::default()
+            };
+            let c = Palette::new(look);
+            for n in 1..=5 {
+                let fill = look.paint().priority(n);
+                let contrast = design::contrast(lettering_on(fill, &c), fill);
+                assert!(contrast >= 4.5, "P{n} {fill:?} {contrast}");
+            }
+        }
+    }
 }

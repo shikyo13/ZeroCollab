@@ -26,6 +26,7 @@ mod page_turn;
 pub use looks::{Appearance, Style};
 mod poses;
 mod preferences;
+mod priority;
 mod prose;
 mod queue;
 mod resources;
@@ -69,6 +70,8 @@ pub(crate) struct Paint {
     line: C,
     focus: C,
     stages: [C; 5],
+    /// High, medium and low priority. `Paint::priority` picks one.
+    grades: [C; 3],
 }
 #[derive(PartialEq, Clone, Copy)]
 pub enum Page {
