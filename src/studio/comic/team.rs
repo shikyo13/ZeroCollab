@@ -15,7 +15,7 @@ use std::f32::consts::PI;
 pub const GRID: Grid = Grid {
     narrowest: 236.,
     gap: 18.,
-    shortest: 560.,
+    shortest: 604.,
     tallest: 700.,
 };
 /// Seconds a card takes to turn, and how far it swings past the end.
@@ -363,7 +363,7 @@ fn back(ui: &Ui, r: Rect, mate: &Mate, p: Paint, c: &Palette) -> Option<Act> {
     act = colours(ui, &mut flow, mate, c).or(act);
     if let Some(setup) = &mate.setup {
         flow.line(45.);
-        if flow.area.bottom() - flow.at.y > 170. {
+        if flow.area.bottom() - flow.at.y > 213. {
             let width = flow.area.width();
             stat(g, flow.at, width, "Skills", &setup.skills(), 3, p, c);
         }
@@ -419,9 +419,12 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     const HEIGHT: f32 = 34.;
     let area = frame.shrink2(vec2(PAD, 14.));
     let half = (area.width() - 10.) / 2.;
-    let top = area.bottom() - HEIGHT - 4.;
-    let left = rect(area.left(), top, half, HEIGHT);
-    let above = rect(area.left(), top - HEIGHT - 9., area.width() - 3., HEIGHT);
+    let row = |up: f32, w: f32| {
+        let top = area.bottom() - HEIGHT - 4. - up * (HEIGHT + 9.);
+        rect(area.left(), top, w, HEIGHT)
+    };
+    let whole = area.width() - 3.;
+    let (above, left, below) = (row(2., whole), row(1., half), row(0., whole));
     let who = &mate.name;
     let key = |r: Rect, word: &str, kind: Pow| {
         pow_at(ui, r, &format!("{word} for {who}"), word, kind, 16., c).clicked()
@@ -431,6 +434,11 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     }
     if key(left, "Skills", Pow::Plain) {
         return Some(Act::Skills);
+    }
+    let remove = "Remove from team";
+    if mate.removable && pow_at(ui, below, &mate.remove_key(), remove, Pow::Plain, 16., c).clicked()
+    {
+        return Some(Act::Remove);
     }
     let (word, kind) = if mate.stopped {
         ("Resume", Pow::Blue)

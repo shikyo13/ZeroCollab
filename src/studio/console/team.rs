@@ -29,6 +29,8 @@ const TURN: f32 = 0.25;
 const PRINT: f32 = 14.;
 const LINE: f32 = 19.;
 const KEY: f32 = 36.;
+/// The key beside the lens that takes the agent off the team.
+const REMOVE: f32 = 34.;
 
 pub fn unit(ui: &Ui, r: Rect, n: usize, mate: &Mate, art: &Art, p: Paint) -> Option<Act> {
     let g = ui.painter();
@@ -86,6 +88,12 @@ pub fn unit(ui: &Ui, r: Rect, n: usize, mate: &Mate, art: &Art, p: Paint) -> Opt
     act = finish(ui, inner, y, mate, p).or(act);
     if mate.setup.is_some() {
         act = keys(ui, inner, mate, p).or(act);
+    }
+    if mate.removable {
+        let corner = rect(inner.right() - REMOVE, inner.top() + 29., REMOVE, REMOVE);
+        if symbol_key(ui, corner, "Remove", &mate.remove_key(), p) {
+            act = Some(Act::Remove);
+        }
     }
     act
 }

@@ -895,6 +895,74 @@ fn comic_small_pages() {
 fn console_small_pages() {
     every_page("console-small", look(Style::Console, true, false), SMALL);
 }
+/// Taking a teammate off the team, from its card and from Settings.
+fn leaving(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let picture = |h: &mut Harness<'static, Studio>, part: &str| {
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-leave-{part}.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+    };
+    let mut app = example();
+    app.set_appearance(look);
+    profiles(&mut app);
+    app.runtime["responders"]["configured"] = json!({"lead":"codex","backup":"opus"});
+    app.runtime["release_manager"] = json!("codex");
+    let mut h = ready(app, save.is_some(), WIDE);
+    h.get_by_label("Team").click();
+    h.run_steps(4);
+    if look.style == Style::Comic {
+        h.get_by_label("Customize codex").click();
+        h.run_steps(4);
+    }
+    picture(&mut h, "team");
+    h.get_by_label("Remove codex from the team").click();
+    h.run_steps(4);
+    h.get_by_label_contains("Looking at its open work");
+    let stream = h.state().board.stream.clone();
+    let facts = json!({"agent":"codex","working":false,"decision":null,"goal":true,"cards":3,"questions":1,"requests":2,
+        "folders":[{"path":"C:/Users/You/AppData/Local/ZeroCollab/Team/worktrees/06c4685e87414ffcfcbc584a",
+            "branch":"zerocollab/06c4685e87414ffcfcbc584a","uncommitted":2,"unmerged":1}]});
+    h.state_mut()
+        .apply_preview(json!({"type":"resource","op":"member","stream":stream,"data":facts}));
+    h.run_steps(4);
+    picture(&mut h, "ask");
+    for said in [
+        "3 open cards lose their owner",
+        "Opus takes over the goal",
+        "Its right to update ZeroCollab ends",
+        "2 uncommitted changes and 1 commit that is not",
+        "Opus leads the team from then on",
+    ] {
+        h.get_by_label_contains(said);
+    }
+    h.get_by_label("Cancel").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Cancel").is_none());
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Agents").click();
+    h.run_steps(4);
+    picture(&mut h, "settings");
+    assert_eq!(h.query_all_by_label("Remove agent").count(), 3);
+}
+#[test]
+fn comic_leaving() {
+    leaving("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn comic_night_leaving() {
+    leaving("comic-night", look(Style::Comic, false, true));
+}
+#[test]
+fn console_leaving() {
+    leaving("console", look(Style::Console, true, false));
+}
+#[test]
+fn console_black_leaving() {
+    leaving("console-black", look(Style::Console, false, false));
+}
 /// What came back for review can be read without scrolling, also on a low screen.
 #[test]
 fn a_low_window_shows_the_submission() {

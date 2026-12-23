@@ -4,7 +4,7 @@
 use super::*;
 
 /// History entries about someone who left. A card's next worker reads the last one.
-pub(super) const LEFT: &str = "remove_member";
+pub(crate) const LEFT: &str = "remove_member";
 
 pub(super) fn member(c: &V, who: &str) -> bool {
     on_team(&c["agents"], who)

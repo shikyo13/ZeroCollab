@@ -29,6 +29,8 @@ pub struct Mate {
     pub turns: Option<String>,
     /// How it runs, when the room knows.
     pub setup: Option<Setup>,
+    /// Whether it can be taken off the team from here.
+    pub removable: bool,
 }
 pub struct Setup {
     /// Place in `ENGINES`.
@@ -42,6 +44,10 @@ pub struct Setup {
 impl Mate {
     pub fn title(&self) -> String {
         sentence(&self.name)
+    }
+    /// Name of the control that takes it off the team.
+    pub fn remove_key(&self) -> String {
+        format!("Remove {} from the team", self.name)
     }
     /// Name of the control that gives it `look`, which says when it has it.
     pub fn look_key(&self, word: &str, look: Look) -> String {
@@ -97,6 +103,8 @@ pub enum Act {
     Skills,
     /// Stop the agent, or let it go on.
     Halt,
+    /// Ask before it is taken off the team.
+    Remove,
 }
 /// Size of an agent's place on the page in one look.
 pub struct Grid {
@@ -145,6 +153,7 @@ impl Studio {
             tasks: format!("{} of {} done", member.done, member.given),
             turns,
             setup: self.setup(info),
+            removable: self.native,
             name: name.to_owned(),
         }
     }
@@ -290,6 +299,7 @@ impl Studio {
                 let stopped = self.runtime["agents"][name]["paused"] == true;
                 self.control(if stopped { "resume" } else { "stop" }, name, json!({}));
             }
+            Act::Remove => self.ask_to_remove(name),
         }
     }
     fn edit_member(&mut self, name: &str) {

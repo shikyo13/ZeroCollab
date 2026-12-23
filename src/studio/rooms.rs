@@ -147,7 +147,14 @@ fn pair(ui: &mut Ui, mut draw: impl FnMut(&mut Ui, usize)) {
         }
     });
 }
-fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
+/// Who leads a goal, as it reads after its state.
+fn led_by(goal: &V) -> String {
+    match field(goal, "owner") {
+        "" => "no lead".into(),
+        who => format!("@{who}"),
+    }
+}
+pub(super) fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
     ui.vertical(|ui| {
         ui.small(label);
         design::dropdown(
@@ -697,9 +704,9 @@ impl Studio {
                     format!("{} of {} turns", goal["rounds"], goal["max_rounds"])
                 };
                 ui.label(format!(
-                    "{}    /    @{}    /    {count}",
+                    "{}    /    {}    /    {count}",
                     field(&goal, "status"),
-                    field(&goal, "owner")
+                    led_by(&goal)
                 ));
                 if let Some(path) = goal["folder"].as_str() {
                     ui.monospace(path);
@@ -752,7 +759,7 @@ impl Studio {
                     self.page = Page::Rooms;
                     self.admin.tab = 1;
                 }
-                ui.colored_label(p.focus, format!("@{}", field(&goal, "owner")));
+                ui.colored_label(p.focus, led_by(&goal));
                 let title = field(&goal, "text");
                 if ui
                     .add(
@@ -1022,6 +1029,7 @@ impl Studio {
             self.control("refresh_providers", "", json!({}));
         }
         let mut command = None;
+        let mut leaves = None;
         let agents: Vec<_> = self.runtime["agents"]
             .as_object()
             .into_iter()
@@ -1086,6 +1094,9 @@ impl Studio {
                                     k.clone(),
                                     json!({}),
                                 ));
+                            }
+                            if self.native && ui.button("Remove agent").clicked() {
+                                leaves = Some(k.clone());
                             }
                         });
                         if !field(v, "detail").is_empty() {
@@ -1158,6 +1169,9 @@ impl Studio {
         }
         if let Some((op, agent, body)) = command {
             self.control(op, &agent, body);
+        }
+        if let Some(name) = leaves {
+            self.ask_to_remove(&name);
         }
     }
     fn limits_panel(&mut self, ui: &mut Ui, p: Paint) {
