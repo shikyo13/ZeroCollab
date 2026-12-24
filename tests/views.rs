@@ -287,6 +287,8 @@ fn as_app() -> WgpuTestRenderer {
 mod board;
 #[path = "views/review.rs"]
 mod review;
+#[path = "views/team.rs"]
+mod team;
 #[test]
 fn real_views() {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);

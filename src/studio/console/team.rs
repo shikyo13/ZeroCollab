@@ -5,7 +5,7 @@ use super::{
         crew,
         home::Art,
         presets, start,
-        team::{Act, ENGINES, Grid, Grow, Mate, Setup, effort_name},
+        team::{Act, ENGINES, Grid, Grow, Mate, Opening, Setup, effort_name},
     },
     *,
 };
@@ -304,9 +304,25 @@ fn keys(ui: &Ui, inner: Rect, mate: &Mate, p: Paint) -> Option<Act> {
     legend(ui, r, word, &name, mate.stopped, p).then_some(Act::Halt)
 }
 
+/// Keys in the empty bay: their size, the room between two and around them.
+const BAY_KEY: Vec2 = vec2(156., 44.);
+const BAY_GAP: f32 = 12.;
+const BAY_PAD: f32 = 22.;
+
+/// Size of the empty bay, which can have a key for the presets too.
+pub fn opening(with_presets: bool) -> Opening {
+    let more = |side: f32| {
+        if with_presets { side + BAY_GAP } else { 0. }
+    };
+    Opening {
+        stacked: BAY_KEY.y + more(BAY_KEY.y) + BAY_PAD * 2.,
+        low: BAY_KEY.y + BAY_PAD * 2.,
+        line: BAY_KEY.x + more(BAY_KEY.x) + BAY_PAD * 2.,
+    }
+}
 /// The empty bay at the end of the rack, with a key for the presets when they
-/// have no other place.
-pub fn slot(ui: &mut Ui, r: Rect, with_presets: bool, p: Paint) -> Option<Grow> {
+/// have no other place: under the first one, or beside it in a `low` bay.
+pub fn slot(ui: &mut Ui, r: Rect, low: bool, with_presets: bool, p: Paint) -> Option<Grow> {
     let r = r.shrink(1.);
     let edge = Stroke::new(2_f32, design::alpha(p.ink, 90));
     let corners = [
@@ -318,10 +334,12 @@ pub fn slot(ui: &mut Ui, r: Rect, with_presets: bool, p: Paint) -> Option<Grow> 
     ];
     ui.painter()
         .extend(Shape::dashed_line(&corners, edge, 7., 5.));
-    let key = Rect::from_center_size(r.center(), vec2(156., 44.));
+    let mut key = Rect::from_center_size(r.center(), BAY_KEY);
     if with_presets {
-        let below = key.translate(vec2(0., key.height() + 12.));
-        if legend(ui, below, presets::NAME, presets::NAME, false, p) {
+        let next = if low { Vec2::X } else { Vec2::Y } * (BAY_KEY + Vec2::splat(BAY_GAP));
+        let second = key.translate(next / 2.);
+        key = key.translate(-next / 2.);
+        if legend(ui, second, presets::NAME, presets::NAME, false, p) {
             return Some(Grow::Presets);
         }
     }
