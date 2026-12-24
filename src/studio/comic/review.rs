@@ -279,8 +279,8 @@ fn signed(g: &Painter, at: Pos2, size: f32, sign: Sign, ink: C) {
     }
 }
 
-/// Nothing waits, and once that is `clear` a burst says so. Returns whether the
-/// way to the board was pressed.
+/// Nothing waits, and once the page is `clear` for it a burst says so. The way
+/// to the board is there from the start. Returns whether it was pressed.
 pub fn clear(ui: &mut Ui, r: Rect, clear: bool, art: &Art, p: Paint) -> bool {
     let c = Palette::new(p.look);
     let (ground, ray) = home::sky(p.look.night);
@@ -297,31 +297,21 @@ pub fn clear(ui: &mut Ui, r: Rect, clear: bool, art: &Art, p: Paint) -> bool {
     let big = vec2(size * 11., size * 5.2).min(vec2(r.width() * 0.96, room));
     let middle = (r.height() * 0.38).min(r.height() - UNDER - big.y / 2.);
     let at = pos2(r.center().x, r.top() + middle);
+    let words = g.layout_no_wrap("Nothing waits for you.".into(), hand(17.5), c.ink);
+    let pad = vec2(16., 8.);
+    let spot = Rect::from_center_size(pos2(at.x, at.y + big.y / 2. + 26.), words.size() + pad * 2.);
     let late = motion::late(ui.ctx(), egui::Id::new("all clear"), clear);
     if clear {
         let from = motion::mark(&g);
         burst(&g, Rect::from_center_size(at, big), c.yellow, &c);
         effect(&g, at, "All clear!", size, c.red, SFX_TILT, &c);
+        g.rect(spot, 0., c.caption, (LINE_INK, c.ink), StrokeKind::Inside);
+        g.galley(spot.min + pad, words, c.ink);
         if let Some(since) = late {
             motion::pop(&g, from, at, since);
         }
     }
-    let words = "Nothing waits for you.";
-    let under = at.y + big.y / 2. + 26.;
-    let pad = vec2(16., 8.);
-    let line = g.layout_no_wrap(words.into(), hand(17.5), c.ink);
-    let spot = Rect::from_center_size(pos2(at.x, under), line.size() + pad * 2.);
-    g.rect(spot, 0., c.caption, (LINE_INK, c.ink), StrokeKind::Inside);
-    g.galley(spot.min + pad, line, c.ink);
     let key = Rect::from_center_size(pos2(at.x, spot.bottom() + 40.), vec2(190., 44.));
-    pow_at(
-        ui,
-        key,
-        "Open the board",
-        "Open the board",
-        Pow::Yellow,
-        19.,
-        &c,
-    )
-    .clicked()
+    let name = "Open the board";
+    pow_at(ui, key, name, name, Pow::Yellow, 19., &c).clicked()
 }
