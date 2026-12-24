@@ -29,7 +29,7 @@ pub(crate) mod platform {
     /// It stands still until both hold it, so nothing gets past them.
     pub fn launch(cmd: &mut Command) -> Result<(Child, OwnedHandle)> {
         let mut child = cmd
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | crate::limit::leaving())
             .spawn()?;
         crate::limit::hold(&child);
         match job(&child).and_then(|job| resume(&child).map(|()| job)) {

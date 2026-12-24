@@ -4,6 +4,10 @@
 //! One Windows job holds them all and Windows keeps it to its share. Each
 //! window of this user opens the same job by its name, and the job a turn has
 //! of its own lies inside it. ZeroCollab itself stays outside.
+//!
+//! A job takes nothing from two jobs that have nothing to do with each other,
+//! and Explorer starts every window in another one. So the agents leave that of
+//! their window first.
 
 /// Percent of the processor until another share is chosen.
 pub const USUAL: u8 = 25;
@@ -55,7 +59,7 @@ mod job {
     use anyhow::{Context, Result};
     use std::{
         io::Error,
-        mem::{offset_of, size_of, size_of_val},
+        mem::{offset_of, size_of},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         path::Path,
         process::Child,
@@ -66,7 +70,7 @@ mod job {
         },
     };
     use windows_sys::Win32::{
-        Foundation::{DuplicateHandle, ERROR_MORE_DATA},
+        Foundation::{DuplicateHandle, ERROR_MORE_DATA, HANDLE},
         System::{JobObjects::*, SystemServices::JOB_OBJECT_QUERY, Threading::*},
     };
 
@@ -93,29 +97,20 @@ mod job {
                 // Windows counts in hundredths of a percent.
                 rate.Anonymous.CpuRate = u32::from(share) * 100;
             }
-            // SAFETY: the information class, structure and size match.
-            let set = unsafe {
-                SetInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectCpuRateControlInformation,
-                    (&raw const rate).cast(),
-                    size_of_val(&rate) as u32,
-                )
-            };
-            done(set)
+            // SAFETY: the information class and the structure match.
+            unsafe { self.tell(JobObjectCpuRateControlInformation, &rate) }
+        }
+        /// # Safety
+        /// `T` has to be the structure of this information class.
+        unsafe fn tell<T>(&self, class: JOBOBJECTINFOCLASS, about: &T) -> Result<()> {
+            let (job, size) = (self.0.as_raw_handle(), size_of::<T>() as u32);
+            // SAFETY: the structure outlives the call, and the caller vouches for it.
+            done(unsafe { SetInformationJobObject(job, class, (&raw const *about).cast(), size) })
         }
         fn share(&self) -> Result<u8> {
-            let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
-            // SAFETY: the information class, structure and size match.
-            done(unsafe {
-                QueryInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectCpuRateControlInformation,
-                    (&raw mut rate).cast(),
-                    size_of_val(&rate) as u32,
-                    null_mut(),
-                )
-            })?;
+            // SAFETY: the information class and the structure match.
+            let rate: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION =
+                unsafe { ask(self.0.as_raw_handle(), JobObjectCpuRateControlInformation)? };
             if rate.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE == 0 {
                 return Ok(100);
             }
@@ -159,6 +154,16 @@ mod job {
             return Err(Error::last_os_error().into());
         }
         Ok(())
+    }
+    /// Asks a job, or without one the job this program itself is in.
+    /// # Safety
+    /// `T` has to be the structure of this information class.
+    unsafe fn ask<T: Default>(job: HANDLE, class: JOBOBJECTINFOCLASS) -> Result<T> {
+        let (mut about, size) = (T::default(), size_of::<T>() as u32);
+        let to = (&raw mut about).cast();
+        // SAFETY: the structure outlives the call, and the caller vouches for it.
+        done(unsafe { QueryInformationJobObject(job, class, to, size, null_mut()) })?;
+        Ok(about)
     }
     /// The programs in a job, those in jobs inside it included.
     fn programs(job: &OwnedHandle) -> Vec<u32> {
@@ -258,6 +263,18 @@ mod job {
         // SAFETY: takes no pointers.
         unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
     }
+    /// How an agent starts so that it leaves the job around this window. Not
+    /// every job lets go: that of a turn does not, so nothing gets out of one.
+    pub(crate) fn leaving() -> PROCESS_CREATION_FLAGS {
+        // SAFETY: the information class and the structure match.
+        let around: Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> =
+            unsafe { ask(null_mut(), JobObjectExtendedLimitInformation) };
+        let flags = around.map_or(0, |job| job.BasicLimitInformation.LimitFlags);
+        if flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK == 0 {
+            return 0;
+        }
+        CREATE_BREAKAWAY_FROM_JOB
+    }
     /// Puts a program under the limit before it runs. One that cannot be
     /// limited runs all the same.
     pub(crate) fn hold(child: &Child) {
@@ -272,9 +289,9 @@ mod job {
         }
     }
 
-    /// Two windows, one after the other, each with an agent that leaves a
-    /// program behind, and a third that cannot have the limit. The test starts
-    /// itself again for every part.
+    /// Two windows, one after the other and as Explorer starts them, each with an
+    /// agent that leaves a program behind, and a third that cannot have the
+    /// limit. The test starts itself again for every part.
     #[cfg(test)]
     #[test]
     fn one_limit_holds_what_outlives_its_turn_and_a_restart() -> Result<()> {
@@ -296,6 +313,7 @@ mod job {
         };
         match std::env::var(ROLE).unwrap_or_default().as_str() {
             "window" => {
+                std::io::stdin().read_to_end(&mut vec![])?;
                 let stop = AtomicBool::new(false);
                 let turn = crate::runner::run(part("agent")?, vec![], &stop, PATIENCE)?;
                 anyhow::ensure!(turn.status.success(), "The turn failed");
@@ -339,13 +357,23 @@ mod job {
                 store.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY,value INTEGER NOT NULL) WITHOUT ROWID;")?;
                 store.execute("INSERT INTO preferences VALUES(?1,?2)", (KEPT_AS, share))?;
             }
-            let window = part("window")?
+            let mut window = part("window")?
                 .env("LOCALAPPDATA", home.path())
                 .env(OBSERVER, observer.local_addr()?.to_string())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()?;
-            assert!(window.success(), "The window with {share} percent failed");
+                .spawn()?;
+            // Explorer has a job for each window, and lets go of what it starts.
+            let explorer = Limit::open(&format!("{}-window-{share}", name(&data)))?;
+            let mut lets_go = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            lets_go.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            // SAFETY: the information class and the structure match.
+            unsafe { explorer.tell(JobObjectExtendedLimitInformation, &lets_go)? };
+            explorer.hold(&window)?;
+            drop(window.stdin.take());
+            let ended = window.wait()?;
+            assert!(ended.success(), "The window with {share} percent failed");
             let start = Instant::now();
             let mut work = loop {
                 match observer.accept() {

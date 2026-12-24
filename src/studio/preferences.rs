@@ -45,7 +45,7 @@ impl Processor {
         // Whole numbers stay whole, and others show one decimal.
         let part = (part * 10.).round() / 10.;
         format!(
-            "{}% of this PC's {all} threads are {part}. All agents share them, in every project, with each build and test they start.",
+            "{}% is {part} of this PC's {all} threads. All agents share them, in every project, with each build and test they start.",
             self.share
         )
     }
