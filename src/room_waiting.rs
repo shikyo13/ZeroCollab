@@ -119,7 +119,7 @@ fn results(db: &Connection) -> Result<Vec<V>> {
 /// What stands still until the owner says something: an agent asked and
 /// stopped, the room held a turn, an agent put the card on Blocked, or a
 /// message got stuck. Work that the owner stopped, and what waits for another
-/// card, is not among it.
+/// card, is not among it. A move that was taken back stopped nothing.
 fn questions(db: &Connection) -> Result<Vec<V>> {
     let sql = format!(
         "SELECT json_object('id',w.id,
@@ -134,7 +134,10 @@ fn questions(db: &Connection) -> Result<Vec<V>> {
             'text',iif(instr(said.body,'blocked  ')=1,'',said.body),'at',said.created)
          FROM work w JOIN history said ON said.id=(
             SELECT h.id FROM history h WHERE h.task=w.id AND h.kind IN ('update','question','blocker') AND h.actor NOT IN ('user','room')
-            AND h.id>coalesce((SELECT max(m.id) FROM history m WHERE m.task=w.id AND m.actor='user' AND m.kind='move_card'),0)
+            AND h.id>coalesce((SELECT max(m.id) FROM history m WHERE m.task=w.id AND m.actor='user' AND m.kind='move_card'
+                AND instr(m.body,'Undo: ')!=1
+                AND coalesce((SELECT instr(n.body,'Undo: ') FROM history n WHERE n.task=m.task AND n.actor='user'
+                    AND n.kind IN ('move_card','delete_card') AND n.id>m.id ORDER BY n.id LIMIT 1),0)!=1),0)
             ORDER BY instr(h.body,'blocked  ')=1,h.id DESC LIMIT 1)
          WHERE {board} AND w.status='blocked' AND NOT EXISTS(SELECT 1 FROM jobs WHERE task=w.id)
          AND NOT EXISTS(SELECT 1 FROM edge e JOIN work d ON d.id=e.dependency WHERE e.task=w.id AND d.status!='done')",

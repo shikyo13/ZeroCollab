@@ -241,6 +241,20 @@ fn blocked_cards_wait_for_the_owner_only_when_an_agent_asked() -> Result<()> {
         (&json!("codex"), &json!("Red or blue?"))
     );
 
+    // What is taken back changes neither: the question waits again, and what
+    // the owner put aside stays there.
+    answer(&mut room, &asked, "Green")?;
+    assert!(waiting(&room)?.is_empty());
+    undo(&mut room, &asked)?;
+    assert_eq!(waiting(&room)?, open);
+    for id in [&asked, &own] {
+        control(&mut room, "move_card", json!({"task_id":id,"status":"open"}))?;
+        undo(&mut room, id)?;
+        control(&mut room, "delete_card", json!({"task_id":id}))?;
+        undo(&mut room, id)?;
+    }
+    assert_eq!(waiting(&room)?, open);
+
     // The card has no turn of its own yet. Its owner starts with the answer.
     answer(&mut room, &asked, "Blue")?;
     later(&room)?;
