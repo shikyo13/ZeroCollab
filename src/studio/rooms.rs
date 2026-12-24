@@ -5,7 +5,7 @@ use std::sync::mpsc;
 #[derive(Default)]
 pub(super) struct RoomControls {
     pub folder: String,
-    pub pending: Option<mpsc::Receiver<bool>>,
+    pub pending: Option<mpsc::Receiver<Option<i32>>>,
     pub value: V,
     pub lead: String,
     pub backup: String,
@@ -245,12 +245,13 @@ impl Studio {
                     std::thread::spawn(move||{
                         let result=std::env::current_exe().and_then(|exe|std::process::Command::new(exe)
                             .arg(if create{"--new-room"}else{"--managed-room"}).arg(path).status());
-                        let _=tx.send(result.is_ok_and(|s|s.success()));cx.request_repaint();
+                        let _=tx.send(result.ok().and_then(|s|s.code()));cx.request_repaint();
                     });
                 }
                 if let Some(rx)=&self.admin.pending{
                     match rx.try_recv(){
-                        Ok(true)=>{self.admin.pending=None;self.confirm.show("Room closed cleanly","");}
+                        Ok(Some(0))=>{self.admin.pending=None;self.confirm.show("Room closed cleanly","");}
+                        Ok(Some(crate::one_window::SHOWN_ALREADY))=>{self.admin.pending=None;self.confirm.show("That room is open already","Its window is in front now.");}
                         Err(mpsc::TryRecvError::Empty)=>{ui.small("Room window active or opening");}
                         _=>{self.admin.pending=None;self.error="Room did not open or close cleanly. Check the folder, other open rooms and desktop diagnostics.".into();}
                     }

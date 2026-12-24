@@ -336,6 +336,29 @@ fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
     tx.commit()?;
     Ok(d)
 }
+/// Why a room does not open while another program keeps it.
+pub const TAKEN: &str = "ZeroCollab is already running with this room, but its window does not come forward. It may still be closing, or it no longer answers. Wait a moment and try again. If that does not help, end ZeroCollab in Task Manager and try again.";
+/// How long a room waits for a program that is just closing.
+const CLOSING: Duration = Duration::from_secs(3);
+/// Makes this program the only owner of the room in `root`.
+fn own(root: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("owner.lock"))?;
+    let until = std::time::Instant::now() + CLOSING;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(std::time::Instant::now() < until, TAKEN);
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
 pub struct Room {
     root: PathBuf,
     catalog: Workspace,
@@ -362,12 +385,7 @@ impl Room {
             create != file.try_exists()?,
             "No ZeroCollab room here. Use Import for an earlier ZeroCollab project."
         );
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join("owner.lock"))?;
-        lock.try_lock().context("This room is already open")?;
+        let lock = own(&root)?;
         let mut catalog = Workspace::open(&file)?;
         if create {
             let tx = catalog.db.transaction()?;

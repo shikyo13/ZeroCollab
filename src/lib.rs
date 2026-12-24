@@ -12,6 +12,8 @@ pub mod live;
 pub mod media;
 #[cfg(feature = "desktop")]
 pub(crate) mod mentions;
+#[cfg(feature = "desktop")]
+pub mod one_window;
 pub mod protocol;
 #[cfg(feature = "desktop")]
 pub mod providers;

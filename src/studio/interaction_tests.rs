@@ -244,6 +244,27 @@ fn removed_teammates_stay_gone_after_a_restart() {
     only_opus(&reopen(&ctx, app, path, &mut t));
 }
 
+#[test]
+fn a_room_that_was_held_says_why_and_opens_with_try_again() {
+    let dir = temporary();
+    let path = dir.path().join("Studio");
+    crate::workspace::room::tests::with_studio(path.clone()).unwrap();
+    let lock = std::fs::File::open(path.join("owner.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.;
+    let mut app = Studio::new(Source::Room { path, create: false });
+    until(&ctx, &mut app, &mut t, "reason", |app| app.session.is_none() && !app.loading);
+    assert_eq!(app.error, crate::workspace::room::TAKEN);
+    drop(lock);
+    press(&ctx, &mut app, "Try again", &mut t);
+    until(&ctx, &mut app, &mut t, "project", |app| {
+        app.connected && !app.board.project.is_empty() && complete(app)
+    });
+    assert!(app.error.is_empty());
+}
+
 /// Closes the window and opens its room in a new one.
 fn reopen(ctx: &egui::Context, app: Studio, path: std::path::PathBuf, time: &mut f64) -> Studio {
     drop(app);

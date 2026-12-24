@@ -1,6 +1,10 @@
 //! One worker owns storage or a room connection. No disk, socket or process
 //! access in the frame callback. A sleeping window cannot stall the room.
-use crate::{transport::Room, workspace::Workspace};
+use crate::{
+    one_window::{OneWindow, Start},
+    transport::Room,
+    workspace::{Workspace, room},
+};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use serde_json::{Value as V, json};
@@ -181,20 +185,23 @@ fn sleeping_standalone_window_receives_the_current_board_and_team() -> Result<()
 }
 
 impl Session {
-    pub fn start(source: Source, ctx: egui::Context) -> Self {
+    /// `place` is what keeps a room to one window.
+    pub fn start(source: Source, place: Option<Arc<OneWindow>>, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let (out, incoming) = Inbox::pair();
-        let room = matches!(&source, Source::Room { .. });
+        let is_room = matches!(&source, Source::Room { .. });
         std::thread::spawn(move || {
             let publish = |v: V| -> Result<()> {
-                out.publish(v, room)?;
+                out.publish(v, is_room)?;
                 ctx.request_repaint();
                 Ok(())
             };
             let r = match source {
-                Source::Room { path, create } => {
-                    crate::workspace::room::run(path, create, rx, &publish)
-                }
+                Source::Room { path, create } => match place.map_or(Start::First, |p| p.take()) {
+                    Start::First => room::run(path, create, rx, &publish),
+                    Start::Shown => publish(json!({"type":"shown_elsewhere"})),
+                    Start::Held => Err(anyhow::anyhow!(room::TAKEN)),
+                },
                 Source::Local(p) => local(p, rx, &out, &publish),
                 Source::Hosted { port, token } => hosted(port, token, rx, &publish),
             };

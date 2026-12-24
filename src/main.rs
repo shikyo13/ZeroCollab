@@ -118,8 +118,9 @@ fn main() -> Result<()> {
             eprintln!("Update cleanup failed: {e:#}");
         }
     }
-    let launch = source()?;
-    let app = Studio::new(launch);
+    let Some(app) = Studio::open(source()?) else {
+        std::process::exit(zerocollab::one_window::SHOWN_ALREADY);
+    };
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
@@ -127,7 +128,11 @@ fn main() -> Result<()> {
             .with_min_inner_size([620., 440.]),
         ..Default::default()
     };
-    eframe::run_native("ZeroCollab", options, Box::new(move |_| Ok(Box::new(app))))
+    let start = move |cc: &eframe::CreationContext<'_>| {
+        app.shown_in(cc);
+        Ok(Box::new(app) as Box<dyn eframe::App>)
+    };
+    eframe::run_native("ZeroCollab", options, Box::new(start))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
