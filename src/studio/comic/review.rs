@@ -279,8 +279,9 @@ fn signed(g: &Painter, at: Pos2, size: f32, sign: Sign, ink: C) {
     }
 }
 
-/// Nothing waits. Returns whether the way to the board was pressed.
-pub fn clear(ui: &mut Ui, r: Rect, art: &Art, p: Paint) -> bool {
+/// Nothing waits, and once that is `clear` a burst says so. Returns whether the
+/// way to the board was pressed.
+pub fn clear(ui: &mut Ui, r: Rect, clear: bool, art: &Art, p: Paint) -> bool {
     let c = Palette::new(p.look);
     let (ground, ray) = home::sky(p.look.night);
     panel(ui.painter(), r, ground, &c, |g| {
@@ -296,8 +297,15 @@ pub fn clear(ui: &mut Ui, r: Rect, art: &Art, p: Paint) -> bool {
     let big = vec2(size * 11., size * 5.2).min(vec2(r.width() * 0.96, room));
     let middle = (r.height() * 0.38).min(r.height() - UNDER - big.y / 2.);
     let at = pos2(r.center().x, r.top() + middle);
-    burst(&g, Rect::from_center_size(at, big), c.yellow, &c);
-    effect(&g, at, "All clear!", size, c.red, SFX_TILT, &c);
+    let late = motion::late(ui.ctx(), egui::Id::new("all clear"), clear);
+    if clear {
+        let from = motion::mark(&g);
+        burst(&g, Rect::from_center_size(at, big), c.yellow, &c);
+        effect(&g, at, "All clear!", size, c.red, SFX_TILT, &c);
+        if let Some(since) = late {
+            motion::pop(&g, from, at, since);
+        }
+    }
     let words = "Nothing waits for you.";
     let under = at.y + big.y / 2. + 26.;
     let pad = vec2(16., 8.);

@@ -369,6 +369,12 @@ impl Studio {
         self.live.people.get_mut("codex").unwrap()["artifact"] =
             json!({"url":"/uploads/example.png","at":1});
     }
+    /// Whether a word bursts across the page, or will once the room has saved
+    /// the change.
+    fn cheers(&self) -> bool {
+        let next = self.confirm.next.as_ref();
+        self.cheer.shows() || next.is_some_and(|(_, word)| !word.is_empty())
+    }
     /// Lets the sample's controls work while nothing they send goes anywhere.
     #[cfg(feature = "preview")]
     pub fn detach(&mut self) {

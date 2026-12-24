@@ -64,6 +64,15 @@ pub fn appeared(ctx: &Context, id: Id) -> f32 {
         f32::INFINITY
     }
 }
+/// Seconds since a part of a page joined it, or none for one that was there
+/// from the start. It is `shown` as soon as nothing holds it back.
+pub fn late(ctx: &Context, id: Id, shown: bool) -> Option<f32> {
+    /// Drawn this much later than the page, it came by itself.
+    const LATER: f32 = 0.1;
+    let page = appeared(ctx, id.with("page"));
+    let since = shown.then(|| appeared(ctx, id))?;
+    (since + LATER < page).then_some(since)
+}
 
 /// Grows from 0 to 1, a little past it, and back.
 pub fn settle(since: f32) -> f32 {

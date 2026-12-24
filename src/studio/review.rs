@@ -732,9 +732,11 @@ impl Studio {
         let area = ui.available_rect_before_wrap();
         let Some(s) = sheet else {
             let art = self.art();
+            // The word for the last approval has the page to itself first.
+            let clear = !self.cheers();
             let pressed = match p.look.style {
-                Style::Comic => comic::review::clear(ui, area, &art, p),
-                Style::Console => console::review::clear(ui, area, p),
+                Style::Comic => comic::review::clear(ui, area, clear, &art, p),
+                Style::Console => console::review::clear(ui, area, clear, p),
             };
             return pressed.then_some(Choice::Board);
         };

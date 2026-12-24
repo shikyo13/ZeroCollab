@@ -19,6 +19,10 @@ impl Cheer {
         self.word = word;
         self.since = None;
     }
+    /// Whether it lies over the page.
+    pub fn shows(&self) -> bool {
+        !self.word.is_empty()
+    }
     /// Call last, so it lies over everything else.
     pub fn show(&mut self, ctx: &Context, p: Paint) {
         if self.word.is_empty() {
@@ -28,6 +32,8 @@ impl Cheer {
         let since = (now - *self.since.get_or_insert(now)) as f32;
         if since >= LASTS {
             self.word = "";
+            // The page may have waited for it.
+            ctx.request_repaint();
             return;
         }
         // Without movement it stands there whole for as long.
