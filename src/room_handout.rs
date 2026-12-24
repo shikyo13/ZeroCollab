@@ -44,6 +44,8 @@ impl Turn {
     }
 }
 
+/// Why a turn runs that a teammate handed out.
+pub(super) const ASSIGNED: &str = "Agent assignment";
 const AGAIN: &str = "Already under way.";
 const UNSAID: &str =
     "Already under way, so your new text was not added. Send it with room_followup.";
@@ -144,7 +146,7 @@ impl Lead<'_> {
                 } else {
                     "answer"
                 },
-                "Agent assignment",
+                ASSIGNED,
             ),
             0,
             &json!({"parent":parent,"folder":folder,"channel":self.info["channel"],"recovery":recovery,

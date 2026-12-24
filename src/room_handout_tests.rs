@@ -497,3 +497,249 @@ fn a_card_handed_out_from_a_request_stays_with_its_lead() -> Result<()> {
     assert_eq!(goal.next()?.unwrap()["provider"], "codex");
     Ok(())
 }
+
+// Requests between teammates: who hears the answer, and what the owner sees.
+
+impl Goal {
+    /// Sends a teammate a review or a follow-up. The request, and its card.
+    fn ask(&self, turn: &V, name: &str, args: V) -> Result<(i64, String)> {
+        let sent = self.tool(turn, name, args)?;
+        let request = sent["id"].as_i64().context("No request")?;
+        let card = self.room.data.db.query_row(
+            "SELECT task FROM jobs WHERE json_extract(info,'$.record')=?1",
+            [request],
+            |r| r.get(0),
+        )?;
+        Ok((request, card))
+    }
+    fn follow_up(&self, turn: &V, to: &str, words: &str) -> Result<(i64, String)> {
+        let args = json!({"action":"create","assigned_to":to,"text":words});
+        self.ask(turn, "room_followup", args)
+    }
+    fn review(&self, turn: &V, to: &str, revision: &str) -> Result<(i64, String)> {
+        let args = json!({"action":"request","reviewer":to,"revision":revision,"text":"Read it"});
+        self.ask(turn, "room_review", args)
+    }
+    fn answer(&mut self, turn: &V, words: &str) -> Result<()> {
+        let mut said = reply(turn, "answer", "");
+        said["report"]["text"] = json!(words);
+        finish(&mut self.room.data.db, text(turn, "key"), &said)
+    }
+    /// The cards on the board by title, each with its column.
+    fn board(&mut self) -> Result<Vec<(String, String)>> {
+        let state = self.room.data.room_snapshot()?;
+        let cards = state["tasks"].as_array().context("No board")?;
+        let read = |t: &V| (text(t, "title").to_owned(), text(t, "status").to_owned());
+        let mut cards: Vec<_> = cards.iter().map(read).collect();
+        cards.sort();
+        Ok(cards)
+    }
+    fn on_board(&mut self, titles: &[(&str, &str)]) -> Result<()> {
+        let found = self.board()?;
+        let found: Vec<_> = found
+            .iter()
+            .map(|(t, s)| (t.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(found, titles);
+        Ok(())
+    }
+    /// The kinds of all that waits for the owner.
+    fn calls_owner(&self) -> Result<Vec<String>> {
+        let all = super::super::waiting::list(&self.room.data.db)?;
+        Ok(all.iter().map(|w| text(w, "kind").to_owned()).collect())
+    }
+    fn says(&self, card: &str, words: &str) -> Result<bool> {
+        Ok(self.room.data.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE task=?1 AND instr(body,?2))",
+            [card, words],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+#[test]
+fn an_answered_request_closes_and_wakes_the_teammate_who_asked() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    let (_, sum) = goal.follow_up(&lead, "gemini", "Check the sum")?;
+    let (_, draft) = goal.review(&lead, "opus", "draft 1")?;
+    goal.end(&lead, "continue")?;
+    // Neither shows on the board: not while it waits, at work or answered.
+    let only = [("Finish the paper", "open")];
+    goal.on_board(&only)?;
+    let team = goal.everyone()?;
+    assert_eq!(team.keys().collect::<Vec<_>>(), ["gemini", "opus"]);
+    goal.on_board(&only)?;
+    goal.answer(&team["gemini"], "The sum is 42")?;
+    assert_eq!(goal.look(&sum)["status"], "done");
+    assert!(
+        goal.next()?.is_none(),
+        "The lead waits for the review as well"
+    );
+    goal.answer(&team["opus"], "Changes requested: table two is wrong")?;
+    assert_eq!(goal.look(&draft)["status"], "done");
+    goal.on_board(&only)?;
+
+    // Both answers reach the one who asked, and stay where they can be read.
+    let lead = goal.next()?.unwrap();
+    assert_eq!(lead["provider"], "codex");
+    let main = goal.id.clone();
+    for (card, words) in [(sum, "The sum is 42"), (draft, "table two is wrong")] {
+        assert!(text(&lead, "prompt").contains(words), "{words}");
+        assert!(goal.says(&card, words)? && goal.says(&main, words)?);
+    }
+    assert!(goal.calls_owner()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_round_of_reviews_leaves_only_the_finished_work_to_decide() -> Result<()> {
+    let mut goal = Goal::start("Build the page")?;
+    for (revision, verdict) in [
+        ("one", "Request changes: no margin"),
+        ("two", "Approved, it is right"),
+    ] {
+        let builder = goal.next()?.unwrap();
+        assert_eq!(builder["provider"], "codex");
+        goal.review(&builder, "opus", revision)?;
+        goal.end(&builder, "continue")?;
+        let checker = goal.next()?.unwrap();
+        assert_eq!(checker["provider"], "opus");
+        goal.answer(&checker, verdict)?;
+    }
+    let builder = goal.next()?.unwrap();
+    assert!(text(&builder, "prompt").contains("Approved, it is right"));
+    goal.end(&builder, "finish")?;
+    goal.on_board(&[("Build the page", "review")])?;
+    assert_eq!(goal.calls_owner()?, ["review"]);
+    Ok(())
+}
+
+#[test]
+fn a_request_answered_from_another_turn_closes_too() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    goal.hand_out(&lead, json!([{"to":"opus","title":"Third run"}]))?;
+    let opus = goal.next()?.unwrap();
+    // Opus is at work, so the review waits and is answered on the way.
+    let (request, asked) = goal.review(&lead, "opus", "draft 1")?;
+    let verdict = json!({"action":"respond","review_id":request,"revision":"draft 1",
+        "verdict":"changes_requested","text":"Table two is wrong"});
+    goal.tool(&opus, "room_review", verdict)?;
+    assert_eq!(goal.look(&asked)["status"], "done");
+    assert!(goal.says(&asked, "Table two is wrong")?);
+
+    goal.end(&lead, "continue")?;
+    goal.end(&opus, "finish")?;
+    // What was handed out is work, and its result is for the owner.
+    goal.on_board(&[("Finish the paper", "open"), ("Third run", "review")])?;
+    assert_eq!(goal.calls_owner()?, ["review"]);
+    assert_eq!(goal.next()?.unwrap()["provider"], "codex");
+    Ok(())
+}
+
+#[test]
+fn a_request_that_ends_in_a_question_waits_for_the_owner() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    goal.follow_up(&lead, "gemini", "Pick a journal")?;
+    let gemini = goal.next()?.unwrap();
+    goal.end(&gemini, "block")?;
+    goal.on_board(&[
+        ("Finish the paper", "working"),
+        ("followup · Pick a journal", "blocked"),
+    ])?;
+    assert_eq!(goal.calls_owner()?, ["question"]);
+    Ok(())
+}
+
+#[test]
+fn a_card_that_only_looks_like_a_request_stays_on_the_board() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    let (request, card) = goal.follow_up(&lead, "gemini", "Pick a journal")?;
+    let brief = goal.look(&card)["details"].clone();
+    let like = json!({"title":"followup · Pick a journal","details":"Pick one for us"});
+    goal.card(like)?;
+    let near = format!("{} and submit it", brief.as_str().unwrap());
+    goal.card(json!({"title":format!("review · #{request}"),"details":near}))?;
+    super::super::waiting::enlist(&goal.room.data.db)?;
+    let shown = [
+        ("Finish the paper", "working"),
+        ("followup · Pick a journal", "open"),
+        (&*format!("review · #{request}"), "open"),
+    ];
+    goal.on_board(&shown)
+}
+
+#[test]
+fn a_card_that_waits_for_an_answer_starts_with_it() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    let (_, card) = goal.follow_up(&lead, "gemini", "Pick a journal")?;
+    // A link of the message itself has no place on the board either.
+    let first = goal.card(json!({"title":"First"}))?;
+    let db = &goal.room.data.db;
+    db.execute("INSERT INTO scope VALUES(?1,'notes')", [&card])?;
+    db.execute("UPDATE work SET status='done' WHERE id=?1", [&first])?;
+    db.execute("INSERT INTO edge VALUES(?1,?2)", [&card, &first])?;
+    let next = json!([{"to":"opus","title":"Set the margins","depends_on":[card]}]);
+    goal.hand_out(&lead, next)?;
+    goal.on_board(&[
+        ("Finish the paper", "working"),
+        ("First", "done"),
+        ("Set the margins", "open"),
+    ])?;
+    let gemini = goal.next()?.unwrap();
+    assert_eq!(gemini["provider"], "gemini");
+    assert!(goal.next()?.is_none());
+    goal.answer(&gemini, "The second one")?;
+    assert_eq!(goal.next()?.unwrap()["provider"], "opus");
+    Ok(())
+}
+
+#[test]
+fn answers_from_before_close_when_the_project_opens() -> Result<()> {
+    let mut goal = Goal::start("Finish the paper")?;
+    let lead = goal.next()?.unwrap();
+    let mut cards = vec![];
+    for words in ["Check the sum", "Check the mean", "Do the third run"] {
+        cards.push(goal.follow_up(&lead, "gemini", words)?.1);
+        let turn = goal.next()?.unwrap();
+        goal.answer(&turn, words)?;
+    }
+    goal.end(&lead, "finish")?;
+    // As version 1.2.0 left them. One result was altered since, and one card
+    // was handed out as work after its answer.
+    let db = &goal.room.data.db;
+    db.execute("UPDATE work SET status='review' WHERE status='done'", [])?;
+    db.execute_batch("DROP VIEW off_board; DROP VIEW between_teammates; DROP TABLE messages")?;
+    db.execute(
+        "UPDATE history SET body='Another mean' WHERE task=?1 AND kind='submit'",
+        [&cards[1]],
+    )?;
+    let handed_out = format!("{} • project • turn 1", super::super::handout::ASSIGNED);
+    activity(db, &cards[2], "gemini", "wake", &handed_out)?;
+    assert_eq!(goal.calls_owner()?.len(), 4);
+
+    let root = goal.room.root.clone();
+    let Goal { dir, room, .. } = goal;
+    drop(room);
+    let (room, folder) = (Room::open(root, false)?, String::new());
+    let mut goal = Goal {
+        dir,
+        room,
+        folder,
+        id: String::new(),
+        turns: 0,
+    };
+    assert_eq!(goal.look(&cards[0])["status"], "done");
+    // Finished work and whatever is in doubt stays, and calls the owner.
+    goal.on_board(&[
+        ("Finish the paper", "review"),
+        ("followup · Check the mean", "review"),
+        ("followup · Do the third run", "review"),
+    ])?;
+    assert_eq!(goal.calls_owner()?, ["review"; 3]);
+    Ok(())
+}

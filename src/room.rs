@@ -234,6 +234,8 @@ fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
     tx.execute_batch(browser::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
     tx.execute_batch(handout::SCHEMA)?;
+    tx.execute_batch(&waiting::schema())?;
+    waiting::enlist(&tx)?;
     // Chat uses the same durable queue and receipt foreign keys as tasks.
     // Keep its rows for audit and retry, outside the board and approval inbox.
     // Import only unmodified legacy questions, never an assignment with a
@@ -327,6 +329,8 @@ fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
             "Interrupted turns without a saved session are in the queue.",
         )?;
     }
+    // Up to version 1.2.0 answers between teammates waited for the user's word.
+    waiting::close_answers(&tx, None)?;
     tx.commit()?;
     Ok(d)
 }

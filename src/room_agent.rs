@@ -580,23 +580,7 @@ fn invoke(
                     capture(tx, id, info, args)?;
                 }
                 if args["notify"] != false && enabled(&c, who) {
-                    let brief = format!(
-                        "Original task {target}. {kind} #{id}. Revision {reference}\n{body}"
-                    );
-                    let child = ops::create(tx, &format!("{kind} · {body}"), &brief, who)?;
-                    tx.execute(
-                        "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
-                        params![target, child],
-                    )?;
-                    scheduler::enqueue(
-                        tx,
-                        &c,
-                        &child,
-                        who,
-                        ("answer", waiting::REQUEST),
-                        0,
-                        &json!({"record":id,"channel":channel,"scope_warning":providers::scope_warning(body)}),
-                    )?;
+                    waiting::ask(tx, &c, id, target, who, channel)?;
                 }
                 activity(tx, target, &actor, kind, body)?;
                 json!({"id":id,"assigned_to":who})
@@ -641,11 +625,17 @@ fn invoke(
                     "resolved"
                 };
                 ensure!(tx.execute("UPDATE records SET state=?1,result=?2 WHERE id=?3 AND kind=?4 AND state='open' AND (recipient=?5 OR (actor=?5 AND ?1='cancelled'))",params![state,args.to_string(),id,kind,actor])?==1,"No open request");
-                tx.execute(
-                    "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running'",
-                    [id],
-                )?;
+                let unread: Option<String> = tx
+                    .query_row(
+                        "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running' RETURNING task",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 activity(tx, &linked, actor, kind, body)?;
+                if let Some(card) = unread.filter(|_| action != "cancel") {
+                    waiting::close_unread(tx, &card, (actor, kind, body))?;
+                }
                 json!({"id":id,"state":state})
             }
         }

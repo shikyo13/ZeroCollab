@@ -265,25 +265,24 @@ fn answers_between_teammates_do_not_wait_for_the_owner() -> Result<()> {
         let turn = call(&mut room, n, who);
         deliver(&mut room, &turn, "answer", "")?;
     }
-    let between = super::super::waiting::answered(&room.data.db)?;
-    assert_eq!((between.len(), &between[0]["by"]), (1, &json!("opus")));
     let open = waiting(&room)?;
     assert_eq!((open.len(), &open[0]["by"]), (1, &json!("gemini")));
 
-    // Once the owner sends such an answer back, the next one is for the owner.
-    let answered = text(&between[0], "id").to_owned();
-    let digest = providers::digest("Result of answer for");
-    decide(
-        &mut room,
-        &answered,
-        Some(&digest),
-        "changes",
-        "Show the steps",
+    // With the owner's word on such a request its answer is for the owner.
+    let ask = json!({"action":"create","task_id":id,"assigned_to":"opus","text":"Check the mean"});
+    agent::call(&path, text(&turn, "key"), "room_followup", &ask)?;
+    let first = call(&mut room, 3, "opus");
+    assert!(text(&first, "prompt").contains("Check the mean"));
+    let card: String = room.data.db.query_row(
+        "SELECT task FROM jobs WHERE state='running' AND actor='opus'",
+        [],
+        |r| r.get(0),
     )?;
-    later(&room)?;
-    let turn = call(&mut room, 3, "opus");
-    assert!(text(&turn, "prompt").contains("Show the steps"));
-    deliver(&mut room, &turn, "answer", "")?;
-    assert!(ids(&waiting(&room)?).contains(&answered.as_str()));
+    let steer = json!({"task_id":card,"text":"Show the steps"});
+    control(&mut room, "steer_task", steer)?;
+    deliver(&mut room, &first, "answer", "")?;
+    let again = call(&mut room, 4, "opus");
+    deliver(&mut room, &again, "answer", "")?;
+    assert!(ids(&waiting(&room)?).contains(&card.as_str()));
     Ok(())
 }

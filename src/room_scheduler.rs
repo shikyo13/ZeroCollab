@@ -1368,7 +1368,7 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
                     )?,
                     "Unknown request for this recipient"
                 );
-                tx.execute("UPDATE records SET state='answered', result=?1 WHERE id=?2 AND state='open' AND recipient=?3",params![body,record,actor])?;
+                waiting::answer_request(&tx, record, &actor, body)?;
             }
             result = Some(body.into());
         }
@@ -1434,6 +1434,9 @@ pub(super) fn finish(db: &mut Connection, token: &str, reply: &V) -> Result<()> 
         tx.execute("UPDATE work SET status='review',submitted=?2,reviewer='user',approved=NULL WHERE id=?1",params![task,digest])?;
         check_dependencies(&tx, &task)?;
         activity(&tx, &task, &actor, "submit", &submission)?;
+        if phase == "answer" {
+            waiting::close_answers(&tx, Some(&task))?;
+        }
     }
     tx.commit()?;
     Ok(())
