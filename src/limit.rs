@@ -74,6 +74,11 @@ mod job {
         System::{JobObjects::*, SystemServices::JOB_OBJECT_QUERY, Threading::*},
     };
 
+    /// What Windows is told for one percent, in its hundredths of a percent.
+    /// Programs get one to three percent more than it is told, and the agents
+    /// are to stay under their share.
+    const RATE: u32 = 96;
+
     /// The job around everything the agents start.
     struct Limit(OwnedHandle);
     impl Limit {
@@ -94,8 +99,7 @@ mod job {
             if share < 100 {
                 rate.ControlFlags =
                     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-                // Windows counts in hundredths of a percent.
-                rate.Anonymous.CpuRate = u32::from(share) * 100;
+                rate.Anonymous.CpuRate = u32::from(share) * RATE;
             }
             // SAFETY: the information class and the structure match.
             unsafe { self.tell(JobObjectCpuRateControlInformation, &rate) }
@@ -115,7 +119,7 @@ mod job {
                 return Ok(100);
             }
             // SAFETY: with a hard cap Windows fills in this field.
-            Ok((unsafe { rate.Anonymous.CpuRate } / 100) as u8)
+            Ok((unsafe { rate.Anonymous.CpuRate } / RATE) as u8)
         }
         fn hold(&self, child: &Child) -> Result<()> {
             // SAFETY: both handles are open during the call.
