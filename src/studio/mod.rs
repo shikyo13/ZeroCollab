@@ -5,6 +5,9 @@ mod chat;
 mod cheer;
 mod clock;
 mod comic;
+mod confirm;
+#[cfg(test)]
+mod confirm_tests;
 mod console;
 mod crew;
 mod dashboard;
@@ -210,8 +213,9 @@ pub struct Studio {
     tools: tools::Tools,
     #[cfg(windows)]
     voice: voice::Voice,
+    /// What went wrong. It stays until the owner closes it.
     error: String,
-    receipt: String,
+    confirm: confirm::Confirm,
     filter: String,
     focus: String,
     attached: Option<i64>,
@@ -320,7 +324,7 @@ impl Studio {
             #[cfg(windows)]
             voice: Default::default(),
             error: String::new(),
-            receipt: String::new(),
+            confirm: Default::default(),
             filter: String::new(),
             focus: String::new(),
             attached: None,
@@ -377,6 +381,11 @@ impl Studio {
     #[cfg(feature = "preview")]
     pub fn congratulate(&mut self) {
         self.cheer.say("Approved!");
+    }
+    /// Reports a copy that was saved at `path`.
+    #[cfg(feature = "preview")]
+    pub fn saved_copy(&mut self, path: &str) {
+        self.confirm.show(resources::COPIED, path);
     }
     #[cfg(feature = "preview")]
     pub fn art_ready(&self) -> bool {
@@ -528,7 +537,6 @@ impl Studio {
             data["rev"] = json!(self.board.revision);
         }
         self.error.clear();
-        self.receipt.clear();
         self.pending = self.send(data);
     }
     fn refresh(&mut self) {
@@ -645,7 +653,6 @@ impl Studio {
         self.review_digest.clear();
         self.chat_filter.clear();
         self.chat_query.clear();
-        self.receipt.clear();
         self.refresh();
         self.send(json!({"action":"management"}));
         true
@@ -910,11 +917,11 @@ impl Studio {
                 }
             }
             "control_saved" => {
+                self.confirm.say("Saved");
                 if v["op"] == "repository" {
                     self.files = files::Files::default();
                 }
                 self.pending = false;
-                self.receipt = "Saved".into();
                 self.projects.outdated();
                 match field(&v, "op") {
                     "annotate" => self.resources.saved_note(),
@@ -929,12 +936,16 @@ impl Studio {
                     "move_card" | "delete_card" | "decide" | "answer" => {
                         if let Some(u) = self.motion.undo.as_mut() {
                             u.confirmed = true;
-                            self.cheer.say(u.cheer);
+                        }
+                        // A goal has no way back, but its approval bursts too.
+                        if let Some((done, cheer)) = self.confirm.next.take() {
+                            self.cheer.say(cheer);
+                            self.confirm.say(done);
                         }
                         self.decided();
                     }
                     "undo_move" => {
-                        self.receipt = "Undone".into();
+                        self.confirm.say("Undone");
                         self.taken_back();
                     }
                     "skill" => self.desk.skill_source.clear(),
@@ -975,6 +986,7 @@ impl Studio {
                 if self.motion.undo.as_ref().is_some_and(|u| !u.confirmed) {
                     self.motion.undo = None;
                 }
+                self.confirm.next = None;
                 self.reviews.refused();
                 self.error = field(&v, "text").into();
             }
@@ -1018,6 +1030,17 @@ impl Studio {
                 if v["action"] != "pause" {
                     self.pending = false;
                 }
+                // The page shows each of these, so they are only heard.
+                self.confirm.say(match field(&v, "action") {
+                    "file_task" => "Change queued",
+                    "publish_file" => "Local branch saved",
+                    "approve" => "Approved",
+                    "revise" => "Feedback sent",
+                    "message" => "Message sent",
+                    "resume" => "Ready to connect",
+                    "pause" => "Paused",
+                    _ => "Saved",
+                });
                 match field(&v, "action") {
                     "file_task" => {
                         self.files.queued();
@@ -1030,7 +1053,12 @@ impl Studio {
                         // leads back there, unless a branch comes next.
                         let away = std::mem::take(&mut self.reviews.away);
                         if v["action"] == "revise" && away {
+                            // That page opens the next card and no longer has
+                            // this one.
                             self.page = Page::Review;
+                            let card = self.board.all.get(field(&v, "id"));
+                            let title = card.map_or("", |c| field(&c.data, "title"));
+                            self.confirm.show(format!("Sent back “{title}”"), "");
                         } else if v["action"] == "revise" {
                             self.admin.tab = 4;
                             self.page = Page::Rooms;
@@ -1093,23 +1121,10 @@ impl Studio {
                 if v["action"] == "approve" {
                     self.cheer.say("Approved!");
                 }
-                self.receipt = if self.hosted {
-                    match field(&v, "action") {
-                        "file_task" => "Change queued",
-                        "publish_file" => "Local branch saved",
-                        "approve" => "Approved",
-                        "revise" => "Feedback sent to the editor",
-                        "resume" => "Ready to connect",
-                        "pause" => "Paused",
-                        _ => "Saved",
-                    }
-                    .into()
-                } else {
-                    "Saved locally".into()
-                };
             }
             "refused" => {
                 self.pending = false;
+                self.confirm.next = None;
                 self.reviews.refused();
                 self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
@@ -1118,6 +1133,7 @@ impl Studio {
             "offline" => {
                 self.connected = false;
                 self.pending = false;
+                self.confirm.next = None;
                 self.reviews.refused();
                 self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
@@ -1428,21 +1444,6 @@ impl Studio {
         }
         self.story.refresh(&self.board);
         self.navigation(ctx, p, status, paused);
-        if !self.receipt.is_empty()
-            && !matches!(
-                self.receipt.as_str(),
-                "Saved" | "Saved locally" | "Paused" | "Ready to connect"
-            )
-        {
-            egui::TopBottomPanel::bottom("receipt").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(p.focus, &self.receipt);
-                    if ui.button("Dismiss").clicked() {
-                        self.receipt.clear();
-                    }
-                });
-            });
-        }
         if !self.error.is_empty() {
             egui::TopBottomPanel::bottom("error")
                 .frame(Frame::new().fill(p.rail).inner_margin(10))
@@ -1550,19 +1551,8 @@ impl Studio {
                 self.zoom = None;
             }
         }
-        if let Some(focus) = ctx.memory(|m| m.focused())
-            && let Some(response) = ctx.read_response(focus)
-            && response.has_focus()
-            && response.interact_rect.is_positive()
-        {
-            let g = ctx.layer_painter(response.layer_id);
-            g.rect_stroke(
-                response.interact_rect.expand(2.),
-                5.,
-                (2., p.focus),
-                egui::StrokeKind::Outside,
-            );
-        }
+        self.confirm.draw(ctx, p, page.inner);
+        looks::show_focus(ctx, p);
         if self.hosted && self.connected && self.busy() != self.busy_report {
             let busy = self.busy();
             if self.send(json!({"action":"composing","busy":busy})) {

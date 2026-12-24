@@ -411,10 +411,14 @@ pub fn tick_box(g: &Painter, r: Rect, on: bool, hot: bool, p: Paint) {
     };
     g.rect(r, 0., ground, (LINE_INK, c.ink), StrokeKind::Inside);
     if on {
-        let at = |x: f32, y: f32| r.min + vec2(x, y) * r.size();
-        let stroke = vec![at(0.12, 0.42), at(0.44, 0.9), at(1.12, -0.04)];
-        g.add(Shape::line(stroke, Stroke::new(4.5_f32, c.red)));
+        tick(g, r, &c);
     }
+}
+/// A tick in red ink that runs over the corner of `r`.
+fn tick(g: &Painter, r: Rect, p: &Palette) {
+    let at = |x: f32, y: f32| r.min + vec2(x, y) * r.size();
+    let stroke = vec![at(0.12, 0.42), at(0.44, 0.9), at(1.12, -0.04)];
+    g.add(Shape::line(stroke, Stroke::new(4.5_f32, p.red)));
 }
 /// The rest of `ui` inside a framed panel.
 pub fn inset(ui: &mut Ui, p: &Palette) -> Ui {
@@ -498,19 +502,30 @@ pub fn tilted_caption(g: &Painter, at: Pos2, text: &str, width: f32, p: &Palette
     job.wrap.max_rows = 3;
     let words = g.layout_job(job);
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
-    tilted_box(
-        g,
-        r.center(),
-        r.size() / 2.,
-        (0., CAPTION_TILT),
-        p.caption,
-        p.ink,
-    );
+    stuck(g, r, r.min + pad, words, p);
+    r
+}
+/// The caption itself, with `words` at `at` as if it stood upright.
+fn stuck(g: &Painter, r: Rect, at: Pos2, words: Arc<egui::Galley>, p: &Palette) {
+    let shape = (0., CAPTION_TILT);
+    tilted_box(g, r.center(), r.size() / 2., shape, p.caption, p.ink);
+    // The words turn around the middle of the box, not around their own.
+    let half = words.size() / 2.;
+    let off = at + half - r.center();
+    let at = r.center() + Rot2::from_angle(CAPTION_TILT) * off - half;
     g.add(
-        TextShape::new(r.min + pad, words, p.ink)
+        TextShape::new(at, words, p.ink)
             .with_angle_and_anchor(CAPTION_TILT, Align2::CENTER_CENTER),
     );
-    r
+}
+/// A caption with a tick, for something that worked.
+pub fn noted(g: &Painter, r: Rect, at: Pos2, words: Arc<egui::Galley>, p: &Palette) {
+    /// Size of the tick, and how far it stands from the edge.
+    const TICK: f32 = 17.;
+    const ASIDE: f32 = 23.;
+    stuck(g, r, at, words, p);
+    let mark = pos2(r.left() + ASIDE, r.center().y);
+    tick(g, Rect::from_center_size(mark, Vec2::splat(TICK)), p);
 }
 /// An agent's face in an inked circle of its own colour.
 pub fn mug(g: &Painter, at: Pos2, size: f32, look: crew::Look, p: Paint, c: &Palette) {

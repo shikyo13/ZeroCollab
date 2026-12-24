@@ -525,3 +525,139 @@ fn native_chat_composer_stays_enabled_during_pending_send_and_preserves_next_dra
         "Saved ack wiped text typed while Send was in-flight"
     );
 }
+
+/// Every single shape of a frame that lies near `spot`.
+fn shapes_near(out: &egui::FullOutput, spot: Rect) -> Vec<egui::Shape> {
+    fn flat(shape: &egui::Shape, into: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(list) => list.iter().for_each(|s| flat(s, into)),
+            egui::Shape::Noop => {}
+            one => into.push(one.clone()),
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in &out.shapes {
+        flat(&clipped.shape, &mut all);
+    }
+    all.retain(|s| s.visual_bounding_rect().intersects(spot));
+    all
+}
+
+#[test]
+fn a_field_shows_its_cursor_and_a_key_its_outline() {
+    use egui::accesskit::{Action, ActionRequest, NodeId, Role};
+    let focus = |target: NodeId| {
+        Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target,
+            data: None,
+        })
+    };
+    for code in 0..8 {
+        let mut app = Studio::new(Source::Room {
+            path: Default::default(),
+            create: false,
+        });
+        app.source = None;
+        app.preview = true;
+        app.reduced = true;
+        app.connected = true;
+        app.loading = false;
+        app.appearance = Appearance::from_code(code);
+        app.page = Page::Chat;
+        app.board.project = "home".into();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        for i in 1..5 {
+            step(&ctx, &mut app, vec![], 0.02 * f64::from(i));
+        }
+        // Past the half second for which egui draws the cursor of a field
+        // that nobody has typed in.
+        let without = step(&ctx, &mut app, vec![], 0.6);
+        let nodes = &without.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let find = |wanted: &dyn Fn(&egui::accesskit::Node) -> bool| {
+            let (id, node) = nodes.iter().find(|(_, node)| wanted(node)).unwrap();
+            let b = node.bounds().unwrap();
+            let (min, max) = (pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            (*id, Rect::from_min_max(min, max))
+        };
+        let (field, place) = find(&|n| n.role() == Role::MultilineTextInput);
+        let (key, spot) = find(&|n| n.label() == Some("Just post"));
+        // As far around as an outline reaches.
+        let (place, spot) = (place.expand(10.), spot.expand(4.));
+        let news = |out: &egui::FullOutput, near: Rect| {
+            let before = shapes_near(&without, near);
+            let mut now = shapes_near(out, near);
+            now.retain(|s| !before.contains(s));
+            now
+        };
+
+        step(&ctx, &mut app, vec![focus(field)], 0.62);
+        let typing = step(&ctx, &mut app, vec![], 0.64);
+        let new = news(&typing, place);
+        assert!(
+            matches!(&new[..], [egui::Shape::LineSegment { .. }]),
+            "{code}: the field shows more or less than its cursor: {new:?}"
+        );
+        step(&ctx, &mut app, vec![], 1.3);
+        let dark = step(&ctx, &mut app, vec![], 1.7);
+        assert!(news(&dark, place).is_empty(), "{code}: the cursor never blinks");
+
+        step(&ctx, &mut app, vec![focus(key)], 1.72);
+        let reached = step(&ctx, &mut app, vec![], 1.74);
+        assert!(news(&reached, place).is_empty(), "{code}: the cursor stays");
+        let outline = app.appearance.paint().focus;
+        assert!(
+            news(&reached, spot)
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == outline)),
+            "{code}: the key has no outline"
+        );
+    }
+}
+
+#[test]
+fn a_key_keeps_its_outline_where_a_field_stood() {
+    let ctx = egui::Context::default();
+    let paint = Appearance::from_code(0).paint();
+    let mut text = String::new();
+    let mut time = 0.;
+    // The first widget of the page, and whether it has an outline.
+    let mut show = |field: bool, reach: bool| {
+        time += 0.02;
+        let input = RawInput {
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        };
+        let mut id = egui::Id::NULL;
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let first = if field {
+                    ui.text_edit_singleline(&mut text)
+                } else {
+                    ui.button("Key")
+                };
+                if reach {
+                    first.request_focus();
+                }
+                id = first.id;
+            });
+            looks::show_focus(ctx, paint);
+        });
+        let outlined = shapes_near(&out, Rect::EVERYTHING)
+            .iter()
+            .any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == paint.focus));
+        (id, outlined)
+    };
+    show(true, false);
+    let (field, at_once) = show(true, true);
+    assert!(!at_once, "the outline flashes around a field reached after it was drawn");
+    assert!(!show(true, false).1, "the field has an outline");
+
+    // Another page, with a key in the place of the field.
+    ctx.memory_mut(|m| m.surrender_focus(field));
+    let (key, _) = show(false, true);
+    assert_eq!(key, field, "the key has an id of its own, so this proves nothing");
+    assert!(show(false, false).1, "the key has no outline");
+}

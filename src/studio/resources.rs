@@ -355,7 +355,7 @@ impl Studio {
                     ui.horizontal_wrapped(|ui|{
                         if ui.button("Open reference").clicked(){
                             match reference(self.resources.url.trim()){
-                                Ok(())=>{self.receipt="Reference window requested".into();close=true;}
+                                Ok(())=>{self.confirm.say("Opening the reference window");close=true;}
                                 Err(e)=>self.error=format!("{e:#}")
                             }
                         }
@@ -414,7 +414,7 @@ impl Studio {
                             draft=Some(format!("{} · {}\n{}",field(&r.viewer,"name"),r.point,r.line(r.current)));
                         }
                         if ui.button("Save a copy").clicked(){
-                            match r.export(){Ok(path)=>{ui.ctx().copy_text(path.clone());self.receipt=format!("Path copied  ·  {path}");},Err(e)=>self.error=e.to_string()}
+                            match r.export(){Ok(path)=>{ui.ctx().copy_text(path.clone());self.confirm.show(COPIED,path);},Err(e)=>self.error=e.to_string()}
                         }
                     });
                     if let Some(s)=draft{
@@ -575,6 +575,8 @@ fn attachment_facts(v: &V) -> String {
     }
     facts.join(", ")
 }
+/// Said once a copy of a file is saved.
+pub(super) const COPIED: &str = "Copy saved, path copied";
 fn reference(url: &str) -> Result<()> {
     use std::{
         io::Write,

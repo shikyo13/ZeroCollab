@@ -75,7 +75,7 @@ fn complete_address(ui: &mut egui::Ui, edit: &egui::Response, message: &mut Stri
 }
 
 /// Lines of an empty message field, and the least room for them with the
-/// field's outline.
+/// border around it.
 const LINES: usize = 2;
 const FIELD: f32 = 74.;
 /// Least room kept for the keys beside the field, and its least width.
@@ -708,7 +708,8 @@ impl Studio {
                     .desired_rows(lines)
                     .margin(Margin::symmetric(10, 5))
                     .hint_text(hint);
-                // The scroll area would cut the field's outline off.
+                // The look draws the border around the field, where the scroll
+                // area would cut it off.
                 Frame::new()
                     .inner_margin(Margin::symmetric(5, 7))
                     .show(ui, |ui| ui.add_enabled(free, field))

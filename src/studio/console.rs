@@ -342,6 +342,19 @@ pub fn display(g: &Painter, r: Rect, p: Paint) {
     warm::note(g, r);
 }
 
+/// A small module that reports something that worked, with a lit lamp and
+/// `words` on its display at `at`.
+pub fn noted(g: &Painter, r: Rect, at: Pos2, words: Arc<egui::Galley>, p: Paint) {
+    /// Bare metal around the display, and left of it for the lamp.
+    const RIM: f32 = 7.;
+    const SIDE: f32 = 30.;
+    module(g, r, p);
+    lamp(g, pos2(r.left() + SIDE / 2. + 1., r.center().y), 5., GREEN, true);
+    let glass = r.shrink(RIM).with_min_x(r.left() + SIDE);
+    display(g, glass, p);
+    glowing(g, at, words, DISPLAY_INK);
+}
+
 /// How far a key sinks when it is held down or switched on.
 const TRAVEL: f32 = 2.;
 /// A moulded key cap.
