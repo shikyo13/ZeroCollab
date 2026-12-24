@@ -216,7 +216,8 @@ pub fn card(
     let id = egui::Id::new(("done", text.title, &text.who));
     let scale = motion::slam(g.ctx(), id, face.done);
     if text.waits {
-        edge -= needs_you(g, right + PAD + 1., y - 3., p);
+        let face = at.x + FACE / 2.;
+        edge -= needs_you(g, (face, right + PAD + 1.), y - 3., p);
     } else if face.done {
         let stamp = stamp(
             g,
@@ -298,13 +299,24 @@ fn lettering_on(fill: C, c: &Palette) -> C {
         c.ink
     }
 }
-/// The sticker on a card that waits for the owner. Returns the
-/// room it takes from the right.
-fn needs_you(g: &Painter, right: f32, y: f32, p: Paint) -> f32 {
+/// The sticker on a card that waits for the owner, smaller in a narrow column
+/// so that it stays between `left` and `right`. Returns the room it takes from
+/// the right.
+fn needs_you(g: &Painter, (left, right): (f32, f32), y: f32, p: Paint) -> f32 {
+    /// Its lettering, and the smallest that can still be read.
+    const SIZE: f32 = 13.;
+    const LEAST: f32 = 9.5;
+    const EDGE: Vec2 = vec2(8., 5.);
     let c = Palette::new(p.look);
     let tilt = TAG_TILT + TAG_SWING * nudge(g.ctx());
-    let words = g.layout_job(lettered("Needs you!", 13., C::WHITE, 0.05));
-    let half = words.size() / 2. + vec2(8., 5.);
+    let set = |size| g.layout_job(lettered("Needs you!", size, C::WHITE, 0.05));
+    let mut words = set(SIZE);
+    let fits = (right - left - EDGE.x * 2.) / words.size().x;
+    if fits < 1. {
+        // In half steps, or a window that is resized fills the store of letters.
+        words = set(((SIZE * fits * 2.).floor() / 2.).max(LEAST));
+    }
+    let half = words.size() / 2. + EDGE;
     let at = pos2(right - half.x, y);
     tilted_box(g, at, half, (0., tilt), c.red, c.ink);
     g.add(
