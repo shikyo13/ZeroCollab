@@ -66,8 +66,41 @@ impl Leaving {
     }
 }
 
+/// What keeps a teammate from being removed now.
+pub(super) enum Hold {
+    Working,
+    /// The chat of an open team decision, by its key and its name.
+    Decision(String, String),
+}
+impl Hold {
+    pub fn read(facts: &V, working: bool) -> Option<Self> {
+        let open = &facts["decision"];
+        if working {
+            return Some(Self::Working);
+        }
+        open.is_object()
+            .then(|| Self::Decision(field(open, "chat").into(), field(open, "title").into()))
+    }
+    pub fn words(&self, name: &str) -> String {
+        let who = sentence(name);
+        match self {
+            Self::Working => format!("{who} is working. Stop it first."),
+            Self::Decision(_, chat) => {
+                format!("{who} takes part in the open team decision in {chat}. End it first.")
+            }
+        }
+    }
+    /// Name of the key that does something about it.
+    pub fn key(&self, name: &str) -> String {
+        match self {
+            Self::Working => format!("Stop {}", sentence(name)),
+            Self::Decision(..) => "Open chat".into(),
+        }
+    }
+}
+
 /// What the removal does to open work, a sentence each.
-fn consequences(facts: &V, heir: Option<&str>, releases: bool) -> Vec<String> {
+pub(super) fn consequences(facts: &V, heir: Option<&str>, releases: bool) -> Vec<String> {
     let mut said = Vec::new();
     let mut count = |key: &str, one: &str, many: &str| match facts[key].as_u64() {
         None | Some(0) => {}
@@ -101,11 +134,10 @@ fn consequences(facts: &V, heir: Option<&str>, releases: bool) -> Vec<String> {
     if releases {
         said.push("Its right to update ZeroCollab ends.".into());
     }
-    said.push("What it finished and wrote stays readable under its name.".into());
     said
 }
 /// What is left in a work folder, and where it is.
-fn work_folder(ui: &mut egui::Ui, p: Paint, folder: &V) {
+pub(super) fn work_folder(ui: &mut egui::Ui, p: Paint, folder: &V) {
     subhead(ui, "Work folder");
     let holds = members::unfinished(folder);
     if let Some(problem) = folder["problem"].as_str() {
@@ -123,11 +155,28 @@ fn work_folder(ui: &mut egui::Ui, p: Paint, folder: &V) {
 /// What was pressed in the dialog.
 enum Press {
     Cancel,
-    Stop,
-    Chat(String),
+    Loosen(Hold),
     Remove,
 }
 impl Studio {
+    pub(super) fn at_work(&self, name: &str) -> bool {
+        items(&self.runtime, "jobs")
+            .iter()
+            .any(|j| j["agent"] == name && j["state"] == "running")
+    }
+    /// Does something about what keeps a teammate here. Answers whether that
+    /// leads to another page.
+    pub(super) fn loosen(&mut self, name: &str, hold: &Hold) -> bool {
+        let Hold::Decision(chat, _) = hold else {
+            self.control("stop", name, json!({}));
+            return false;
+        };
+        if *chat != self.channel {
+            self.control("use_channel", "", json!({"name":chat}));
+        }
+        self.go(Page::Chat, "Chat");
+        true
+    }
     /// Opens the dialog that removes a teammate from the project.
     pub(super) fn ask_to_remove(&mut self, name: &str) {
         let roles = &self.runtime["responders"]["configured"];
@@ -143,9 +192,7 @@ impl Studio {
             return;
         };
         let name = leaving.name.clone();
-        let working = items(&self.runtime, "jobs")
-            .iter()
-            .any(|j| j["agent"] == name.as_str() && j["state"] == "running");
+        let working = self.at_work(&name);
         if leaving.asked != Some(working) && self.available() {
             leaving.asked = Some(working);
             self.resource("member", json!({"agent":name}));
@@ -166,13 +213,10 @@ impl Studio {
         match press {
             None => {}
             Some(Press::Cancel) => return,
-            Some(Press::Stop) => self.control("stop", &name, json!({})),
-            Some(Press::Chat(id)) => {
-                if id != self.channel {
-                    self.control("use_channel", "", json!({"name":id}));
+            Some(Press::Loosen(hold)) => {
+                if self.loosen(&name, &hold) {
+                    return;
                 }
-                self.go(Page::Chat, "Chat");
-                return;
             }
             Some(Press::Remove) => {
                 let roles = leaving.successors(&self.runtime["responders"]["configured"]);
@@ -205,6 +249,7 @@ impl Studio {
                 for line in consequences(&leaving.facts, heir, releases) {
                     ui.label(line);
                 }
+                ui.label("What it finished and wrote stays readable under its name.");
             });
         });
         if leads || backs {
@@ -243,27 +288,18 @@ impl Studio {
     ) -> Option<Press> {
         let who = sentence(&leaving.name);
         let mut press = None;
-        let decision = &leaving.facts["decision"];
-        if working {
-            ui.colored_label(p.stages[2], format!("{who} is working. Stop it first."));
-        } else if decision.is_object() {
-            let chat = field(decision, "title");
-            let taken =
-                format!("{who} takes part in the open team decision in {chat}. End it first.");
-            ui.colored_label(p.stages[2], taken);
+        let hold = Hold::read(&leaving.facts, working);
+        if let Some(hold) = &hold {
+            ui.colored_label(p.stages[2], hold.words(&leaving.name));
         }
         if !self.error.is_empty() {
             ui.colored_label(p.stages[2], &self.error);
         }
         ui.horizontal_wrapped(|ui| {
             let free = self.available();
-            if working {
-                if primary(ui, p, &format!("Stop {who}"), free) {
-                    press = Some(Press::Stop);
-                }
-            } else if decision.is_object() {
-                if primary(ui, p, "Open chat", free) {
-                    press = Some(Press::Chat(field(decision, "chat").to_owned()));
+            if let Some(hold) = hold {
+                if primary(ui, p, &hold.key(&leaving.name), free) {
+                    press = Some(Press::Loosen(hold));
                 }
             } else {
                 let ready = free && leaving.known() && !leaving.clash();
@@ -335,7 +371,7 @@ mod tests {
     fn the_dialog_names_only_what_happens() {
         let quiet = consequences(&json!({"cards":0,"goal":false}), Some("opus"), false);
         assert_eq!(quiet[0], "It has no open work.");
-        assert_eq!(quiet.len(), 2);
+        assert_eq!(quiet.len(), 1);
         let last = consequences(&json!({"cards":2,"goal":true}), None, true);
         assert!(last[0].starts_with("2 open cards lose their owner"));
         assert!(last[1].starts_with("The goal pauses"));

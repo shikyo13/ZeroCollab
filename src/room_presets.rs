@@ -49,7 +49,9 @@ fn capture(c: &V, looks: &V) -> Result<V> {
     let mut kept = json!({"agents":{},"lead":c["lead"],"backup":c["backup"],"looks":{}});
     for (who, member) in team {
         kept["agents"][who] = setup(member);
-        let shown = [looks, &c["looks"]].into_iter().find_map(|all| all.get(who));
+        let shown = [looks, &c["looks"]]
+            .into_iter()
+            .find_map(|all| all.get(who));
         if let Some(shown) = shown {
             kept["looks"][who] = look(shown)?;
         }
@@ -116,9 +118,15 @@ pub(super) fn apply(db: &Connection, c: &mut V, preset: &V, leaving: &[Leaver]) 
     members::rest_checkins(db, c, "The new team has no lead at work.")
 }
 
+/// Most characters in the name of a preset.
+pub(crate) const LONGEST: usize = 60;
 /// Refuses a name that another preset has, however it is written.
 fn free_name(catalog: &Connection, name: &str, id: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Give the preset a name");
+    ensure!(
+        name.chars().count() <= LONGEST,
+        "Use at most {LONGEST} characters for the name"
+    );
     let mut q = catalog.prepare("SELECT name FROM team_presets WHERE id<>?1")?;
     for other in q.query_map([id], |r| r.get::<_, String>(0))? {
         let other = other?;
@@ -132,9 +140,11 @@ fn free_name(catalog: &Connection, name: &str, id: &str) -> Result<()> {
 /// One preset with its whole team.
 pub(super) fn find(catalog: &Connection, id: &str) -> Result<V> {
     let found: Option<(String, String)> = catalog
-        .query_row("SELECT name,team FROM team_presets WHERE id=?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT name,team FROM team_presets WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
     let (name, team) = found.context("This preset no longer exists")?;
     let mut preset: V = serde_json::from_str(&team)?;

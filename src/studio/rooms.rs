@@ -24,6 +24,8 @@ pub(super) struct RoomControls {
     pub review: String,
     pub project_name: String,
     pub repo: String,
+    /// The team a new project starts with. Empty is nobody.
+    pub preset: String,
 
     pub limit: Option<V>,
     /// A switch outside the forms was pressed, so what they hold is not saved.
@@ -87,7 +89,7 @@ impl Tab {
         match self {
             Self::Manager => "project manager lead check-ins ready tasks",
             Self::Goals => "shared goal",
-            Self::Agents => "models roles skills team",
+            Self::Agents => "models roles skills team presets",
             Self::Limits => "usage budget turns cost",
             Self::Queue => "jobs running waiting",
             Self::Projects => "new import switch folder",
@@ -640,14 +642,15 @@ impl Studio {
                     .hint_text("Optional local path"),
             )
             .labelled_by(cap.id);
+            self.preset_choice(ui, p);
             if primary(
                 ui,
                 p,
                 "Create project",
                 !self.admin.project_name.trim().is_empty(),
             ) {
-                let body =
-                    json!({"name":self.admin.project_name.trim(),"path":self.admin.repo.trim()});
+                let body = json!({"name":self.admin.project_name.trim(),"path":self.admin.repo.trim(),
+                    "preset":self.admin.preset});
                 self.control("project_add", "", body);
             }
         });
@@ -1052,7 +1055,13 @@ impl Studio {
             if self.nobody() {
                 self.missing_note(ui, p, Missing::Teammate, None);
             }
-            card(ui, p, |ui| self.roster_form(ui, p));
+            card(ui, p, |ui| {
+                self.roster_form(ui, p);
+                ui.add_space(4.);
+                if ui.button(presets::NAME).clicked() {
+                    self.open_presets();
+                }
+            });
         }
         if !self.native && ui.button("Refresh connections").clicked() {
             self.control("refresh_providers", "", json!({}));

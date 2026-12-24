@@ -967,6 +967,132 @@ fn console_leaving() {
 fn console_black_leaving() {
     leaving("console-black", look(Style::Console, false, false), WIDE);
 }
+/// Teams that were kept, as the room lists them.
+fn kept_teams() -> serde_json::Value {
+    let claude = |effort: &str, role: &str| json!({"engine":"opus","model":"claude-opus-5-6","effort":effort,"role":role});
+    json!([
+        {"id":"claude","name":"Claude team","lead":"opus","backup":"claude-voice",
+            "agents":{"claude-review":claude("max","Reviews what is finished."),"claude-screen":claude("max","Draws the pages."),
+                "claude-voice":claude("max","Builds the room."),"opus":claude("max","Leads the team.")},
+            "looks":{"claude-review":[2,1],"claude-screen":[1,7],"claude-voice":[2,8],"opus":[0,2]}},
+        {"id":"small","name":"Three providers, one of each, for small and quick questions","lead":"","backup":"",
+            "agents":{"codex":{"engine":"codex","effort":"high"},"gemini":{"engine":"gemini"},"opus":{"engine":"opus"}},"looks":{}},
+    ])
+}
+fn presets(name: &str, look: Appearance, size: eframe::egui::Vec2) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let shot = |h: &mut Harness<'static, Studio>, state: &str| {
+        h.run_steps(6);
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-presets-{state}.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+    };
+    let mut app = example();
+    app.set_appearance(look);
+    profiles(&mut app);
+    app.runtime["responders"]["configured"] = json!({"lead":"codex","backup":"opus"});
+    let projects = json!([{"id":"lab","name":"Studio trials","path":"","active":1,"archived":0}]);
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"usage":[],"presets":kept_teams(),"projects":projects}}));
+    let mut h = ready(app, save.is_some(), size);
+    h.state_mut().detach();
+    h.get_by_label("Team").click();
+    shot(&mut h, "team");
+    h.get_by_label("Team presets").click_accesskit();
+    shot(&mut h, "list");
+    h.get_by_label("4 teammates. Opus leads, Claude-voice is backup.");
+    h.get_by_label("Rename: Claude team").click_accesskit();
+    shot(&mut h, "rename");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Save this team over it: Claude team")
+        .click_accesskit();
+    shot(&mut h, "change");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Delete: Claude team").click_accesskit();
+    shot(&mut h, "delete");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    // Without the room the question about open work stays unanswered.
+    h.state_mut().preview = true;
+    h.run_steps(2);
+    h.state_mut().preview = false;
+    h.get_by_label("Use here: Claude team").click_accesskit();
+    h.run_steps(2);
+    h.state_mut().preview = true;
+    shot(&mut h, "use-asking");
+    let stream = h.state().board.stream.clone();
+    let none = |who: &str| json!({"agent":who,"working":false,"decision":null,"goal":false,"cards":0,"questions":0,"requests":0,"folders":[]});
+    let mut codex = none("codex");
+    codex["cards"] = json!(3);
+    codex["goal"] = json!(true);
+    codex["folders"] = json!([{"path":"C:/Users/You/AppData/Local/ZeroCollab/Team/worktrees/06c4685e87414ffcfcbc584a",
+        "branch":"zerocollab/06c4685e87414ffcfcbc584a","uncommitted":2,"unmerged":1}]);
+    h.state_mut().apply_preview(
+        json!({"type":"resource","op":"members","stream":stream,"data":[codex, none("gemini")]}),
+    );
+    h.state_mut().runtime["jobs"] = json!([]);
+    shot(&mut h, "use");
+    for said in [
+        "Joins the team",
+        "Claude, claude-opus-5-6, max effort, another role, another look",
+        "3 open cards lose their owner",
+        "Opus takes over the goal",
+        "2 uncommitted changes and 1 commit that is not",
+        "Opus leads, Claude-voice is backup",
+    ] {
+        h.get_by_label_contains(said);
+    }
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Close").click_accesskit();
+    h.run_steps(4);
+    assert!(h.query_by_label("Close").is_none());
+    h.state_mut().preview = false;
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Agents").click();
+    shot(&mut h, "settings");
+    h.get_by_label("Team presets");
+    h.get_by_label("Projects").click();
+    h.run_steps(4);
+    h.get_by_label("Team to start with").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Claude team").click();
+    shot(&mut h, "project");
+    h.get_by_label("4 teammates. Opus leads, Claude-voice is backup.");
+
+    // An empty team has a key for the presets only when there are some.
+    let mut app = fresh(look);
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"new"},"usage":[],"presets":kept_teams()}}));
+    let mut h = ready(app, save.is_some(), size);
+    h.state_mut().detach();
+    h.get_by_label("Team").click();
+    shot(&mut h, "empty");
+    h.get_by_label("Use a preset").click_accesskit();
+    shot(&mut h, "empty-list");
+    h.get_by_label("Use here: Claude team");
+    assert!(h.query_by_label("Save team").is_none());
+}
+#[test]
+fn comic_presets() {
+    presets("comic", look(Style::Comic, false, false), WIDE);
+    presets("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn comic_night_presets() {
+    presets("comic-night", look(Style::Comic, false, true), WIDE);
+}
+#[test]
+fn console_presets() {
+    presets("console", look(Style::Console, true, false), WIDE);
+    presets("console-small", look(Style::Console, true, false), SMALL);
+}
+#[test]
+fn console_black_presets() {
+    presets("console-black", look(Style::Console, false, false), WIDE);
+}
 /// A project as it is right after it was created.
 fn fresh(look: Appearance) -> Studio {
     let mut app = Studio::new(Source::Room {

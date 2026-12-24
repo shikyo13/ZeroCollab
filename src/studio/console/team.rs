@@ -4,8 +4,8 @@ use super::{
     super::{
         crew,
         home::Art,
-        start,
-        team::{Act, ENGINES, Grid, Mate, Setup, effort_name},
+        presets, start,
+        team::{Act, ENGINES, Grid, Grow, Mate, Setup, effort_name},
     },
     *,
 };
@@ -304,8 +304,9 @@ fn keys(ui: &Ui, inner: Rect, mate: &Mate, p: Paint) -> Option<Act> {
     legend(ui, r, word, &name, mate.stopped, p).then_some(Act::Halt)
 }
 
-/// The empty bay at the end of the rack. Returns whether one is to be added.
-pub fn slot(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// The empty bay at the end of the rack, with a key for the presets when they
+/// have no other place.
+pub fn slot(ui: &mut Ui, r: Rect, with_presets: bool, p: Paint) -> Option<Grow> {
     let r = r.shrink(1.);
     let edge = Stroke::new(2_f32, design::alpha(p.ink, 90));
     let corners = [
@@ -318,12 +319,18 @@ pub fn slot(ui: &mut Ui, r: Rect, p: Paint) -> bool {
     ui.painter()
         .extend(Shape::dashed_line(&corners, edge, 7., 5.));
     let key = Rect::from_center_size(r.center(), vec2(156., 44.));
-    legend(ui, key, "+ Add teammate", "Add teammate", false, p)
+    if with_presets {
+        let below = key.translate(vec2(0., key.height() + 12.));
+        if legend(ui, below, presets::NAME, presets::NAME, false, p) {
+            return Some(Grow::Presets);
+        }
+    }
+    legend(ui, key, "+ Add teammate", "Add teammate", false, p).then_some(Grow::Add)
 }
 
 /// The whole page of a team that has nobody yet: a module whose lenses are
-/// dark. Answers whether its key was pressed.
-pub fn invite(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// dark. With `known` teams kept as presets there is a key for them too.
+pub fn invite(ui: &mut Ui, r: Rect, known: bool, p: Paint) -> Option<Grow> {
     const LENSES: usize = 3;
     const GLASS: Vec2 = vec2(470., 70.);
     const KEY: Vec2 = vec2(220., 46.);
@@ -366,5 +373,12 @@ pub fn invite(ui: &mut Ui, r: Rect, p: Paint) -> bool {
         pos2(inner.center().x, glass.bottom() + GAP + KEY.y / 2.),
         KEY,
     );
-    design::action(ui, key, "Add teammate", "", p, true)
+    let aside = if known { (KEY.x + GAP) / 2. } else { 0. };
+    let first = key.translate(vec2(-aside, 0.));
+    let add = design::action(ui, first, "Add teammate", "", p, true);
+    let second = key.translate(vec2(aside, 0.));
+    if known && design::action(ui, second, presets::OFFER, "", p, false) {
+        return Some(Grow::Presets);
+    }
+    add.then_some(Grow::Add)
 }

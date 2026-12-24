@@ -15,18 +15,18 @@ fn step(ctx: &egui::Context, app: &mut Studio, events: Vec<Event>, time: f64) ->
 }
 
 fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Option<Rect> {
-    let update = out.platform_output.accesskit_update.as_ref()?;
-    for (_, node) in &update.nodes {
-        if node.label() == Some(label)
-            && let Some(b) = node.bounds()
-        {
-            return Some(Rect::from_min_max(
+    let nodes = &out.platform_output.accesskit_update.as_ref()?.nodes;
+    let find = |named: fn(&egui::accesskit::Node) -> Option<&str>| {
+        nodes.iter().find_map(|(_, node)| {
+            let b = node.bounds().filter(|_| named(node) == Some(label))?;
+            Some(Rect::from_min_max(
                 pos2(b.x0 as f32, b.y0 as f32),
                 pos2(b.x1 as f32, b.y1 as f32),
-            ));
-        }
-    }
-    None
+            ))
+        })
+    };
+    // Plain text, such as the caption of a field, has a value instead.
+    find(|node| node.label()).or_else(|| find(|node| node.value()))
 }
 
 fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) -> egui::FullOutput {
@@ -225,6 +225,11 @@ fn removed_teammates_stay_gone_after_a_restart() {
     };
     only_opus(&app);
     assert!(app.admin.lead != "codex" && app.draft.owner.is_empty());
+    only_opus(&reopen(&ctx, app, path, &mut t));
+}
+
+/// Closes the window and opens its room in a new one.
+fn reopen(ctx: &egui::Context, app: Studio, path: std::path::PathBuf, time: &mut f64) -> Studio {
     drop(app);
     // The closed window lets go of its room a moment later.
     let lock = std::fs::File::open(path.join("owner.lock")).unwrap();
@@ -234,8 +239,150 @@ fn removed_teammates_stay_gone_after_a_restart() {
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(lock);
-    let app = open_room(&ctx, path, false, &mut t);
-    only_opus(&app);
+    open_room(ctx, path, false, time)
+}
+
+/// Clicks into the field below a caption and types.
+fn write_under(ctx: &egui::Context, app: &mut Studio, caption: &str, text: &str, time: &mut f64) {
+    for _ in 0..4 {
+        *time += 0.02;
+        step(ctx, app, vec![], *time);
+    }
+    *time += 0.02;
+    let out = step(ctx, app, vec![], *time);
+    let above = find_bounds_by_label(&out, caption).expect("No such field");
+    click_at(ctx, app, above.left_bottom() + Vec2::new(40., 18.), time);
+    *time += 0.02;
+    step(ctx, app, vec![Event::Text(text.into())], *time);
+}
+
+#[test]
+fn a_saved_team_starts_a_new_project() {
+    use super::crew::Look;
+    let dir = temporary();
+    let path = dir.path().join("Studio");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.;
+    let mut app = open_room(&ctx, path.clone(), true, &mut t);
+    let look = |shape: u8, finish: u8| Look::read(&json!([shape, finish])).unwrap();
+    let looks = [
+        ("codex", look(1, 4)),
+        ("gemini", look(2, 7)),
+        ("opus", look(0, 9)),
+    ];
+    for (name, look) in looks {
+        // Chosen for every project at once, as on Team, but only in memory.
+        app.crew.save(name, look, true).unwrap();
+    }
+    let setups = [
+        json!({"name":"codex","engine":"codex","model":"gpt-5.5","effort":"high"}),
+        json!({"name":"opus","engine":"opus","model":"claude-opus-5-6","effort":"max"}),
+    ];
+    for setup in setups {
+        app.control("edit_member", "", setup.clone());
+        until(&ctx, &mut app, &mut t, "setup", |app| {
+            let member = &app.runtime["agents"][field(&setup, "name")];
+            app.available() && member["effort"] == setup["effort"]
+        });
+    }
+    app.appearance.style = Style::Console;
+    app.page = Page::Crew;
+    let first = app.board.project.clone();
+
+    press(&ctx, &mut app, "Team presets", &mut t);
+    write_under(
+        &ctx,
+        &mut app,
+        "Save the team of this project as",
+        "Claude team",
+        &mut t,
+    );
+    press(&ctx, &mut app, "Save team", &mut t);
+    until(&ctx, &mut app, &mut t, "preset", |app| {
+        app.available() && app.kept_teams().len() == 1
+    });
+    press(&ctx, &mut app, "Close", &mut t);
+
+    app.open_projects();
+    app.admin.project_name = "Next".into();
+    app.admin.preset = field(&app.kept_teams()[0], "id").into();
+    press(&ctx, &mut app, "Create project", &mut t);
+    until(&ctx, &mut app, &mut t, "project", |app| {
+        app.available() && items(&app.admin.value, "projects").len() == 2
+    });
+    assert!(app.admin.preset.is_empty());
+    press(&ctx, &mut app, "Open Next", &mut t);
+    let opened = |app: &Studio| {
+        app.available()
+            && app.board.project != first
+            && app.runtime["project_id"] == app.board.project
+    };
+    until(&ctx, &mut app, &mut t, "new project", opened);
+
+    let complete = |app: &Studio| {
+        let team = &app.runtime["agents"];
+        assert_eq!(app.roster(), ["codex", "gemini", "opus"]);
+        assert_eq!(team["codex"]["model"], "gpt-5.5");
+        assert_eq!(team["codex"]["effort"], "high");
+        assert_eq!(team["opus"]["model"], "claude-opus-5-6");
+        assert_eq!(team["opus"]["effort"], "max");
+        let roles = &app.runtime["responders"]["configured"];
+        assert_eq!(*roles, json!({"lead":"codex","backup":"opus"}));
+        assert_eq!(looks.map(|(name, _)| (name, app.crew.look(name))), looks);
+        assert_eq!(app.kept_teams()[0]["name"], "Claude team");
+    };
+    complete(&app);
+    // Another look, chosen here, stays in this project.
+    app.dress("opus", look(1, 1));
+    until(&ctx, &mut app, &mut t, "look", |app| {
+        app.available() && app.crew.look("opus") == look(1, 1)
+    });
+    app.dress("opus", look(0, 9));
+    until(&ctx, &mut app, &mut t, "look", |app| {
+        app.available() && app.crew.look("opus") == look(0, 9)
+    });
+    complete(&reopen(&ctx, app, path, &mut t));
+}
+
+/// The confirmation names who leaves, and only then does the team change.
+#[test]
+fn a_preset_replaces_the_team_of_a_project() {
+    let dir = temporary();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut t = 0.;
+    let mut app = open_room(&ctx, dir.path().join("Studio"), true, &mut t);
+    app.appearance.style = Style::Comic;
+    app.page = Page::Crew;
+    app.control("preset_save", "", json!({"name":"Everyone"}));
+    until(&ctx, &mut app, &mut t, "preset", |app| {
+        app.available() && app.kept_teams().len() == 1
+    });
+    app.control("add_member", "", json!({"name":"neu","engine":"opus"}));
+    until(&ctx, &mut app, &mut t, "teammate", |app| {
+        app.available() && app.runtime["agents"].get("neu").is_some()
+    });
+    press(&ctx, &mut app, "Team presets", &mut t);
+    press(&ctx, &mut app, "Use here: Everyone", &mut t);
+    press(&ctx, &mut app, "Cancel", &mut t);
+    assert!(app.runtime["agents"].get("neu").is_some());
+    press(&ctx, &mut app, "Use here: Everyone", &mut t);
+    // The key waits until the room has said what is open for neu.
+    let deadline = Instant::now() + PATIENCE;
+    while app.runtime["agents"].get("neu").is_some() {
+        assert!(Instant::now() < deadline, "neu stayed: {}", app.error);
+        if app.available() {
+            press(&ctx, &mut app, "Use this team", &mut t);
+        }
+        t += 0.02;
+        step(&ctx, &mut app, vec![], t);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    until(&ctx, &mut app, &mut t, "end of the dialog", |app| {
+        app.available() && !app.presets.shown()
+    });
+    assert_eq!(app.roster(), ["codex", "gemini", "opus"]);
 }
 
 #[test]

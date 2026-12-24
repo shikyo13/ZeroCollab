@@ -106,6 +106,12 @@ pub enum Act {
     /// Ask before it is taken off the team.
     Remove,
 }
+/// What was pressed where a team grows.
+pub enum Grow {
+    Add,
+    /// Open the team presets.
+    Presets,
+}
 /// Size of an agent's place on the page in one look.
 pub struct Grid {
     pub narrowest: f32,
@@ -130,6 +136,8 @@ const FORM: f32 = 500.;
 const COLUMNS: usize = 4;
 /// Teams larger than this get a field to search them.
 const SEARCHED: usize = 6;
+/// Height of the row over the team.
+const TOP: f32 = 54.;
 
 impl Studio {
     /// Opens Team at one agent.
@@ -222,8 +230,19 @@ impl Studio {
     pub(super) fn team_page(&mut self, ui: &mut Ui, p: Paint) {
         let roster = self.roster();
         let searched = roster.len() > SEARCHED;
-        if p.comic() || searched || !self.native {
-            ui.horizontal_wrapped(|ui| {
+        let grid = match p.look.style {
+            Style::Comic => comic::team::GRID,
+            Style::Console => console::team::GRID,
+        };
+        let titled = p.comic() || searched || !self.native;
+        // The key for presets stands over the team unless that would push the
+        // team out of a low window. Then it is in the last place.
+        let over = self.native
+            && !self.nobody()
+            && (titled || ui.available_height() >= grid.shortest + TOP);
+        let mut grow = None;
+        if titled || over {
+            ui.horizontal(|ui| {
                 if p.comic() || !self.native {
                     let name = if self.native { "Team" } else { "Crew" };
                     ui.label(design::page_title(p, name, 25.));
@@ -234,6 +253,14 @@ impl Studio {
                             .hint_text("Find a teammate")
                             .desired_width(203.),
                     );
+                }
+                if over {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.);
+                        if ui.button(presets::NAME).clicked() {
+                            grow = Some(Grow::Presets);
+                        }
+                    });
                 }
             });
             ui.add_space(6.);
@@ -248,25 +275,21 @@ impl Studio {
             .filter(|k| k.to_lowercase().contains(&query))
             .map(|k| self.mate(k))
             .collect();
-        let grid = match p.look.style {
-            Style::Comic => comic::team::GRID,
-            Style::Console => console::team::GRID,
-        };
         let mut chosen = None;
-        let mut add = false;
         egui::ScrollArea::vertical()
             .id_salt("team")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.nobody() {
-                    add = match p.look.style {
+                    let known = !self.kept_teams().is_empty();
+                    grow = match p.look.style {
                         Style::Comic => {
                             let r = place(ui, &comic::team::INVITING, 1)[0];
-                            comic::team::invite(ui, r, &self.art(), p)
+                            comic::team::invite(ui, r, known, &self.art(), p)
                         }
                         Style::Console => {
                             let r = place(ui, &console::team::INVITING, 1)[0];
-                            console::team::invite(ui, r, p)
+                            console::team::invite(ui, r, known, p)
                         }
                     };
                     return;
@@ -286,15 +309,18 @@ impl Studio {
                     chosen = chosen.take().or(act.map(|a| (mate.name.clone(), a)));
                 }
                 if let Some(r) = cells.get(mates.len()) {
-                    add = match p.look.style {
+                    let pressed = match p.look.style {
                         Style::Comic => comic::team::recruit(ui, *r, p),
-                        Style::Console => console::team::slot(ui, *r, p),
+                        Style::Console => console::team::slot(ui, *r, !over, p),
                     };
+                    grow = pressed.or(grow.take());
                 }
                 self.contributions(ui, p);
             });
-        if add {
-            self.recruit();
+        match grow {
+            Some(Grow::Add) => self.recruit(),
+            Some(Grow::Presets) => self.open_presets(),
+            None => {}
         }
         if let Some((name, act)) = chosen {
             self.team_act(&name, act);
@@ -308,11 +334,7 @@ impl Studio {
             Act::Settings => self.edit_member(name),
             Act::Provider(engine) => self.set_provider(name, engine),
             Act::Effort(level) => self.set_effort(name, &level),
-            Act::Look(look) => {
-                if let Err(e) = self.crew.save(name, look, self.preview) {
-                    self.error = e.to_string();
-                }
-            }
+            Act::Look(look) => self.dress(name, look),
             Act::Skills => {
                 self.desk.skills_of(name);
                 self.go(Page::Rooms, "Settings");

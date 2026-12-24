@@ -4,8 +4,8 @@ use super::{
         crew,
         home::Art,
         poses::{Pose, Robot},
-        start,
-        team::{Act, Grid, Mate, Setup, effort_name},
+        presets, start,
+        team::{Act, Grid, Grow, Mate, Setup, effort_name},
         turning::turned,
     },
     *,
@@ -451,8 +451,8 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     key(left.translate(vec2(half + 7., 0.)), word, kind).then_some(Act::Halt)
 }
 
-/// The empty place at the end of the team. Returns whether one is to be added.
-pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// The empty place at the end of the team.
+pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> Option<Grow> {
     let c = Palette::new(p.look);
     let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW)).shrink(2.);
     let edge = Stroke::new(4_f32, alpha(c.words, if c.day() { 90 } else { 64 }));
@@ -480,16 +480,19 @@ pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
         &c,
     )
     .clicked()
+    .then_some(Grow::Add)
 }
 
-/// The whole page of a team that has nobody yet. Answers whether its key was
-/// pressed.
-pub fn invite(ui: &mut Ui, r: Rect, art: &Art, p: Paint) -> bool {
+/// The whole page of a team that has nobody yet. With `known` teams kept as
+/// presets there is a key for them too.
+pub fn invite(ui: &mut Ui, r: Rect, known: bool, art: &Art, p: Paint) -> Option<Grow> {
     /// Tilt of the shout, its size, and the widest caption.
     const TILT: f32 = -0.06;
     const SHOUT: f32 = 76.;
     const WORDS: f32 = 430.;
     const KEY: Vec2 = vec2(236., 54.);
+    /// From one key to the next.
+    const APART: f32 = 20.;
     let c = Palette::new(p.look);
     let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW));
     let (ground, ray) = home::sky(p.look.night);
@@ -516,7 +519,17 @@ pub fn invite(ui: &mut Ui, r: Rect, art: &Art, p: Paint) -> bool {
     let height = (r.height() * 0.46).min(floor - key.bottom() - 14.);
     let g = g.with_clip_rect(r.intersect(ui.clip_rect()));
     strangers(&g, r, floor, height, art, &c);
-    pow_at(ui, key, "Add teammate", "Add teammate", Pow::Red, 24., &c).clicked()
+    let aside = if known { (KEY.x + APART) / 2. } else { 0. };
+    let first = key.translate(vec2(-aside, 0.));
+    let add = pow_at(ui, first, "Add teammate", "Add teammate", Pow::Red, 24., &c).clicked();
+    if known {
+        let second = key.translate(vec2(aside, 0.));
+        let (name, kind) = (presets::OFFER, Pow::Yellow);
+        if pow_at(ui, second, name, name, kind, 24., &c).clicked() {
+            return Some(Grow::Presets);
+        }
+    }
+    add.then_some(Grow::Add)
 }
 /// Three robots nobody knows yet, on the floor of `r`.
 pub fn strangers(g: &Painter, r: Rect, floor: f32, height: f32, art: &Art, c: &Palette) {
