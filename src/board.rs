@@ -23,7 +23,7 @@ pub struct Card {
     pub(crate) modified: f64,
 }
 impl Card {
-    fn new(v: V) -> Result<Self> {
+    pub(crate) fn new(v: V) -> Result<Self> {
         ensure!(!field(&v, "id").is_empty(), "Missing task id");
         let lane = LANES
             .iter()

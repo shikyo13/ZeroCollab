@@ -93,11 +93,16 @@ pub(super) fn list(db: &Connection) -> Result<Vec<V>> {
     Ok(all)
 }
 
-/// Answers from one teammate to another. Nobody waits for the owner there, and
-/// they close as soon as they are handed in. Those of earlier versions stand in
-/// review until their project opens.
+/// Requests between teammates that were answered, the newest first. The board
+/// does not have them, so each comes with what there is to read on its card.
 pub(super) fn answered(db: &Connection) -> Result<Vec<V>> {
-    results(db, true)
+    let sql = "SELECT json_object('id',w.id,'kind','answered','by',w.owner,'asker',r.actor,'at',said.created,'text',said.body,
+            'card',json_object('id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'priority',w.priority,'updated',w.updated,'details',r.body))
+         FROM off_board o JOIN work w ON w.id=o.task JOIN messages m ON m.task=w.id JOIN records r ON r.id=m.record
+         JOIN history said ON said.id=(SELECT max(h.id) FROM history h WHERE h.task=w.id AND h.actor NOT IN ('user','room') AND h.kind IN ('submit',r.kind))
+         WHERE w.status='done' AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id)
+         ORDER BY said.id DESC";
+    read(db, sql, [])
 }
 
 /// Results without a decision. An answer from one teammate to another is told
@@ -136,7 +141,7 @@ fn results(db: &Connection, between_teammates: bool) -> Result<Vec<V>> {
         if between != between_teammates {
             continue;
         }
-        card["kind"] = json!(if between { "answered" } else { "review" });
+        card["kind"] = json!("review");
         let fields = card.as_object_mut().context("No card")?;
         fields.remove("submitted");
         fields.remove("between");
@@ -149,7 +154,7 @@ fn results(db: &Connection, between_teammates: bool) -> Result<Vec<V>> {
 /// review. Whoever asked has the answer with the request and with the card, and
 /// waits for its turn to end and not for the card.
 pub(super) fn close_answers(db: &Connection, only: Option<&str>) -> Result<()> {
-    for card in answered(db)? {
+    for card in results(db, true)? {
         let id = text(&card, "id");
         if only.is_some_and(|one| one != id) || files::load(db, id)?.is_some() {
             continue;

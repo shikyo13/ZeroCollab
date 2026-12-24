@@ -589,6 +589,20 @@ fn an_answered_request_closes_and_wakes_the_teammate_who_asked() -> Result<()> {
         assert!(goal.says(&card, words)? && goal.says(&main, words)?);
     }
     assert!(goal.calls_owner()?.is_empty());
+    // The owner finds them between teammates, the newest first.
+    let read = super::super::waiting::answered(&goal.room.data.db)?;
+    let read: Vec<_> = read
+        .iter()
+        .map(|w| ["asker", "by", "text"].map(|k| text(w, k)))
+        .collect();
+    let draft = "Changes requested: table two is wrong";
+    assert_eq!(
+        read,
+        [
+            ["codex", "opus", draft],
+            ["codex", "gemini", "The sum is 42"]
+        ]
+    );
     Ok(())
 }
 

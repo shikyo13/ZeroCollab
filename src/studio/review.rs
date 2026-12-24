@@ -50,7 +50,7 @@ pub enum Kind {
     Stopped,
     /// A result to decide.
     Review,
-    /// An answer to a teammate. Nobody waits for the owner here.
+    /// An answer to a teammate, which is only there to be read.
     Answered,
 }
 impl Kind {
@@ -274,11 +274,16 @@ impl Studio {
     }
     fn entries(&self, list: &str) -> Vec<Entry> {
         let read = |w: &V| {
-            let card = self.board.all.get(field(w, "id"))?;
+            let id = field(w, "id");
+            // What teammates ask each other is not on the board.
+            let title = match self.board.all.get(id) {
+                Some(card) => field(&card.data, "title"),
+                None => w["card"]["title"].as_str()?,
+            };
             Some(Entry {
-                id: card.id().into(),
+                id: id.into(),
                 kind: Kind::of(w),
-                title: field(&card.data, "title").into(),
+                title: title.into(),
                 who: field(w, "by").into(),
                 look: self.face_of(field(w, "by")),
                 age: age(w["at"].as_f64().unwrap_or_default()),
@@ -290,11 +295,14 @@ impl Studio {
         let id = &self.reviews.open;
         let entry = self.listed("waiting", id);
         let entry = entry.or_else(|| self.listed("answered", id))?;
-        let card = self.board.all.get(id)?.clone();
+        let card = match self.board.all.get(id) {
+            Some(card) => card.clone(),
+            None => Arc::new(Card::new(entry["card"].clone()).ok()?),
+        };
         let t = &card.data;
         let kind = Kind::of(entry);
         let who = field(entry, "by").to_owned();
-        let deciding = matches!(kind, Kind::Review | Kind::Answered);
+        let deciding = kind == Kind::Review;
         let result = t["evidence"].as_str().filter(|_| deciding);
         let proof = if !deciding || result.is_some() && !t["edit"].is_object() {
             Proof::Sound
@@ -331,7 +339,8 @@ impl Studio {
                 format!("{name} stopped. Let it go on, or write what to do differently.")
             }
             (Kind::Answered, _) => format!(
-                "{name} answered a teammate. Nobody waits for you, but you can still decide."
+                "{name} answered {}. Nobody waits for you.",
+                sentence(field(entry, "asker"))
             ),
             (_, Proof::Files(path)) => format!(
                 "{name} changed {path}. Look at the change, then approve it or send it back."
@@ -576,7 +585,12 @@ impl Studio {
         let foot = if area.height() < LOW { SHORT } else { TALL };
         let files = matches!(s.proof, Proof::Files(_));
         let field = if files { 0. } else { foot.field + foot.between };
-        let below = foot.above + field + foot.key + foot.below;
+        let deciding = s.kind != Kind::Answered;
+        let below = if deciding {
+            foot.above + field + foot.key + foot.below
+        } else {
+            foot.below
+        };
         let art = self.art();
         let under = ui.painter().add(Shape::Noop);
         let column = match p.look.style {
@@ -627,6 +641,9 @@ impl Studio {
         };
         ui.painter().set(under, Shape::Vec(parts));
         let choice = self.card_keys(ui, keys, s, p);
+        if !deciding {
+            return choice;
+        }
         let place = r.shrink2(vec2(20., 0.)).with_min_y(edge + foot.above);
         self.deciding_keys(ui, place, &foot, s, p).or(choice)
     }
@@ -640,11 +657,13 @@ impl Studio {
         if !p.comic() {
             keys.spacing_mut().button_padding.y = 5.;
         }
-        if keys.button("On the board").clicked() {
-            choice = Some(Choice::Board);
-        }
-        if r.width() < ALL {
-            return choice;
+        if s.kind != Kind::Answered {
+            if keys.button("On the board").clicked() {
+                choice = Some(Choice::Board);
+            }
+            if r.width() < ALL {
+                return choice;
+            }
         }
         if s.card.owner() == "team" {
             if keys.button("View run").clicked() {
@@ -678,7 +697,7 @@ impl Studio {
             let look = press(at, "Look at the change", Sign::Go, true);
             return look.clicked().then_some(Choice::Files);
         }
-        let deciding = matches!(s.kind, Kind::Review | Kind::Answered);
+        let deciding = s.kind == Kind::Review;
         let y = r.top() + foot.field + foot.between;
         let mut choice = None;
         if deciding {

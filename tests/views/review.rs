@@ -33,6 +33,7 @@ fn result(title: &'static str, who: &'static str, text: &str) -> Waits {
     }
 }
 const SECOND_OPINION: &str = "Delivered by @opus\n\n## What changed\n- The index is read **once** on a cold start instead of twice.\n- `src/index/read.rs` keeps the records and their keys together.\n\n### Measured\nForty paired runs on the same machine: 412 ms before, 268 ms after. The slowest run took 291 ms.\n\n```\ncargo test --release index::cold\ntest result: ok. 212 passed\n```\n\n| Run | Before | After |\n| --- | --- | --- |\n| Cold | 412 ms | 268 ms |\n| Warm | 96 ms | 95 ms |\n\nThe cache limit did not change.\n\nReviewed by @gemini\n\nI repeated twenty of the runs and read the change. The numbers hold and no reader sees half an index. One name could be clearer: `keys` holds record keys, not file keys. That is a matter of taste.";
+const ASKED: &str = "Please check the sum of table two before it is printed.";
 const LAST_WORDS: &str = "These are the last words of the long report.";
 fn long_text() -> String {
     let part = "The team compared both layouts on the same forty studies. The compact one reads fewer records, but it moves the notes to a second file. That file is read only when somebody opens a note, which happened in three of forty studies.\n\n- Reading a study: 268 ms instead of 412 ms\n- Opening a note: 90 ms more than before\n";
@@ -91,6 +92,12 @@ fn project(cards: &[Waits]) -> Studio {
     for (i, w) in cards.iter().enumerate() {
         let id = format!("card-{i}");
         let at = now - 300. * (i as f64 + 1.);
+        if w.kind == "answered" {
+            // The board does not have it, so its entry brings all there is.
+            answered.push(json!({"id":id,"kind":w.kind,"by":w.who,"asker":"opus","at":at,"text":w.result,
+                "card":{"id":id,"title":w.title,"owner":w.who,"status":"done","priority":3,"updated":at,"details":ASKED}}));
+            continue;
+        }
         let asked = matches!(w.kind, "question" | "stopped");
         tasks.push(json!({"id":id,"title":w.title,"owner":w.who,"priority":i%5+1,"updated":at,
             "status":if asked{"blocked"}else{"review"},
@@ -103,11 +110,7 @@ fn project(cards: &[Waits]) -> Studio {
                 {"id":1,"by":"user","kind":"create","text":w.title,"time":at-1800.}]}));
         let text = (!w.text.is_empty()).then_some(&w.text);
         let entry = json!({"id":id,"kind":w.kind,"by":w.who,"at":at,"text":text});
-        if w.kind == "answered" {
-            answered.push(entry);
-        } else {
-            waiting.push(entry);
-        }
+        waiting.push(entry);
     }
     app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":90,"tasks":tasks}}));
     app.runtime["waiting"] = json!(waiting);
@@ -182,6 +185,25 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
         let locked = h.query_by_label_contains("cannot be approved").is_some();
         assert_eq!(locked, state == "failed-check", "{state}");
     }
+
+    // What teammates asked each other can be read, and nothing is to decide.
+    let between = cards.last().unwrap();
+    if narrow {
+        h.get_by_label("All waiting").click();
+        h.run_steps(4);
+    }
+    let fold = "Between teammates: 1";
+    h.get_by_label(fold).scroll_to_me();
+    h.run_steps(20);
+    h.get_by_label(fold).click();
+    h.run_steps(8);
+    h.get_by_label(between.title).scroll_to_me();
+    h.run_steps(20);
+    pick(&mut h, between.title, narrow);
+    shot(&mut h, &format!("{name}-7-between"));
+    in_view(&h, "Copy text");
+    assert!(h.query_by_label("Approve").is_none() && h.query_by_label("On the board").is_none());
+    assert!(h.query_by_label_contains(ASKED).is_some());
 }
 /// None, one and thirty cards, and a text far longer than the window.
 fn every_amount(name: &str, look: Appearance, size: Vec2) {
