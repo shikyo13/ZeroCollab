@@ -259,3 +259,49 @@ fn the_panel_keeps_the_height_it_was_given() {
     near(panel(&mut h, "Long card"), long.height() - 90.);
     near(panel(&mut h, "Short card"), long.height() - 90.);
 }
+
+/// The words can be marked with the pointer and copied.
+#[test]
+fn the_words_can_be_copied() {
+    for look in [
+        look(Style::Comic, false, false),
+        look(Style::Console, false, false),
+    ] {
+        let mut h = ready(cards(look), false, USUAL);
+        h.state_mut().detach();
+        h.run_steps(8);
+        open(&mut h, "Middle card");
+        let (words, _) = text(&h, "Middle card", "copy");
+        let from = words.left_top() + vec2(1., 2.);
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.hover_at(from);
+        h.event(button(from, true));
+        h.run_steps(1);
+        let to = from + vec2(140., 130.);
+        h.hover_at(to);
+        h.run_steps(2);
+        h.event(button(to, false));
+        h.run_steps(1);
+        h.event(Event::Copy);
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+        let copied = copied.expect("nothing was copied");
+        assert!(
+            copied.contains("What it has to do\nThe reader"),
+            "{copied:?}"
+        );
+    }
+}

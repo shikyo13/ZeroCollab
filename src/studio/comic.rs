@@ -365,13 +365,16 @@ pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Pal
     g.galley(r.min + pad, words, p.ink);
     r
 }
-/// The words of a caption, set in a box up to `width` wide.
+/// The words of a caption, set in a box up to `width` wide: a tag ends there,
+/// any other caption goes on in the next line.
 fn caption_words(g: &Painter, text: &str, width: f32, tag: bool, p: &Palette) -> Arc<egui::Galley> {
-    let pad = CAPTION_PAD + Vec2::splat(LINE_INK);
+    let width = (width - (CAPTION_PAD.x + LINE_INK) * 2.).max(1.);
     g.layout_job(if tag {
-        lettered(text, 18., p.ink, 0.06)
+        let mut job = lettered(text, 18., p.ink, 0.06);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        job
     } else {
-        LayoutJob::simple(text.into(), hand(15.5), p.ink, (width - pad.x * 2.).max(1.))
+        LayoutJob::simple(text.into(), hand(15.5), p.ink, width)
     })
 }
 /// Height of such a caption.
