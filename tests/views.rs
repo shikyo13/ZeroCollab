@@ -973,8 +973,9 @@ fn kept_teams() -> serde_json::Value {
     json!([
         {"id":"claude","name":"Claude team","lead":"opus","backup":"claude-voice",
             "agents":{"claude-review":claude("max","Reviews what is finished."),"claude-screen":claude("max","Draws the pages."),
-                "claude-voice":claude("max","Builds the room."),"opus":claude("max","Leads the team.")},
-            "looks":{"claude-review":[2,1],"claude-screen":[1,7],"claude-voice":[2,8],"opus":[0,2]}},
+                "claude-voice":claude("max","Builds the room."),"opus":claude("max","Leads the team."),
+                "neon":{"engine":"gemini","role":"Draws the pictures.","paused":true}},
+            "looks":{"neon":[1,3],"claude-review":[2,1],"claude-screen":[1,7],"claude-voice":[2,8],"opus":[0,2]}},
         {"id":"small","name":"Three providers, one of each, for small and quick questions","lead":"","backup":"",
             "agents":{"codex":{"engine":"codex","effort":"high"},"gemini":{"engine":"gemini"},"opus":{"engine":"opus"}},"looks":{}},
     ])
@@ -1000,7 +1001,8 @@ fn presets(name: &str, look: Appearance, size: eframe::egui::Vec2) {
     shot(&mut h, "team");
     h.get_by_label("Team presets").click_accesskit();
     shot(&mut h, "list");
-    h.get_by_label("4 teammates. Opus leads, Claude-voice is backup.");
+    let kept = "5 teammates. Opus leads, Claude-voice is backup. Neon is stopped.";
+    h.get_by_label(kept);
     h.get_by_label("Rename: Claude team").click_accesskit();
     shot(&mut h, "rename");
     h.get_by_label("Cancel").click_accesskit();
@@ -1036,6 +1038,7 @@ fn presets(name: &str, look: Appearance, size: eframe::egui::Vec2) {
     shot(&mut h, "use");
     for said in [
         "Joins the team",
+        "Gemini, default model, default effort, stopped",
         "Claude, claude-opus-5-6, max effort, another role, another look",
         "3 open cards lose their owner",
         "Opus takes over the goal",
@@ -1061,7 +1064,7 @@ fn presets(name: &str, look: Appearance, size: eframe::egui::Vec2) {
     h.run_steps(4);
     h.get_by_label("Claude team").click();
     shot(&mut h, "project");
-    h.get_by_label("4 teammates. Opus leads, Claude-voice is backup.");
+    h.get_by_label(kept);
 
     // An empty team has a key for the presets only when there are some.
     let mut app = fresh(look);

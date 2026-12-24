@@ -40,7 +40,7 @@ fn claude_team(room: &mut Room) -> Result<()> {
     }
     let mut c = config(&room.data.db)?;
     c["agents"]["opus"]["skills"] = json!([{"name":"approved-here"}]);
-    c["agents"]["opus"]["paused"] = json!(true);
+    c["agents"]["local"]["paused"] = json!(true);
     save(&room.data.db, &c)
 }
 fn keep(room: &mut Room, name: &str) -> Result<V> {
@@ -105,6 +105,7 @@ fn a_new_project_gets_the_whole_team_of_a_preset() -> Result<()> {
         c["agents"]["opus"],
         json!({"engine":"opus","model":"claude-opus-5-6","effort":"max","role":"Plans and merges","port":null,"paused":false})
     );
+    assert_eq!(c["agents"]["local"]["paused"], true);
     assert_eq!(
         json!([c["lead"], c["backup"]]),
         json!(["opus", "claude-voice"])
@@ -230,7 +231,7 @@ fn a_running_project_takes_a_preset_over_in_one_step() -> Result<()> {
     open(&mut room, "Mixed")?;
     // Without anyone on the team it is simply filled.
     take(&mut room, &kept)?;
-    assert_eq!(setups(&config(&room.data.db)?), kept["agents"]);
+    assert_eq!(setups(&config(&room.data.db)?), setups(&kept));
 
     seat_everyone(&room)?;
     let mut c = config(&room.data.db)?;
@@ -248,7 +249,7 @@ fn a_running_project_takes_a_preset_over_in_one_step() -> Result<()> {
     )?;
     take(&mut room, &kept)?;
     let c = config(&room.data.db)?;
-    assert_eq!(setups(&c), kept["agents"]);
+    assert_eq!(setups(&c), setups(&kept));
     assert_eq!(
         json!([c["lead"], c["backup"], c["looks"]]),
         json!(["opus", "claude-voice", looks()])
@@ -290,6 +291,42 @@ fn a_running_project_takes_a_preset_over_in_one_step() -> Result<()> {
         told,
         "The team is now Claude team. Added @claude-voice. Changed @local, @opus."
     );
+    Ok(())
+}
+
+/// A team that rests two of its members, for example because their provider is
+/// out of usage, rests them in the next project as well.
+#[test]
+fn whoever_is_stopped_joins_stopped() -> Result<()> {
+    let (_dir, mut room) = home();
+    let stop = |room: &mut Room, who: &str| {
+        send(
+            room,
+            json!({"action":"control","op":"stop","agent":who,"body":{}}),
+        )
+    };
+    let paused = |room: &Room| -> Result<V> {
+        let team = &config(&room.data.db)?["agents"];
+        Ok(json!(
+            ["codex", "gemini", "opus"].map(|who| &team[who]["paused"])
+        ))
+    };
+    stop(&mut room, "codex")?;
+    stop(&mut room, "gemini")?;
+    let kept = keep(&mut room, "Claude team")?;
+    create(&mut room, "Second study", &kept)?;
+    open(&mut room, "Second study")?;
+    assert_eq!(paused(&room)?, json!([true, true, false]));
+
+    // Whoever is on the team already stays as they are.
+    control(&mut room, "project_add", json!({"name":"Mixed"}))?;
+    open(&mut room, "Mixed")?;
+    for who in ["codex", "opus"] {
+        control(&mut room, "add_member", json!({"name":who,"engine":who}))?;
+    }
+    stop(&mut room, "opus")?;
+    take(&mut room, &kept)?;
+    assert_eq!(paused(&room)?, json!([false, true, true]));
     Ok(())
 }
 

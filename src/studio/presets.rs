@@ -17,9 +17,9 @@ pub(super) const NAME: &str = "Team presets";
 pub(super) const OFFER: &str = "Use a preset";
 const WIDTH: f32 = 560.;
 const FACE: f32 = 38.;
-const LEFT_OUT: &str = "Models, effort, roles, looks, lead and backup are saved. Approved skills and the CLI environment account are not.";
+const LEFT_OUT: &str = "Models, effort, roles, looks, lead, backup and who is stopped are saved. Approved skills and the CLI environment account are not.";
 /// What the confirmation says about those who are on both teams.
-const KEEPS: &str = "Whoever stays keeps their approved skills and account. Work they already have goes on with the model it started with.";
+const KEEPS: &str = "Whoever stays keeps their approved skills and account, and is stopped or active as before. Work they already have goes on with the model it started with.";
 
 /// What the dialog shows. Everything after the list is about one preset.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -70,6 +70,10 @@ impl Presets {
     #[cfg(test)]
     pub fn shown(&self) -> bool {
         self.open
+    }
+    #[cfg(test)]
+    pub fn answered(&self) -> bool {
+        self.asked.is_some() && self.known()
     }
     /// The room has done `op`.
     pub fn saved(&mut self, op: &str) {
@@ -129,13 +133,22 @@ fn changes(old: &V, new: &V, another_look: bool) -> Option<String> {
     }
     (!said.is_empty()).then(|| said.join(", "))
 }
-/// How many a preset has and who leads them.
+/// How many a preset has, who leads them and who is stopped.
 fn summary(preset: &V) -> String {
     let count = match preset["agents"].as_object().map_or(0, |all| all.len()) {
         1 => "1 teammate".into(),
         n => format!("{n} teammates"),
     };
-    format!("{count}. {}", led(preset))
+    let stopped: Vec<_> = team(&preset["agents"])
+        .filter(|(_, member)| member["paused"] == true)
+        .map(|(who, _)| who)
+        .collect();
+    let stopped = match stopped.len() {
+        0 => String::new(),
+        1 => format!(" {} is stopped.", names(&stopped)),
+        _ => format!(" {} are stopped.", names(&stopped)),
+    };
+    format!("{count}. {}{stopped}", led(preset))
 }
 fn led(preset: &V) -> String {
     let lead = match field(preset, "lead") {
@@ -419,8 +432,11 @@ impl Studio {
             Step::Change => {
                 ui.label("It then has the team of this project as it is now:");
                 let looks = self.shown_looks();
-                let now = json!({"agents":self.runtime["agents"],"looks":looks});
+                let roles = &self.runtime["responders"]["configured"];
+                let now = json!({"agents":self.runtime["agents"],"looks":looks,
+                    "lead":roles["lead"],"backup":roles["backup"]});
                 self.faces(ui, p, &now);
+                ui.colored_label(p.quiet, summary(&now));
                 ui.label("Projects that were made from it stay as they are.");
                 (
                     "Save over it",
@@ -494,7 +510,12 @@ impl Studio {
         let (mut joins, mut differ, mut same) = (Vec::new(), Vec::new(), Vec::new());
         for (who, new) in team(&preset["agents"]) {
             let Some(old) = now.get(who) else {
-                joins.push((who, setup_words(new)));
+                let stopped = if new["paused"] == true {
+                    ", stopped"
+                } else {
+                    ""
+                };
+                joins.push((who, setup_words(new) + stopped));
                 continue;
             };
             let another_look = self.crew.look_in(&preset["looks"], who) != self.crew.look(who);
@@ -530,11 +551,11 @@ impl Studio {
         }
     }
     fn preset_leavers(&self, ui: &mut Ui, p: Paint, state: &Presets, preset: &V) {
-        // The team as it will be, where only those who stay can be stopped.
+        // The team as it will be. Whoever stays is stopped or active as before.
         let next: serde_json::Map<_, _> = team(&preset["agents"])
-            .map(|(who, _)| {
-                let stopped = self.runtime["agents"][who]["paused"] == true;
-                (who.to_owned(), json!({"paused":stopped}))
+            .map(|(who, new)| {
+                let one = self.runtime["agents"].get(who).unwrap_or(new);
+                (who.to_owned(), json!({"paused":one["paused"] == true}))
             })
             .collect();
         let next = V::Object(next);
@@ -596,6 +617,11 @@ mod tests {
         );
         let alone = json!({"agents":{"opus":{}},"lead":"","backup":""});
         assert_eq!(summary(&alone), "1 teammate. The lead is automatic.");
+        let mut resting = kept;
+        resting["agents"]["claude-voice"]["paused"] = json!(true);
+        assert!(summary(&resting).ends_with("is backup. Claude-voice is stopped."));
+        resting["agents"]["opus"]["paused"] = json!(true);
+        assert!(summary(&resting).ends_with("Claude-voice and Opus are stopped."));
         assert_eq!(names(&["opus", "codex", "neu"]), "Opus, Codex and Neu");
         assert_eq!(names(&["opus"]), "Opus");
     }

@@ -14,7 +14,8 @@ pub(crate) const USE: &str = "preset_use";
 pub(crate) const KEPT: [&str; 5] = ["engine", "model", "effort", "role", "port"];
 
 /// How a teammate is set up, as a preset keeps it. What was not chosen is left
-/// out, so two setups are equal when they work the same.
+/// out, so two setups are equal when they work the same. Whether someone is
+/// stopped is kept beside it, because it only counts for those who join.
 pub(crate) fn setup(member: &V) -> V {
     KEPT.iter()
         .map(|key| (*key, &member[*key]))
@@ -49,6 +50,9 @@ fn capture(c: &V, looks: &V) -> Result<V> {
     let mut kept = json!({"agents":{},"lead":c["lead"],"backup":c["backup"],"looks":{}});
     for (who, member) in team {
         kept["agents"][who] = setup(member);
+        if member["paused"] == true {
+            kept["agents"][who]["paused"] = json!(true);
+        }
         let shown = [looks, &c["looks"]]
             .into_iter()
             .find_map(|all| all.get(who));
@@ -60,13 +64,17 @@ fn capture(c: &V, looks: &V) -> Result<V> {
 }
 
 /// Sets everyone up as the preset has them. Someone who was on the team before
-/// keeps what a preset leaves out, and stays stopped if they were.
+/// keeps what a preset leaves out, and stays stopped or active as they were.
 pub(super) fn seat(c: &mut V, preset: &V) -> Result<()> {
     for (who, setup) in preset["agents"].as_object().context("Missing team")? {
         providers::profile_model(setup).with_context(|| format!("@{who} cannot be set up"))?;
         let engine = text(setup, "engine");
         let known = c["agents"].get(who).filter(|m| m.is_object()).cloned();
-        let mut member = known.unwrap_or_else(|| profile(engine));
+        let mut member = known.unwrap_or_else(|| {
+            let mut new = profile(engine);
+            new["paused"] = json!(setup["paused"] == true);
+            new
+        });
         if member["engine"] != engine {
             // The account belongs to the provider it was chosen for.
             member["env_account"] = json!(false);
@@ -100,7 +108,7 @@ pub(super) fn apply(db: &Connection, c: &mut V, preset: &V, leaving: &[Leaver]) 
     for (who, new) in preset["agents"].as_object().context("Missing team")? {
         match c["agents"].get(who) {
             None => joined.push(format!("@{who}")),
-            Some(old) if setup(old) != *new => {
+            Some(old) if setup(old) != setup(new) => {
                 scheduler::pin_existing(db, c, who)?;
                 changed.push(format!("@{who}"));
             }
