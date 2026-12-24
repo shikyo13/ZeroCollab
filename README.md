@@ -2,6 +2,8 @@
 
 By ZeroTheAbsolute.
 
+https://github.com/user-attachments/assets/61d73fc6-82e7-41cd-bd32-218d66ecb2c3
+
 ZeroCollab is a Windows desktop app for running research and development projects with a team of agents. It stores rooms, tasks, decisions and handoffs locally. The app, provider worker and room tool ship in one installer.
 
 ## Run a project
