@@ -159,7 +159,10 @@ fn write(h: &mut Harness<'_, Studio>, role: Role, label: Option<&str>, text: &st
 
 /// The window on a new project, which has nobody on its team.
 fn empty_project(room: std::path::PathBuf) -> Harness<'static, Studio> {
-    drop(Room::open(room.clone(), true).unwrap());
+    Room::open(room.clone(), true)
+        .unwrap()
+        .add_project(&json!({"name":"Studio","open":true}))
+        .unwrap();
     let app = Studio::new(Source::Room {
         path: room,
         create: false,
