@@ -1176,6 +1176,7 @@ impl Studio {
                             design::end_at_edge(ui);
                             ScrollArea::vertical()
                                 .id_salt(("lane", i))
+                                .min_scrolled_height(0.)
                                 .max_height((zone.bottom() - ui.cursor().top() - f32::from(inside.bottom)).max(1.))
                                 .auto_shrink([false, false])
                                 .show_viewport(ui, |ui, view| {
