@@ -147,3 +147,16 @@ fn the_name_covers_no_words() {
         }
     }
 }
+/// The key opens the form for a teammate, also in a row of its own.
+#[test]
+fn a_full_row_still_takes_a_teammate() {
+    for (style, light) in [(Style::Comic, false), (Style::Console, true)] {
+        let mut h = page(look(style, light, false), LARGE, 4);
+        let last = h.get_by_label("Customize opus").rect();
+        let key = h.get_by_label("Add teammate");
+        assert!(key.rect().top() > last.top());
+        key.click();
+        h.run_steps(4);
+        h.get_by_label("Handle");
+    }
+}
