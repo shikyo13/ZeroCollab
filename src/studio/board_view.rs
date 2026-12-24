@@ -1312,26 +1312,33 @@ impl Studio {
     /// once the room confirms it. Goal moves reach the whole goal tree, so
     /// they are changed back from the goal bar instead.
     pub(super) fn move_card(&mut self, c: &Card, lane: usize) {
+        let ready = self.available();
         if lane == DELETE_CARD {
             self.control("delete_card", "", json!({"task_id":c.id()}));
         } else {
             self.control("move_card", "", json!({"task_id":c.id(),"status":LANES[lane]}));
         }
+        // The change that is still on its way says nothing about this one.
+        if !ready {
+            return;
+        }
         let title = field(&c.data, "title");
+        let done = if lane == DELETE_CARD {
+            format!("Deleted “{title}”")
+        } else {
+            format!("Moved “{title}” to {}", TITLES[lane])
+        };
+        let cheer = match lane {
+            4 if approves_on_move(c, lane) => "Approved!",
+            4 => "Done!",
+            _ => "",
+        };
+        self.confirm.next = Some((done.clone(), cheer));
         self.motion.undo = (lane == DELETE_CARD || self.runtime["goal"]["id"] != c.id()).then(|| {
             super::board_motion::MoveUndo {
                 task: c.id().to_owned(),
-                done: if lane == DELETE_CARD {
-                    format!("Deleted “{title}”")
-                } else {
-                    format!("Moved “{title}” to {}", TITLES[lane])
-                },
+                done,
                 words: String::new(),
-                cheer: match lane {
-                    4 if approves_on_move(c, lane) => "Approved!",
-                    4 => "Done!",
-                    _ => "",
-                },
                 confirmed: false,
                 shown: None,
             }
@@ -1363,7 +1370,7 @@ impl Studio {
         }
         let text = u.done.clone();
         let mut undo = false;
-        let shown = egui::Area::new(egui::Id::new("board-undo"))
+        let shown = egui::Area::new(egui::Id::new(super::board_motion::UNDO))
             .order(egui::Order::Foreground)
             .pivot(side)
             .fixed_pos(at)

@@ -167,7 +167,7 @@ impl Studio {
                 if ui.button("Import SKILL.md").clicked()&& let Some(path)=super::resources::choose(){
                     match crate::skills::read(&path){
                         Ok(s)=>self.desk.skill_source=s,
-                        Err(e)=>{self.desk.skill_source.clear();self.receipt=e.to_string();}
+                        Err(e)=>{self.desk.skill_source.clear();self.error=e.to_string();}
                     }
                 }
             });

@@ -26,11 +26,18 @@ impl Cheer {
         }
         let now = ctx.input(|i| i.time);
         let since = (now - *self.since.get_or_insert(now)) as f32;
-        if !motion::on(ctx) || !motion::runs(ctx, since, LASTS) {
+        if since >= LASTS {
             self.word = "";
             return;
         }
-        let done = since / LASTS;
+        // Without movement it stands there whole for as long.
+        let (since, done) = if motion::on(ctx) {
+            ctx.request_repaint();
+            (since, since / LASTS)
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(LASTS - since));
+            (LASTS, OUT)
+        };
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cheer"));
         let g = ctx.layer_painter(layer);
         let screen = ctx.content_rect();
