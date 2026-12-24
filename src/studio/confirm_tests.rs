@@ -1,10 +1,10 @@
 //! What a result shows: nothing where the page has it, a confirmation that
 //! goes by itself where it does not, and an error until it is closed.
 use super::{
-    interaction_tests::{click_at, find_bounds_by_label, press, step},
+    interaction_tests::{click_at, drawn, find_bounds_by_label, press, step},
     *,
 };
-use egui::{Event, FullOutput, Pos2, Shape, accesskit::Live as Voice, pos2};
+use egui::{Event, FullOutput, Pos2, accesskit::Live as Voice, pos2};
 
 /// A window over a sample project, and what it drew last.
 struct Window {
@@ -59,16 +59,8 @@ impl Window {
         self.app.accept(news);
         self.pass(0.1);
     }
-    /// Where `words` are drawn, whatever a screen reader knows of them.
     fn drawn(&self, words: &str) -> Option<egui::Rect> {
-        fn find(shape: &Shape, words: &str) -> Option<egui::Rect> {
-            match shape {
-                Shape::Vec(all) => all.iter().find_map(|s| find(s, words)),
-                Shape::Text(t) if t.galley.text().contains(words) => Some(t.visual_bounding_rect()),
-                _ => None,
-            }
-        }
-        self.out.shapes.iter().find_map(|s| find(&s.shape, words))
+        drawn(&self.out, words)
     }
     /// What a screen reader is told without being asked.
     fn spoken(&self, how: Voice) -> Vec<&str> {
@@ -99,6 +91,34 @@ fn an_approval_shows_its_burst_and_nothing_else() {
         assert!(w.drawn("APPROVED").is_none(), "{code} {moving}: it stays");
         w.pass(5.);
         assert!(w.spoken(Voice::Polite).is_empty(), "{code} {moving}");
+    }
+}
+
+/// With the last card gone, the page says so only after the word for it left.
+#[test]
+fn the_last_approval_has_the_page_to_itself() {
+    for (code, moving) in (0..8).flat_map(|code| [(code, true), (code, false)]) {
+        let mut w = Window::open(code, moving);
+        w.app.runtime["waiting"] = json!([{"id":"t","kind":"review","by":"opus","at":1.}]);
+        w.app.open_review("t");
+        w.pass(1.);
+        let clear = |w: &Window| w.drawn("All clear!").or(w.drawn("ALL CLEAR")).is_some();
+        assert!(!clear(&w), "{code} {moving}: a card waits");
+
+        // The room may take the card off the list before it says that it did.
+        w.app.confirm.next = Some(("Approved".into(), "Approved!"));
+        w.app.runtime["waiting"] = json!([]);
+        w.pass(0.1);
+        assert!(!clear(&w), "{code} {moving}: too early");
+        w.hear(json!({"type":"control_saved","op":"decide"}));
+        let mut cheered = false;
+        for _ in 0..25 {
+            w.pass(0.1);
+            let cheers = w.drawn("APPROVED").is_some();
+            assert!(!(cheers && clear(&w)), "{code} {moving}: both at once");
+            cheered |= cheers;
+        }
+        assert!(cheered && clear(&w), "{code} {moving}: one is missing");
     }
 }
 

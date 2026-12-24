@@ -1,9 +1,11 @@
 //! The way through the cards that wait, in a window over a real room.
 use super::{
-    super::interaction_tests::{find_bounds_by_label, open_room, press, step, temporary, until},
+    super::interaction_tests::{
+        drawn, find_bounds_by_label, open_room, press, step, temporary, until,
+    },
     *,
 };
-use egui::Event;
+use egui::{Event, Key, Modifiers};
 
 /// A window on its page of waiting cards.
 struct Window {
@@ -38,6 +40,32 @@ impl Window {
         let typed = vec![Event::Text(words.into())];
         step(&self.ctx, &mut self.app, typed, self.time);
     }
+    fn draws(&mut self, words: &str) -> bool {
+        self.time += 0.02;
+        let out = step(&self.ctx, &mut self.app, vec![], self.time);
+        drawn(&out, words).is_some()
+    }
+    /// Empties the field that has the cursor.
+    fn empty(&mut self) {
+        for (key, modifiers) in [
+            (Key::A, Modifiers::COMMAND),
+            (Key::Backspace, Modifiers::NONE),
+        ] {
+            let pressed = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            self.time += 0.02;
+            step(&self.ctx, &mut self.app, vec![pressed], self.time);
+        }
+    }
+    /// The card of the question that the room started with.
+    fn asked(&self) -> String {
+        field(&self.app.runtime["waiting"][0], "id").to_owned()
+    }
     /// A finished card of the owner's making, on which nothing was handed in.
     fn finished(&mut self, title: &str) -> String {
         let known: Vec<_> = self.app.board.all.keys().cloned().collect();
@@ -66,9 +94,11 @@ fn decides(style: Style, moving: bool) {
 
     // Nothing is sent until there are words, and the field is ready for them.
     w.press("Request changes");
-    assert!(w.app.reviews.lacks && w.app.available());
+    assert!(w.app.reviews.lacks == 1 && w.app.available());
+    w.press("Request changes");
+    assert_eq!(w.app.reviews.lacks, 2);
     w.write("Keep the checksums");
-    assert!(!w.app.reviews.lacks);
+    assert_eq!(w.app.reviews.lacks, 0);
     w.press("Request changes");
     w.until("card sent back", |app| !app.waits(&first));
     assert_eq!(w.app.reviews.open, last);
@@ -105,14 +135,11 @@ fn a_question_is_answered_where_it_is_read() {
     crate::workspace::room::tests::with_question(path.clone(), title, question).unwrap();
     let mut w = Window::open(path, false, Style::Comic, true);
     w.app.open_reviews();
-    let id = w.app.runtime["waiting"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = w.asked();
     assert!(w.shows("Send answer") && w.shows(question));
 
     w.press("Send answer");
-    assert!(w.app.reviews.lacks && w.app.waits(&id));
+    assert!(w.app.reviews.lacks > 0 && w.app.waits(&id));
     w.write("The second one");
     w.press("Send answer");
     w.until("answer", |app| !app.waits(&id));
@@ -120,6 +147,81 @@ fn a_question_is_answered_where_it_is_read() {
     assert_eq!(card["job"]["state"], "queued");
     assert_eq!(card["owner"], "helper");
     assert_eq!(w.words(&id), None);
+}
+
+/// The words of an answer that was taken back can be cleared, and then nothing
+/// holds the project any more.
+#[test]
+fn an_answer_taken_back_leaves_its_words_in_sight() {
+    let dir = temporary();
+    let path = dir.path().join("Studio");
+    let question = "Which of the two should I keep?";
+    crate::workspace::room::tests::with_question(path.clone(), "Choose a layout", question)
+        .unwrap();
+    let mut w = Window::open(path, false, Style::Comic, true);
+    let here = w.app.board.project.clone();
+    w.app.change_project(
+        "project_add",
+        json!({"name":"Garden","open":true}),
+        projects::Entry::Home,
+    );
+    w.until("second project", |app| app.board.project != here);
+    let garden = w.app.board.project.clone();
+    w.app.open_project(&here, projects::Entry::Home);
+    w.until("first project", |app| {
+        app.board.project == here && !projects::waiting(&app.runtime).is_empty()
+    });
+
+    let id = w.asked();
+    w.app.open_review(&id);
+    w.press("Send answer");
+    w.write("The second one");
+    w.press("Send answer");
+    w.until("answer", |app| !app.waits(&id));
+    w.press("Undo");
+    w.until("question", |app| app.waits(&id));
+    assert!(w.shows(question) && w.shows("Send answer"));
+    assert_eq!(w.app.reviews.open, id);
+    assert_eq!(w.words(&id), Some("The second one"));
+    w.app.open_project(&garden, projects::Entry::Home);
+    assert!(w.app.error.contains("holds something") && w.app.available());
+    w.app.error.clear();
+
+    w.press("Your answer");
+    w.empty();
+    assert!(w.words(&id).is_none() && !w.app.drafts());
+    w.app.open_project(&garden, projects::Entry::Home);
+    w.until("the other project", |app| app.board.project == garden);
+    assert!(w.app.error.is_empty(), "{}", w.app.error);
+}
+
+/// The board marks what waits for the owner, in whichever column it stands.
+#[test]
+fn the_board_marks_the_cards_that_wait() {
+    for (style, sticker) in [(Style::Comic, "Needs you!"), (Style::Console, "Needs you")] {
+        let dir = temporary();
+        let path = dir.path().join("Studio");
+        crate::workspace::room::tests::with_question(path.clone(), "Choose a layout", "Which one?")
+            .unwrap();
+        let mut w = Window::open(path, false, style, false);
+        let id = w.asked();
+        assert_eq!(w.app.board.all[&id].data["status"], "blocked");
+        w.app.page = Page::Board;
+        assert!(w.draws(sticker), "{style:?}: a question");
+        w.app
+            .control("answer", "", json!({"task_id":id,"text":"The second one"}));
+        w.until("answer", |app| !app.waits(&id));
+        assert!(!w.draws(sticker), "{style:?}: nothing waits");
+
+        // Nobody was named to check it, and it still waits for the owner.
+        let done = w.finished("Preserve the raw logs");
+        assert!(w.app.board.all[&done].data["reviewer"].is_null());
+        w.app.page = Page::Board;
+        assert!(w.draws(sticker), "{style:?}: a finished card");
+        // An answer for a teammate stands in the same column.
+        w.app.runtime["waiting"] = json!([]);
+        assert!(!w.draws(sticker), "{style:?}: only what is listed");
+    }
 }
 
 /// A message can be read from the queue, and is put away there or here.

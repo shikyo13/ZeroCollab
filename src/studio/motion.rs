@@ -1,7 +1,8 @@
 //! Small movements shared by both looks: something that just changed, just
 //! arrived or just appeared, and the springs that show it. Nothing moves
 //! while the style's animation time is zero, which is how motion is off.
-use eframe::egui::{Context, Id, Painter, Pos2, emath::TSTransform, layers::ShapeIdx};
+use eframe::egui::{Context, Id, Painter, Pos2, emath::TSTransform, layers::ShapeIdx, vec2};
+use std::f32::consts::TAU;
 
 /// Seconds a spring takes to settle.
 pub const SETTLE: f32 = 0.5;
@@ -63,6 +64,15 @@ pub fn appeared(ctx: &Context, id: Id) -> f32 {
         f32::INFINITY
     }
 }
+/// Seconds since a part of a page joined it, or none for one that was there
+/// from the start. It is `shown` as soon as nothing holds it back.
+pub fn late(ctx: &Context, id: Id, shown: bool) -> Option<f32> {
+    /// Drawn this much later than the page, it came by itself.
+    const LATER: f32 = 0.1;
+    let page = appeared(ctx, id.with("page"));
+    let since = shown.then(|| appeared(ctx, id))?;
+    (since + LATER < page).then_some(since)
+}
 
 /// Grows from 0 to 1, a little past it, and back.
 pub fn settle(since: f32) -> f32 {
@@ -94,7 +104,7 @@ pub fn lower(g: &Painter, from: ShapeIdx, by: f32) {
         let list = l.entry(g.layer_id());
         for i in from.0..list.next_idx().0 {
             list.mutate_shape(ShapeIdx(i), |s| {
-                s.shape.translate(eframe::egui::vec2(0., by));
+                s.shape.translate(vec2(0., by));
             });
         }
     });
@@ -105,7 +115,8 @@ pub fn scaled(pivot: Pos2, scale: f32) -> TSTransform {
         * TSTransform::from_scaling(scale)
         * TSTransform::from_translation(-pivot.to_vec2())
 }
-/// Lets everything drawn since `from` pop out of `pivot`.
+/// Lets everything drawn since `from` pop out of `pivot`. What clips `g` stays
+/// where it is, so nothing gets over the edge while it is a little too large.
 pub fn pop(g: &Painter, from: ShapeIdx, pivot: Pos2, since: f32) {
     /// Size it starts at.
     const SMALL: f32 = 0.35;
@@ -113,7 +124,35 @@ pub fn pop(g: &Painter, from: ShapeIdx, pivot: Pos2, since: f32) {
         return;
     }
     let scale = SMALL + (1. - SMALL) * settle(since);
-    shift(g, from, scaled(pivot, scale));
+    let (by, edge) = (scaled(pivot, scale), g.clip_rect());
+    g.ctx().graphics_mut(|l| {
+        let list = l.entry(g.layer_id());
+        for i in from.0..list.next_idx().0 {
+            list.mutate_shape(ShapeIdx(i), |s| {
+                s.shape.transform(by);
+                // A part with an edge of its own, such as a line of text,
+                // takes that along.
+                s.clip_rect = if s.clip_rect.contains_rect(edge) {
+                    edge
+                } else {
+                    by.mul_rect(s.clip_rect).intersect(edge)
+                };
+            });
+        }
+    });
+}
+/// Shakes everything drawn since `from` from side to side, as a no.
+pub fn shake(g: &Painter, from: ShapeIdx, since: f32) {
+    /// Seconds it lasts, its swings, and how far the first one goes.
+    const LASTS: f32 = 0.4;
+    const SWINGS: f32 = 3.;
+    const FAR: f32 = 8.;
+    if !on(g.ctx()) || !runs(g.ctx(), since, LASTS) {
+        return;
+    }
+    let x = since / LASTS;
+    let by = (x * TAU * SWINGS).sin() * (1. - x) * FAR;
+    shift(g, from, TSTransform::from_translation(vec2(by, 0.)));
 }
 /// How large a stamp is while it comes down after `word` changed at `id`.
 pub fn slam<T>(ctx: &Context, id: Id, word: T) -> f32
@@ -146,4 +185,34 @@ pub fn typed(ctx: &Context, id: Id, words: &str) -> String {
     }
     let shown = (since / length * count as f32) as usize;
     words.chars().take(shown).chain(['\u{2588}']).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Color32, LayerId, Rect, pos2};
+
+    /// What jumps out is too large for a moment, and its frame cuts it off.
+    #[test]
+    fn what_pops_stays_inside_its_frame() {
+        /// About when the spring is at its largest.
+        const PEAK: f32 = 0.2;
+        let frame = Rect::from_min_max(pos2(20., 20.), pos2(220., 120.));
+        let line = frame.shrink(2.);
+        let ctx = Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            let g = ctx.layer_painter(LayerId::background());
+            let g = g.with_clip_rect(frame);
+            let from = mark(&g);
+            g.rect_filled(frame, 0., Color32::WHITE);
+            g.with_clip_rect(line).rect_filled(line, 0., Color32::BLACK);
+            pop(&g, from, frame.center(), PEAK);
+        });
+        assert_eq!(out.shapes.len(), 2);
+        for s in out.shapes {
+            let drawn = s.shape.visual_bounding_rect();
+            assert!(!frame.contains_rect(drawn), "{drawn:?} is not too large");
+            assert!(frame.contains_rect(s.clip_rect), "{:?}", s.clip_rect);
+        }
+    }
 }

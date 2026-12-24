@@ -89,17 +89,30 @@ pub(super) fn list(db: &Connection) -> Result<Vec<V>> {
     Ok(all)
 }
 
+/// Whether an entry of the history is a line the room writes itself when a
+/// card changes without a word: its status and its owner, or that it was let go.
+fn status_line(entry: &str) -> String {
+    let (body, gap) = (format!("{entry}.body"), format!("instr({entry}.body,'  ')"));
+    format!(
+        "({body}='released' OR {gap}>0 AND substr({body},1,{gap}-1) IN ('open','working','blocked','review','done')
+            AND substr({body},{gap}+2) NOT GLOB '*[^A-Za-z0-9._-]*')"
+    )
+}
+
 /// Results without a decision. An answer between teammates is none. A card
-/// without a sound result comes with the text there is on it.
+/// without a sound result comes with the text there is on it, and with who
+/// `wrote` it when that was not the card's owner.
 fn results(db: &Connection) -> Result<Vec<V>> {
     let sql = format!(
         "SELECT json_object('id',w.id,'by',w.owner,'at',w.updated,'submitted',w.submitted,
-            'text',iif(w.submitted IS NULL,(SELECT h.body FROM history h WHERE h.task=w.id AND h.kind IN ('update','question','blocker')
-                AND h.actor NOT IN ('user','room') AND instr(h.body,'review  ')!=1 ORDER BY h.id DESC LIMIT 1),NULL))
-         FROM work w
-         WHERE {} AND w.status='review' AND w.approved IS NULL
+            'text',said.body,'wrote',nullif(said.actor,w.owner))
+         FROM work w LEFT JOIN history said ON said.id=(
+            SELECT h.id FROM history h WHERE w.submitted IS NULL AND h.task=w.id AND h.kind IN ('update','question','blocker')
+            AND h.actor NOT IN ('user','room') AND NOT {wordless} ORDER BY h.id DESC LIMIT 1)
+         WHERE {board} AND w.status='review' AND w.approved IS NULL
          ORDER BY w.priority,w.changed DESC",
-        overview::on_board(db)?
+        wordless = status_line("h"),
+        board = overview::on_board(db)?
     );
     let mut all = read(db, &sql, [])?;
     for card in &mut all {
@@ -119,7 +132,8 @@ fn results(db: &Connection) -> Result<Vec<V>> {
 /// What stands still until the owner says something: an agent asked and
 /// stopped, the room held a turn, an agent put the card on Blocked, or a
 /// message got stuck. Work that the owner stopped, and what waits for another
-/// card, is not among it. A move that was taken back stopped nothing.
+/// card, is not among it. A move that was taken back stopped nothing. A question
+/// that somebody else put on a card names who `goes_on` with the answer.
 fn questions(db: &Connection) -> Result<Vec<V>> {
     let sql = format!(
         "SELECT json_object('id',w.id,
@@ -131,16 +145,18 @@ fn questions(db: &Connection) -> Result<Vec<V>> {
          WHERE {board} AND w.status NOT IN ('review','done') AND j.state IN ('blocked','failed','budget')
          UNION ALL
          SELECT json_object('id',w.id,'kind','question','by',said.actor,
-            'text',iif(instr(said.body,'blocked  ')=1,'',said.body),'at',said.created)
+            'text',iif({unsaid},'',said.body),'at',said.created,'goes_on',iif(w.owner IN ('','user','team',said.actor),NULL,w.owner))
          FROM work w JOIN history said ON said.id=(
             SELECT h.id FROM history h WHERE h.task=w.id AND h.kind IN ('update','question','blocker') AND h.actor NOT IN ('user','room')
             AND h.id>coalesce((SELECT max(m.id) FROM history m WHERE m.task=w.id AND m.actor='user' AND m.kind='move_card'
                 AND instr(m.body,'Undo: ')!=1
                 AND coalesce((SELECT instr(n.body,'Undo: ') FROM history n WHERE n.task=m.task AND n.actor='user'
                     AND n.kind IN ('move_card','delete_card') AND n.id>m.id ORDER BY n.id LIMIT 1),0)!=1),0)
-            ORDER BY instr(h.body,'blocked  ')=1,h.id DESC LIMIT 1)
+            ORDER BY {wordless},h.id DESC LIMIT 1)
          WHERE {board} AND w.status='blocked' AND NOT EXISTS(SELECT 1 FROM jobs WHERE task=w.id)
          AND NOT EXISTS(SELECT 1 FROM edge e JOIN work d ON d.id=e.dependency WHERE e.task=w.id AND d.status!='done')",
+        unsaid = status_line("said"),
+        wordless = status_line("h"),
         board = overview::on_board(db)?
     );
     let mut all = read(db, &sql, [])?;
@@ -155,10 +171,13 @@ fn questions(db: &Connection) -> Result<Vec<V>> {
 /// What a teammate said last on a card, and who. A change of its column or its
 /// owner says nothing.
 pub(super) fn last_word(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
-    let sql = "SELECT actor,body FROM history WHERE task=?1 AND kind IN ('update','question','blocker') AND actor NOT IN ('user','room')
-         AND body!='released' AND instr(body,'open  ')!=1 AND instr(body,'working  ')!=1 AND instr(body,'blocked  ')!=1 ORDER BY id DESC LIMIT 1";
+    let sql = format!(
+        "SELECT h.actor,h.body FROM history h WHERE h.task=?1 AND h.kind IN ('update','question','blocker')
+         AND h.actor NOT IN ('user','room') AND NOT {} ORDER BY h.id DESC LIMIT 1",
+        status_line("h")
+    );
     let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
-    Ok(db.query_row(sql, [card], row).optional()?)
+    Ok(db.query_row(&sql, [card], row).optional()?)
 }
 fn read(db: &Connection, sql: &str, with: impl rusqlite::Params) -> Result<Vec<V>> {
     let mut q = db.prepare_cached(sql)?;
@@ -249,7 +268,9 @@ pub(super) fn answer(db: &Connection, c: &mut V, b: &V, folder: &str) -> Result<
     } else {
         "Continued by the user"
     };
-    let note = "You asked the user something and stopped. Their answer is the newest entry in user_directions. Check the current files and running jobs before you go on. Do not repeat completed work.";
+    /// What the agent does before it goes on.
+    const CHECK: &str = "Their answer is the newest entry in user_directions. Check the current files and running jobs before you go on. Do not repeat completed work.";
+    let note = format!("You asked the user something and stopped. {CHECK}");
     if undo["job"].is_object() {
         if said.is_some() {
             decisions::revisit(db, c, id)?;
@@ -262,15 +283,20 @@ pub(super) fn answer(db: &Connection, c: &mut V, b: &V, folder: &str) -> Result<
         if asked {
             db.execute(
                 "UPDATE jobs SET info=json_set(info,'$.recovery',?2) WHERE task=?1",
-                [id, note],
+                [id, &note],
             )?;
         }
     } else if !message {
-        let owner = text(&undo, "owner");
-        let who = if owner.is_empty() {
-            text(open, "by")
-        } else {
-            owner
+        let (owner, asker) = (text(&undo, "owner"), text(open, "by"));
+        let who = if owner.is_empty() { asker } else { owner };
+        let note = match text(open, "text") {
+            _ if who == asker => note,
+            "" => format!(
+                "@{asker} put your card on Blocked and wrote nothing. The user answered. {CHECK}"
+            ),
+            question => format!(
+                "@{asker} asked the user something about your card, and you go on with the answer. {CHECK}\n\n@{asker} asked:\n{question}"
+            ),
         };
         start::available(c, who)?;
         db.execute("UPDATE work SET owner=?2 WHERE id=?1", [id, who])?;

@@ -457,19 +457,23 @@ pub const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 impl Waiting {
     fn read(entry: &V, card: &Arc<Card>) -> Self {
         let t = &card.data;
-        let said = [
-            field(entry, "text"),
-            field(t, "evidence"),
-            field(t, "review_summary"),
-            field(t, "next_action"),
-        ]
-        .into_iter()
-        .map(plain)
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| "Ready for your review".into());
+        let kind = Kind::of(entry);
+        // What else stands on a card is no question.
+        let (further, silent): (&[&str], _) = match kind {
+            Kind::Question => (&[], "Nothing was written with it."),
+            _ => (
+                &["evidence", "review_summary", "next_action"],
+                "Ready for your review",
+            ),
+        };
+        let said = std::iter::once(field(entry, "text"))
+            .chain(further.iter().map(|key| field(t, key)))
+            .map(plain)
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| silent.into());
         Self {
             title: field(t, "title").into(),
-            kind: Kind::of(entry),
+            kind,
             who: field(entry, "by").into(),
             said,
             quick: board_view::approves_on_move(card, 4),

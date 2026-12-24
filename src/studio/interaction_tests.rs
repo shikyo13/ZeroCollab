@@ -29,6 +29,18 @@ pub(super) fn find_bounds_by_label(out: &egui::FullOutput, label: &str) -> Optio
     find(|node| node.label()).or_else(|| find(|node| node.value()))
 }
 
+/// Where `words` are drawn, whatever a screen reader knows of them.
+pub(super) fn drawn(out: &egui::FullOutput, words: &str) -> Option<Rect> {
+    fn find(shape: &egui::Shape, words: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, words)),
+            egui::Shape::Text(t) if t.galley.text().contains(words) => Some(t.visual_bounding_rect()),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|s| find(&s.shape, words))
+}
+
 pub(super) fn click_at(ctx: &egui::Context, app: &mut Studio, pos: Pos2, time: &mut f64) -> egui::FullOutput {
     *time += 0.02;
     step(

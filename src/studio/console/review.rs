@@ -238,9 +238,12 @@ fn signed(g: &Painter, at: Pos2, size: f32, sign: Sign) {
     }
 }
 
-/// Nothing waits. Returns whether the way to the board was pressed.
-pub fn clear(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// Nothing waits, and once that is `clear` the display says so in large letters.
+/// Returns whether the way to the board was pressed.
+pub fn clear(ui: &mut Ui, r: Rect, clear: bool, p: Paint) -> bool {
     const BIG: f32 = 46.;
+    /// Seconds the letters take to light up.
+    const LIGHTS: f32 = 0.35;
     let r = r.with_max_y(r.bottom().min(r.top() + 360.));
     let g = ui.painter();
     module(g, r, p);
@@ -259,7 +262,14 @@ pub fn clear(ui: &mut Ui, r: Rect, p: Paint) -> bool {
     let size = BIG.min(glass.width() / 9.).min(glass.height() / 3.);
     let words = g.layout_no_wrap("ALL CLEAR".into(), design::dots(size), GREEN);
     let at = middle - vec2(words.size().x / 2., words.size().y / 2. + 14.);
-    glowing(g, at, words, GREEN);
+    let late = motion::late(ui.ctx(), egui::Id::new("all clear"), clear);
+    if clear {
+        let mut g = g.clone();
+        if let Some(since) = late.filter(|since| motion::runs(ui.ctx(), *since, LIGHTS)) {
+            g.multiply_opacity(motion::ease_out(since / LIGHTS));
+        }
+        glowing(&g, at, words, GREEN);
+    }
     let under = pos2(middle.x, middle.y + size / 2. + 18.);
     lit(
         g,

@@ -123,8 +123,9 @@ pub struct Reviews {
     sent: String,
     /// The card and words of a decision that is being taken back.
     back: Option<(String, String)>,
-    /// The pressed key needs words first.
-    lacks: bool,
+    /// How often a key was pressed that needs words first, since there were
+    /// any.
+    lacks: u32,
     /// The field takes the keyboard when it is drawn next. The release of the
     /// mouse on a key would take it away again in the same frame.
     write: bool,
@@ -167,7 +168,7 @@ impl Reviews {
     fn show(&mut self, id: &str) {
         self.open = id.to_owned();
         self.wanted.clear();
-        self.lacks = false;
+        self.lacks = 0;
         self.listed = false;
         self.reveal = true;
     }
@@ -454,6 +455,11 @@ impl Studio {
             text: text.trim().into(),
         };
         let words = result.unwrap_or(field(entry, "text"));
+        // Without a result it is the last that anybody wrote on the card.
+        let (writer, did) = match field(entry, "wrote") {
+            "" => (who.as_str(), ""),
+            other => (other, "wrote"),
+        };
         let also = field(entry, "also");
         let said = match voices(words) {
             _ if !asked.is_empty() => vec![say(field(entry, "asker"), "", &asked)],
@@ -464,7 +470,7 @@ impl Studio {
                 say(checker, "checked it", check),
             ],
             None if words.trim().is_empty() => Vec::new(),
-            None => vec![say(&who, "", words)],
+            None => vec![say(writer, did, words)],
         };
         let name = if who.is_empty() {
             "This card".to_owned()
@@ -476,7 +482,20 @@ impl Studio {
                 "{name} needs your answer to go on with what {} asked.",
                 sentence(field(entry, "asker"))
             ),
-            (Kind::Question, _) => format!("{name} asks you something and waits for your answer."),
+            (Kind::Question, _) => {
+                let asks = if said.is_empty() {
+                    "put this card on Blocked"
+                } else {
+                    "asks you something"
+                };
+                match field(entry, "goes_on") {
+                    "" => format!("{name} {asks} and waits for your answer."),
+                    owner => {
+                        let owner = sentence(owner);
+                        format!("{name} {asks}. {owner} goes on with your answer.")
+                    }
+                }
+            }
             (Kind::Stopped, _) => {
                 format!("{name} stopped. Let it go on, or write what to do differently.")
             }
@@ -522,6 +541,9 @@ impl Studio {
                 "This result is not the one that was handed in, so it cannot be approved.",
                 true,
             )),
+            _ if kind == Kind::Question && said.is_empty() => {
+                Some(("Nothing was written with it.", false))
+            }
             _ => None,
         };
         let waits = age(entry["at"].as_f64().unwrap_or_default());
@@ -627,6 +649,10 @@ impl Studio {
             .id_salt("waiting-list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // A card that jumps in stays off the one beside the list.
+                let clip = ui.clip_rect();
+                let side = ui.max_rect().expand2(vec2(GAP / 2., 0.));
+                ui.set_clip_rect(clip.intersect(across(side, clip)));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let top = ui.cursor().top();
                 let mut card = |ui: &mut Ui, e: &Entry| {
@@ -706,9 +732,11 @@ impl Studio {
         let area = ui.available_rect_before_wrap();
         let Some(s) = sheet else {
             let art = self.art();
+            // The word for the last approval has the page to itself first.
+            let clear = !self.cheers();
             let pressed = match p.look.style {
-                Style::Comic => comic::review::clear(ui, area, &art, p),
-                Style::Console => console::review::clear(ui, area, p),
+                Style::Comic => comic::review::clear(ui, area, clear, &art, p),
+                Style::Console => console::review::clear(ui, area, clear, p),
             };
             return pressed.then_some(Choice::Board);
         };
@@ -784,9 +812,11 @@ impl Studio {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // Ends at the line above the keys, not a little below.
+                        // A balloon that jumps out stays inside the frame.
                         let margin = ui.visuals().clip_rect_margin;
                         let clip = ui.clip_rect();
-                        ui.set_clip_rect(clip.with_max_y(clip.bottom() - margin));
+                        let clip = clip.with_max_y(clip.bottom() - margin);
+                        ui.set_clip_rect(clip.intersect(across(area, clip)));
                         match p.look.style {
                             Style::Comic => comic::review::text(ui, s, area.width(), p),
                             Style::Console => console::review::text(ui, s, p),
@@ -931,9 +961,9 @@ impl Studio {
             ui.memory_mut(|m| m.request_focus(field_id(id)));
         }
         let mut words = self.notes.get(id).map(|n| n.0.clone()).unwrap_or_default();
-        let lacks = self.reviews.lacks && words.trim().is_empty();
+        let lacks = self.reviews.lacks > 0 && words.trim().is_empty();
         let hint = if lacks {
-            T::new(missing).color(p.stages[2])
+            T::new(missing).color(p.reminder())
         } else {
             T::new(caption)
         };
@@ -943,6 +973,7 @@ impl Studio {
             .desired_rows(1)
             .min_size(vec2(0., r.height() - 12.))
             .interactive(self.reviews.sent != id);
+        let from = motion::mark(ui.painter());
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(r));
         let entry = ScrollArea::vertical()
             .id_salt(("words", id))
@@ -950,10 +981,18 @@ impl Studio {
             .auto_shrink([false, false])
             .show(&mut inside, |ui| wide_field(ui, edit))
             .inner;
+        // Each press without words shakes the field, not only the first one.
+        let pressed = motion::changed(ui.ctx(), field_id(id).with("lacks"), self.reviews.lacks);
+        if lacks {
+            looks::ring(ui.painter(), entry.rect, p);
+            if let Some((_, since)) = pressed {
+                motion::shake(ui.painter(), from, since);
+            }
+        }
         let (kind, free) = (egui::WidgetType::TextEdit, entry.enabled());
         entry.widget_info(|| egui::WidgetInfo::labeled(kind, free, caption));
         if entry.changed() {
-            self.reviews.lacks = false;
+            self.reviews.lacks = 0;
             if words.trim().is_empty() {
                 self.notes.remove(id);
             } else {
@@ -1009,7 +1048,7 @@ impl Studio {
         let words = self.notes.get(id).map_or("", |n| n.0.trim()).to_owned();
         let needed = verdict == "changes" || s.kind == Kind::Question;
         if needed && words.is_empty() {
-            self.reviews.lacks = true;
+            self.reviews.lacks += 1;
             self.reviews.write = true;
             ctx.request_repaint();
             return;
@@ -1076,6 +1115,10 @@ impl Studio {
         }
         self.reviews.wanted = task;
     }
+}
+/// As wide as `r`, and as high as `clip`.
+fn across(r: Rect, clip: Rect) -> Rect {
+    Rect::from_x_y_ranges(r.x_range(), clip.y_range())
 }
 fn field_id(card: &str) -> Id {
     Id::new(("verdict", card))

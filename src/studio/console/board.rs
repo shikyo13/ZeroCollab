@@ -103,7 +103,7 @@ pub fn pips(g: &Painter, first: Pos2, stacked: bool, level: u64, p: Paint) {
         }
     }
 }
-/// The lamp on a card that waits for the owner's decision.
+/// The lamp on a card that waits for the owner.
 pub fn needs_you(g: &Painter, right: f32, y: f32) {
     let words = "Needs you";
     let r = design::right(g, right, y, words, design::bold(12.), ORANGE);

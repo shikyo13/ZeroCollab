@@ -937,8 +937,12 @@ impl Studio {
             ui.label(title("Across the board", 18.));
             let mut pick = None;
             let lanes: [_; 5] = std::array::from_fn(|lane| self.board.lane(lane));
+            let row = super::board_view::Shown {
+                list: true,
+                ..Default::default()
+            };
             for card in lanes.iter().flat_map(|cards| cards.iter()).take(6) {
-                if super::board_view::task_row(ui, card, false, p, true, &self.crew, None) {
+                if super::board_view::task_row(ui, card, &self.crew, row, p) {
                     pick = Some(card.id().to_owned());
                 }
             }
