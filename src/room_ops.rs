@@ -748,6 +748,11 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             )?;
             return Ok(());
         }
+        "look" => {
+            agents(c, agent)?;
+            c["looks"][agent] = presets::look(&b["look"])?;
+            return Ok(());
+        }
         "role" => {
             agents(c, agent)?;
             c["agents"][agent]["role"] = json!(msg);

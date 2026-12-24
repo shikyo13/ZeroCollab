@@ -161,21 +161,58 @@ pub(super) fn facts(db: &Connection, who: &str) -> Result<V> {
         "cards":cards,"questions":questions,"requests":requests,"folders":folders(db, who)?}))
 }
 
-pub(super) fn remove(db: &Connection, c: &mut V, who: &str, b: &V, folders: &[V]) -> Result<()> {
-    ops::agents(c, who)?;
-    ensure!(!working(db, who)?, "@{who} is working. Stop it first.");
-    let open = decision(db, who)?;
-    ensure!(
-        open.is_null(),
-        "@{who} takes part in the open team decision in {}. End it first.",
-        text(&open, "title")
-    );
-    succeed(db, c, who, b)?;
-    c["agents"]
-        .as_object_mut()
-        .context("Missing team")?
-        .remove(who);
-    let work = whereabouts(folders);
+/// Someone who is about to leave, and their work folders. Git may take a moment
+/// to look at those, so it is asked before the project is locked.
+pub(super) struct Leaver {
+    pub who: String,
+    folders: Vec<V>,
+}
+impl Leaver {
+    pub fn find(db: &Connection, who: &str) -> Result<Self> {
+        let folders = folders(db, who)?;
+        let who = who.to_owned();
+        Ok(Self { who, folders })
+    }
+}
+
+/// Removes one teammate. `b` names who takes over as lead or backup.
+pub(super) fn remove(db: &Connection, c: &mut V, leaver: &Leaver, b: &V) -> Result<()> {
+    let leaving = std::slice::from_ref(leaver);
+    may_leave(db, c, leaving)?;
+    succeed(c, &leaver.who, b)?;
+    dismiss(db, c, leaving)?;
+    rest_checkins(db, c, &format!("@{} left the team.", leaver.who))
+}
+/// Refuses when one of them cannot be removed now, and says why.
+pub(super) fn may_leave(db: &Connection, c: &V, leaving: &[Leaver]) -> Result<()> {
+    for Leaver { who, .. } in leaving {
+        ops::agents(c, who)?;
+        ensure!(!working(db, who)?, "@{who} is working. Stop it first.");
+        let open = decision(db, who)?;
+        ensure!(
+            open.is_null(),
+            "@{who} takes part in the open team decision in {}. End it first.",
+            text(&open, "title")
+        );
+    }
+    Ok(())
+}
+/// Takes them off the team together, so nothing passes from one who leaves to
+/// another. They [`may_leave`], and the lead and backup are chosen already.
+pub(super) fn dismiss(db: &Connection, c: &mut V, leaving: &[Leaver]) -> Result<()> {
+    let team = c["agents"].as_object_mut().context("Missing team")?;
+    for leaver in leaving {
+        team.remove(&leaver.who);
+    }
+    for leaver in leaving {
+        part(db, c, leaver)?;
+    }
+    Ok(())
+}
+/// Settles everything that waits for someone who has just left.
+fn part(db: &Connection, c: &mut V, leaver: &Leaver) -> Result<()> {
+    let who = leaver.who.as_str();
+    let work = whereabouts(&leaver.folders);
     let note = format!("@{who} was removed from the team.{work}");
     // The note on a card comes last, because its next worker reads the last one.
     close_requests(db, who)?;
@@ -195,7 +232,7 @@ pub(super) fn remove(db: &Connection, c: &mut V, who: &str, b: &V, folders: &[V]
 
 /// Fills the places of a teammate who leaves in the same step, so the project
 /// never names a lead who is gone.
-fn succeed(db: &Connection, c: &mut V, who: &str, b: &V) -> Result<()> {
+fn succeed(c: &mut V, who: &str, b: &V) -> Result<()> {
     for role in ["lead", "backup"] {
         let next = match b[role].as_str() {
             Some(next) => next,
@@ -214,14 +251,18 @@ fn succeed(db: &Connection, c: &mut V, who: &str, b: &V) -> Result<()> {
         ensure!(b["backup"].is_null(), "Choose different responders");
         c["backup"] = json!("");
     }
+    Ok(())
+}
+/// Check-ins need a chosen lead or backup who is at work. Without one they
+/// stop, and `why` says what changed.
+pub(super) fn rest_checkins(db: &Connection, c: &mut V, why: &str) -> Result<()> {
     let called = [text(c, "lead"), text(c, "backup")];
-    if c["audit"]["enabled"] == true && !called.iter().any(|k| *k != who && enabled(c, k)) {
+    if c["audit"]["enabled"] == true && !called.iter().any(|k| enabled(c, k)) {
         let generation = c["audit"]["generation"].as_i64().unwrap_or_default() + 1;
         c["audit"]["enabled"] = json!(false);
         c["audit"]["generation"] = json!(generation);
-        c["audit"]["disabled_reason"] = json!(format!(
-            "@{who} left the team. Choose a lead to turn check-ins on again."
-        ));
+        c["audit"]["disabled_reason"] =
+            json!(format!("{why} Choose a lead to turn check-ins on again."));
         activity(db, "", "room", "checkins", "Check-ins stopped, no lead is chosen")?;
     }
     Ok(())

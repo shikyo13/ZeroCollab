@@ -34,6 +34,8 @@ pub(crate) mod materials;
 pub(crate) mod members;
 #[path = "room_ops.rs"]
 mod ops;
+#[path = "room_presets.rs"]
+pub(crate) mod presets;
 #[cfg(windows)]
 #[path = "room_release.rs"]
 pub mod release;
@@ -159,7 +161,7 @@ fn profile(who: &str) -> V {
 }
 /// A new project. Its team is empty, and whoever joins first leads it.
 fn defaults() -> V {
-    json!({"lead":"","backup":"","channel":"general","agents":{},"goal":null,
+    json!({"lead":"","backup":"","channel":"general","agents":{},"looks":{},"goal":null,
         "limits":{"version":2,"ready_task_wakes":1,"agent_turns":0,"input_chars":0,"turn_seconds":0,"parallel_agents":0,"project_seconds":0},
         "exceptions":{},"exception_keys":2,"audit":{"enabled":false,"config":{"interval_minutes":30},"generation":0,"next":0}})
 }
@@ -357,6 +359,7 @@ impl Room {
                 label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
              CREATE INDEX IF NOT EXISTS pending_by_project ON pending_reads(project);",
         )?;
+        catalog.db.execute_batch(presets::SCHEMA)?;
         let id: String = catalog.db.query_row(
             "SELECT id FROM projects WHERE active=1 AND archived=0",
             [],
@@ -406,7 +409,12 @@ impl Room {
                         "INSERT INTO projects VALUES(?1,?2,?3,0,0)",
                         params![key, name, folder],
                     )?;
-                    new_project(&self.root, &key, Some(&defaults()))?;
+                    let mut init = defaults();
+                    let preset = text(b, "preset");
+                    if !preset.is_empty() {
+                        presets::seat(&mut init, &presets::find(&tx, preset)?)?;
+                    }
+                    new_project(&self.root, &key, Some(&init))?;
                 }
             }
             "project_archive" => {
@@ -478,9 +486,12 @@ impl Room {
         let action = text(cmd, "action");
         let op = text(cmd, "op");
         let b = &cmd["body"];
+        // A preset does not depend on what the team does meanwhile, and a look
+        // changes nothing about its work.
         let append =
             action == "message" || action == "control"
-                && (op == "project_switch" || op == "goal" && b["action"] == "steer");
+                && (op == "project_switch" || op == "look" || op.starts_with("preset_")
+                    || op == "goal" && b["action"] == "steer");
         if action != "pause" {
             ensure!(
                 cmd["room"] == self.id
@@ -502,6 +513,15 @@ impl Room {
             self.project(op, b)?;
             return Ok(String::new());
         }
+        let preset = if action == "control" && op == presets::USE {
+            Some(presets::find(&self.catalog.db, text(b, "id"))?)
+        } else {
+            None
+        };
+        if action == "control" && op.starts_with("preset_") && preset.is_none() {
+            self.keep_preset(op, b)?;
+            return Ok(String::new());
+        }
         if action == "control" && op == "goal" && b["action"] == "start" && b["folder"].is_string()
         {
             let root = self.repository()?;
@@ -521,20 +541,25 @@ impl Room {
         } else {
             String::new()
         };
-        // Git may take a moment, so it is asked before the project is locked.
-        let leaving = action == "control" && op == members::LEFT;
-        let folders = if leaving {
-            members::folders(&self.data.db, text(cmd, "agent"))?
+        let removing = action == "control" && op == members::LEFT;
+        let leaving = if removing {
+            vec![text(cmd, "agent").to_owned()]
+        } else if preset.is_some() {
+            strings(b, "leaves")?
         } else {
             Vec::new()
         };
+        let leaving = leaving
+            .iter()
+            .map(|who| members::Leaver::find(&self.data.db, who))
+            .collect::<Result<Vec<_>>>()?;
         let tx = self
             .data
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Removing a teammate checks everything it needs here itself, and the
         // room may go on while Git looks at the work folder.
-        if action != "pause" && !append && !leaving {
+        if action != "pause" && !append && !removing {
             ensure!(cmd["rev"] == revision(&tx)?, "Stale action");
         }
         if !matches!(op, "retry" | "drop_job") || action != "control" {
@@ -564,8 +589,10 @@ impl Room {
         }
         let id = match action {
             "control" => {
-                if leaving {
-                    members::remove(&tx, &mut c, text(cmd, "agent"), b, &folders)?;
+                if removing {
+                    members::remove(&tx, &mut c, &leaving[0], b)?;
+                } else if let Some(preset) = &preset {
+                    presets::apply(&tx, &mut c, preset, &leaving)?;
                 } else if op == "run" {
                     start::check(start::team(&c["agents"]))?;
                 } else {
@@ -633,8 +660,8 @@ impl Room {
         }
         save(&tx, &c)?;
         #[cfg(windows)]
-        if leaving {
-            release::revoke(&tx, &c, text(cmd, "agent"))?;
+        for gone in &leaving {
+            release::revoke(&tx, &c, &gone.who)?;
         }
         tx.commit()?;
         #[cfg(windows)]
@@ -1218,6 +1245,10 @@ pub(crate) fn run(
                     "message" => view::message(&room.data.db, b),
                     "page_messages" => view::page_messages(&room.data.db, b),
                     "member" => members::facts(&room.data.db, text(b, "agent")),
+                    "members" => strings(b, "agents")?
+                        .iter()
+                        .map(|who| members::facts(&room.data.db, who))
+                        .collect::<Result<_>>(),
                     "preview" => materials::preview(text(b, "path")),
                     "open" => {
                         let post = b["post"].as_i64().context("Choose a message")?;
@@ -1316,7 +1347,7 @@ pub(crate) fn run(
             }
             if room.workers.lab.is_some() && a == "control" {
                 ensure!(
-                    !matches!(op, "connect" | "limits" | "stop" | members::LEFT),
+                    !matches!(op, "connect" | "limits" | "stop" | members::LEFT | presets::USE),
                     "Stop the lab before changing its session"
                 );
             }
@@ -1388,7 +1419,7 @@ pub(crate) fn run(
             if let Some(team) = room.workers.local.as_mut() {
                 team.next_poll = std::time::Instant::now();
             }
-            if a == "control" && matches!(op, "project_switch" | "lead") {
+            if a == "control" && matches!(op, "project_switch" | "lead" | presets::USE) {
                 room.workers.next_check = std::time::Instant::now();
             }
             if let Some(link) = room.workers.worker.as_mut() {
