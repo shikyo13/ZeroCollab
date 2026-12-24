@@ -238,6 +238,44 @@ pub fn dress(ctx: &egui::Context, shapes: &mut [egui::epaint::ClippedShape]) {
     ctx.with_plugin(|skin: &mut Skin| skin.dress_all(shapes));
 }
 
+/// Outlines what the keyboard has reached, except a text field: its cursor is
+/// sign enough.
+pub fn show_focus(ctx: &egui::Context, p: Paint) {
+    let focus = ctx.memory(|m| m.focused());
+    let field = focus.filter(|id| egui::TextEdit::load_state(ctx, *id).is_some());
+    light_cursor(ctx, field);
+    if field.is_none()
+        && let Some(response) = focus.and_then(|id| ctx.read_response(id))
+        && response.has_focus()
+        && response.interact_rect.is_positive()
+    {
+        ctx.layer_painter(response.layer_id).rect_stroke(
+            response.interact_rect.expand(2.),
+            5.,
+            (2., p.focus),
+            StrokeKind::Outside,
+        );
+    }
+}
+/// Keeps the cursor lit for a moment in a field that was just reached. egui
+/// lets it blink on from the last key pressed there, which can be in the dark.
+fn light_cursor(ctx: &egui::Context, field: Option<egui::Id>) {
+    let kept = egui::Id::new("field with the cursor");
+    let now = ctx.input(|i| i.time);
+    let (last, mut since) = ctx.data(|d| d.get_temp(kept)).unwrap_or((None, now));
+    if field != last {
+        since = now;
+        ctx.data_mut(|d| d.insert_temp(kept, (field, since)));
+        ctx.request_repaint();
+    }
+    let lit = f64::from(ctx.style().visuals.text_cursor.on_duration) - (now - since);
+    let steady = field.is_some() && lit > 0.;
+    ctx.style_mut(|s| s.visuals.text_cursor.blink = !steady);
+    if steady {
+        ctx.request_repaint_after_secs(lit as f32);
+    }
+}
+
 /// Smallest square treated as a check box rather than a field.
 const CHECK_BOX: f32 = 22.;
 /// Opacity of widgets that cannot be used.
@@ -398,9 +436,6 @@ impl Skin {
                     }
                     let mut parts = Vec::new();
                     console::well(&mut parts, r.rect, self.paint);
-                    if r.stroke.color == self.paint.focus {
-                        parts.push(ring(r.rect, self.paint.focus));
-                    }
                     *shape = Shape::Vec(parts);
                 }
             }
@@ -474,9 +509,6 @@ fn faded(c: C, whole: C) -> Option<f32> {
     } else {
         None
     }
-}
-fn ring(r: Rect, c: C) -> Shape {
-    Shape::rect_stroke(r, 6., Stroke::new(2_f32, c), StrokeKind::Outside)
 }
 /// State of a button in either look.
 #[derive(Clone, Copy, PartialEq, Eq)]
