@@ -296,6 +296,25 @@ pub const KEY_WORDS: f32 = 13.5;
 const LEGEND: f32 = 13.;
 /// A key whose cap carries a short word and whose name says what it does.
 pub fn legend(ui: &egui::Ui, r: Rect, word: &str, name: &str, on: bool, p: Paint) -> bool {
+    pressed(ui, r, name, on, p, |g, at| {
+        design::center(g, at.x, at.y, word, design::bold(KEY_WORDS), p.ink);
+    })
+}
+/// A small key with a symbol, which says what it does when pointed at.
+pub fn symbol_key(ui: &egui::Ui, r: Rect, symbol: &str, name: &str, p: Paint) -> bool {
+    pressed(ui, r, name, false, p, |g, at| {
+        design::icon(g, at, symbol, p.ink, 17.);
+    })
+}
+/// A key at `r` with what `face` draws around its middle.
+fn pressed(
+    ui: &egui::Ui,
+    r: Rect,
+    name: &str,
+    on: bool,
+    p: Paint,
+    face: impl FnOnce(&Painter, Pos2),
+) -> bool {
     let res = design::hit(ui, r, name, ("legend", name)).on_hover_text(name);
     let press = if on {
         Press::Chosen
@@ -308,14 +327,8 @@ pub fn legend(ui: &egui::Ui, r: Rect, word: &str, name: &str, on: bool, p: Paint
     };
     let g = ui.painter();
     cap(g, r, press, p);
-    design::center(
-        g,
-        r.center().x,
-        r.center().y + if on { TRAVEL } else { 0. } + 0.5,
-        word,
-        design::bold(KEY_WORDS),
-        p.ink,
-    );
+    let down = if on { TRAVEL } else { 0. };
+    face(g, r.center() + egui::vec2(0., down + 0.5));
     res.clicked()
 }
 

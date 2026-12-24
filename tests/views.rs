@@ -895,6 +895,314 @@ fn comic_small_pages() {
 fn console_small_pages() {
     every_page("console-small", look(Style::Console, true, false), SMALL);
 }
+/// Taking a teammate off the team, from its card and from Settings.
+fn leaving(name: &str, look: Appearance, size: eframe::egui::Vec2) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let picture = |h: &mut Harness<'static, Studio>, part: &str| {
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-leave-{part}.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+    };
+    let mut app = example();
+    app.set_appearance(look);
+    profiles(&mut app);
+    app.runtime["responders"]["configured"] = json!({"lead":"codex","backup":"opus"});
+    app.runtime["release_manager"] = json!("codex");
+    let mut h = ready(app, save.is_some(), size);
+    h.get_by_label("Team").click();
+    h.run_steps(4);
+    if look.style == Style::Comic {
+        h.get_by_label("Customize codex").click();
+        h.run_steps(4);
+    }
+    picture(&mut h, "team");
+    // In a low window the key lies below the edge.
+    h.get_by_label("Remove codex from the team")
+        .click_accesskit();
+    h.run_steps(4);
+    h.get_by_label_contains("Looking at its open work");
+    let stream = h.state().board.stream.clone();
+    let facts = json!({"agent":"codex","working":false,"decision":null,"goal":true,"cards":3,"questions":1,"requests":2,
+        "folders":[{"path":"C:/Users/You/AppData/Local/ZeroCollab/Team/worktrees/06c4685e87414ffcfcbc584a",
+            "branch":"zerocollab/06c4685e87414ffcfcbc584a","uncommitted":2,"unmerged":1}]});
+    h.state_mut()
+        .apply_preview(json!({"type":"resource","op":"member","stream":stream,"data":facts}));
+    h.run_steps(4);
+    picture(&mut h, "ask");
+    for said in [
+        "3 open cards lose their owner",
+        "Opus takes over the goal",
+        "Its right to update ZeroCollab ends",
+        "2 uncommitted changes and 1 commit that is not",
+        "Opus leads the team from then on",
+    ] {
+        h.get_by_label_contains(said);
+    }
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    assert!(h.query_by_label("Cancel").is_none());
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Agents").click();
+    h.run_steps(4);
+    picture(&mut h, "settings");
+    assert_eq!(h.query_all_by_label("Remove agent").count(), 3);
+}
+#[test]
+fn comic_leaving() {
+    leaving("comic", look(Style::Comic, false, false), WIDE);
+    leaving("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn comic_night_leaving() {
+    leaving("comic-night", look(Style::Comic, false, true), WIDE);
+}
+#[test]
+fn console_leaving() {
+    leaving("console", look(Style::Console, true, false), WIDE);
+    leaving("console-small", look(Style::Console, true, false), SMALL);
+}
+#[test]
+fn console_black_leaving() {
+    leaving("console-black", look(Style::Console, false, false), WIDE);
+}
+/// Teams that were kept, as the room lists them.
+fn kept_teams() -> serde_json::Value {
+    let claude = |effort: &str, role: &str| json!({"engine":"opus","model":"claude-opus-5-6","effort":effort,"role":role});
+    json!([
+        {"id":"claude","name":"Claude team","lead":"opus","backup":"claude-voice",
+            "agents":{"claude-review":claude("max","Reviews what is finished."),"claude-screen":claude("max","Draws the pages."),
+                "claude-voice":claude("max","Builds the room."),"opus":claude("max","Leads the team."),
+                "neon":{"engine":"gemini","role":"Draws the pictures.","paused":true}},
+            "looks":{"neon":[1,3],"claude-review":[2,1],"claude-screen":[1,7],"claude-voice":[2,8],"opus":[0,2]}},
+        {"id":"small","name":"Three providers, one of each, for small and quick questions","lead":"","backup":"",
+            "agents":{"codex":{"engine":"codex","effort":"high"},"gemini":{"engine":"gemini"},"opus":{"engine":"opus"}},"looks":{}},
+    ])
+}
+fn presets(name: &str, look: Appearance, size: eframe::egui::Vec2) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let shot = |h: &mut Harness<'static, Studio>, state: &str| {
+        h.run_steps(6);
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-presets-{state}.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+    };
+    let mut app = example();
+    app.set_appearance(look);
+    profiles(&mut app);
+    app.runtime["responders"]["configured"] = json!({"lead":"codex","backup":"opus"});
+    let projects = json!([{"id":"lab","name":"Studio trials","path":"","active":1,"archived":0}]);
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"lab"},"usage":[],"presets":kept_teams(),"projects":projects}}));
+    let mut h = ready(app, save.is_some(), size);
+    h.state_mut().detach();
+    h.get_by_label("Team").click();
+    shot(&mut h, "team");
+    h.get_by_label("Team presets").click_accesskit();
+    shot(&mut h, "list");
+    let kept = "5 teammates. Opus leads, Claude-voice is backup. Neon is stopped.";
+    h.get_by_label(kept);
+    h.get_by_label("Rename: Claude team").click_accesskit();
+    shot(&mut h, "rename");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Save this team over it: Claude team")
+        .click_accesskit();
+    shot(&mut h, "change");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Delete: Claude team").click_accesskit();
+    shot(&mut h, "delete");
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    // Without the room the question about open work stays unanswered.
+    h.state_mut().preview = true;
+    h.run_steps(2);
+    h.state_mut().preview = false;
+    h.get_by_label("Use here: Claude team").click_accesskit();
+    h.run_steps(2);
+    h.state_mut().preview = true;
+    shot(&mut h, "use-asking");
+    let stream = h.state().board.stream.clone();
+    let none = |who: &str| json!({"agent":who,"working":false,"decision":null,"goal":false,"cards":0,"questions":0,"requests":0,"folders":[]});
+    let mut codex = none("codex");
+    codex["cards"] = json!(3);
+    codex["goal"] = json!(true);
+    codex["folders"] = json!([{"path":"C:/Users/You/AppData/Local/ZeroCollab/Team/worktrees/06c4685e87414ffcfcbc584a",
+        "branch":"zerocollab/06c4685e87414ffcfcbc584a","uncommitted":2,"unmerged":1}]);
+    h.state_mut().apply_preview(
+        json!({"type":"resource","op":"members","stream":stream,"data":[codex, none("gemini")]}),
+    );
+    h.state_mut().runtime["jobs"] = json!([]);
+    shot(&mut h, "use");
+    for said in [
+        "Joins the team",
+        "Gemini, default model, default effort, stopped",
+        "Claude, claude-opus-5-6, max effort, another role, another look",
+        "3 open cards lose their owner",
+        "Opus takes over the goal",
+        "2 uncommitted changes and 1 commit that is not",
+        "Opus leads, Claude-voice is backup",
+    ] {
+        h.get_by_label_contains(said);
+    }
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Close").click_accesskit();
+    h.run_steps(4);
+    assert!(h.query_by_label("Close").is_none());
+    h.state_mut().preview = false;
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Agents").click();
+    shot(&mut h, "settings");
+    h.get_by_label("Team presets");
+    h.get_by_label("Projects").click();
+    h.run_steps(4);
+    h.get_by_label("Team to start with").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Claude team").click();
+    shot(&mut h, "project");
+    h.get_by_label(kept);
+
+    // An empty team has a key for the presets only when there are some.
+    let mut app = fresh(look);
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"new"},"usage":[],"presets":kept_teams()}}));
+    let mut h = ready(app, save.is_some(), size);
+    h.state_mut().detach();
+    h.get_by_label("Team").click();
+    shot(&mut h, "empty");
+    h.get_by_label("Use a preset").click_accesskit();
+    shot(&mut h, "empty-list");
+    h.get_by_label("Use here: Claude team");
+    assert!(h.query_by_label("Save team").is_none());
+}
+#[test]
+fn comic_presets() {
+    presets("comic", look(Style::Comic, false, false), WIDE);
+    presets("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn comic_night_presets() {
+    presets("comic-night", look(Style::Comic, false, true), WIDE);
+}
+#[test]
+fn console_presets() {
+    presets("console", look(Style::Console, true, false), WIDE);
+    presets("console-small", look(Style::Console, true, false), SMALL);
+}
+#[test]
+fn console_black_presets() {
+    presets("console-black", look(Style::Console, false, false), WIDE);
+}
+/// A project as it is right after it was created.
+fn fresh(look: Appearance) -> Studio {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.preview = true;
+    app.set_appearance(look);
+    app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"new","rev":1,"tasks":[]}}));
+    app.settings = json!({"project_id":"new","project_name":"Fresh start","repository":"","last_session":"general",
+        "sessions":[{"id":"general","title":"General"}]});
+    app.runtime = json!({"project_id":"new","agents":{},"runs":[],"approvals":[],"jobs":[],"paused":true,
+        "link":{},"goal":null,"limits":{"ready_task_wakes":1},"exceptions":{},
+        "responders":{"lead":null,"configured":{"lead":"","backup":""}}});
+    app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"new"},"usage":[],"records":[],
+        "receipts":[],"activity":[],"projects":[{"id":"new","name":"Fresh start","path":"","active":1,"archived":0}]}}));
+    app
+}
+/// Every page of a project that has nobody on its team yet.
+fn empty_team(name: &str, look: Appearance, size: eframe::egui::Vec2) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut h = ready(fresh(look), save.is_some(), size);
+    h.state_mut().detach();
+    let shot = |h: &mut Harness<'static, Studio>, state: &str| {
+        h.run_steps(6);
+        if let Some(dir) = &save {
+            let file = dir.join(format!("{name}-empty-{state}.png"));
+            h.render().unwrap().save(file).unwrap();
+        }
+    };
+    for page in [
+        "Home", "Board", "Chat", "Live", "Files", "Team", "History", "Settings",
+    ] {
+        h.get_by_label(page).click();
+        shot(&mut h, &page.to_lowercase());
+    }
+    for tab in ["Manager", "Goals", "Agents", "Projects"] {
+        h.get_by_label(tab).click();
+        shot(&mut h, &format!("settings-{}", tab.to_lowercase()));
+    }
+    // Run team says what is missing, and the key beside it opens the form.
+    h.get_by_label("Home").click();
+    h.run_steps(4);
+    // The console has this key twice on Home.
+    h.query_all_by_label("Run team").next().unwrap().click();
+    shot(&mut h, "run");
+    h.get_by_label("Nobody is on the team yet. Add a teammate first.");
+    h.get_by_label("Add teammate").click();
+    shot(&mut h, "add");
+    h.get_by_label("Handle");
+    assert!(h.query_by_label("Dismiss").is_none());
+    // In a small window some keys are further down.
+    h.get_by_label("Cancel").click_accesskit();
+    h.run_steps(4);
+    h.get_by_label("Board").click();
+    h.run_steps(4);
+    h.get_by_label_contains("New task").click();
+    shot(&mut h, "task");
+    h.get_by_label("Discard").click_accesskit();
+    h.run_steps(4);
+
+    // One provider alone cannot start a goal without a folder.
+    h.state_mut().runtime["agents"] =
+        json!({"zoe":{"engine":"opus","paused":false,"state":"idle"}});
+    shot(&mut h, "one-board");
+    h.get_by_label_contains("Without a project folder");
+    h.get_by_label("Link folder");
+    h.state_mut().settings["repository"] = json!("D:/Dev/Projects/Fresh");
+    shot(&mut h, "one-folder");
+    assert!(
+        h.query_by_label_contains("Without a project folder")
+            .is_none()
+    );
+    h.get_by_label("Settings").click();
+    h.run_steps(4);
+    h.get_by_label("Goals").click();
+    h.run_steps(4);
+    h.get_by_label("Peer review").click_accesskit();
+    shot(&mut h, "one-review");
+    h.get_by_label("Skip peer review").click_accesskit();
+    h.run_steps(4);
+    assert!(h.query_by_label("Skip peer review").is_none());
+}
+#[test]
+fn comic_empty_team() {
+    empty_team("comic", look(Style::Comic, false, false), WIDE);
+}
+#[test]
+fn comic_small_empty_team() {
+    empty_team("comic-small", look(Style::Comic, false, false), SMALL);
+}
+#[test]
+fn comic_night_empty_team() {
+    empty_team("comic-night", look(Style::Comic, false, true), WIDE);
+}
+#[test]
+fn console_empty_team() {
+    empty_team("console", look(Style::Console, true, false), WIDE);
+}
+#[test]
+fn console_small_empty_team() {
+    empty_team("console-small", look(Style::Console, true, false), SMALL);
+}
+#[test]
+fn console_black_empty_team() {
+    empty_team("console-black", look(Style::Console, false, false), WIDE);
+}
 /// What came back for review can be read without scrolling, also on a low screen.
 #[test]
 fn a_low_window_shows_the_submission() {

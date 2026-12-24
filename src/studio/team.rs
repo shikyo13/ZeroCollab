@@ -29,6 +29,8 @@ pub struct Mate {
     pub turns: Option<String>,
     /// How it runs, when the room knows.
     pub setup: Option<Setup>,
+    /// Whether it can be taken off the team from here.
+    pub removable: bool,
 }
 pub struct Setup {
     /// Place in `ENGINES`.
@@ -42,6 +44,10 @@ pub struct Setup {
 impl Mate {
     pub fn title(&self) -> String {
         sentence(&self.name)
+    }
+    /// Name of the control that takes it off the team.
+    pub fn remove_key(&self) -> String {
+        format!("Remove {} from the team", self.name)
     }
     /// Name of the control that gives it `look`, which says when it has it.
     pub fn look_key(&self, word: &str, look: Look) -> String {
@@ -97,6 +103,14 @@ pub enum Act {
     Skills,
     /// Stop the agent, or let it go on.
     Halt,
+    /// Ask before it is taken off the team.
+    Remove,
+}
+/// What was pressed where a team grows.
+pub enum Grow {
+    Add,
+    /// Open the team presets.
+    Presets,
 }
 /// Size of an agent's place on the page in one look.
 pub struct Grid {
@@ -105,12 +119,25 @@ pub struct Grid {
     pub shortest: f32,
     pub tallest: f32,
 }
+impl Grid {
+    /// One place as wide as the page.
+    pub const fn whole(shortest: f32, tallest: f32) -> Self {
+        Self {
+            narrowest: f32::INFINITY,
+            gap: 0.,
+            shortest,
+            tallest,
+        }
+    }
+}
 /// Width of the form that sets up an agent.
 const FORM: f32 = 500.;
 /// Most agents side by side.
 const COLUMNS: usize = 4;
 /// Teams larger than this get a field to search them.
 const SEARCHED: usize = 6;
+/// Height of the row over the team.
+const TOP: f32 = 54.;
 
 impl Studio {
     /// Opens Team at one agent.
@@ -145,6 +172,7 @@ impl Studio {
             tasks: format!("{} of {} done", member.done, member.given),
             turns,
             setup: self.setup(info),
+            removable: self.native,
             name: name.to_owned(),
         }
     }
@@ -202,8 +230,19 @@ impl Studio {
     pub(super) fn team_page(&mut self, ui: &mut Ui, p: Paint) {
         let roster = self.roster();
         let searched = roster.len() > SEARCHED;
-        if p.comic() || searched || !self.native {
-            ui.horizontal_wrapped(|ui| {
+        let grid = match p.look.style {
+            Style::Comic => comic::team::GRID,
+            Style::Console => console::team::GRID,
+        };
+        let titled = p.comic() || searched || !self.native;
+        // The key for presets stands over the team unless that would push the
+        // team out of a low window. Then it is in the last place.
+        let over = self.native
+            && !self.nobody()
+            && (titled || ui.available_height() >= grid.shortest + TOP);
+        let mut grow = None;
+        if titled || over {
+            ui.horizontal(|ui| {
                 if p.comic() || !self.native {
                     let name = if self.native { "Team" } else { "Crew" };
                     ui.label(design::page_title(p, name, 25.));
@@ -214,6 +253,14 @@ impl Studio {
                             .hint_text("Find a teammate")
                             .desired_width(203.),
                     );
+                }
+                if over {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.);
+                        if ui.button(presets::NAME).clicked() {
+                            grow = Some(Grow::Presets);
+                        }
+                    });
                 }
             });
             ui.add_space(6.);
@@ -228,16 +275,25 @@ impl Studio {
             .filter(|k| k.to_lowercase().contains(&query))
             .map(|k| self.mate(k))
             .collect();
-        let grid = match p.look.style {
-            Style::Comic => comic::team::GRID,
-            Style::Console => console::team::GRID,
-        };
         let mut chosen = None;
-        let mut add = false;
         egui::ScrollArea::vertical()
             .id_salt("team")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.nobody() {
+                    let known = !self.kept_teams().is_empty();
+                    grow = match p.look.style {
+                        Style::Comic => {
+                            let r = place(ui, &comic::team::INVITING, 1)[0];
+                            comic::team::invite(ui, r, known, &self.art(), p)
+                        }
+                        Style::Console => {
+                            let r = place(ui, &console::team::INVITING, 1)[0];
+                            console::team::invite(ui, r, known, p)
+                        }
+                    };
+                    return;
+                }
                 let places = mates.len() + usize::from(self.native);
                 let cells = place(ui, &grid, places);
                 let art = self.art();
@@ -253,16 +309,18 @@ impl Studio {
                     chosen = chosen.take().or(act.map(|a| (mate.name.clone(), a)));
                 }
                 if let Some(r) = cells.get(mates.len()) {
-                    add = match p.look.style {
+                    let pressed = match p.look.style {
                         Style::Comic => comic::team::recruit(ui, *r, p),
-                        Style::Console => console::team::slot(ui, *r, p),
+                        Style::Console => console::team::slot(ui, *r, !over, p),
                     };
+                    grow = pressed.or(grow.take());
                 }
                 self.contributions(ui, p);
             });
-        if add {
-            self.desk.saved("role");
-            self.desk.form = true;
+        match grow {
+            Some(Grow::Add) => self.recruit(),
+            Some(Grow::Presets) => self.open_presets(),
+            None => {}
         }
         if let Some((name, act)) = chosen {
             self.team_act(&name, act);
@@ -276,11 +334,7 @@ impl Studio {
             Act::Settings => self.edit_member(name),
             Act::Provider(engine) => self.set_provider(name, engine),
             Act::Effort(level) => self.set_effort(name, &level),
-            Act::Look(look) => {
-                if let Err(e) = self.crew.save(name, look, self.preview) {
-                    self.error = e.to_string();
-                }
-            }
+            Act::Look(look) => self.dress(name, look),
             Act::Skills => {
                 self.desk.skills_of(name);
                 self.go(Page::Rooms, "Settings");
@@ -290,6 +344,7 @@ impl Studio {
                 let stopped = self.runtime["agents"][name]["paused"] == true;
                 self.control(if stopped { "resume" } else { "stop" }, name, json!({}));
             }
+            Act::Remove => self.ask_to_remove(name),
         }
     }
     fn edit_member(&mut self, name: &str) {

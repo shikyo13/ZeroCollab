@@ -194,6 +194,8 @@ impl Studio {
         }
         if running {
             self.send(json!({"action":"pause","rev":self.board.revision}));
+        } else if let Some(missing) = self.team_missing() {
+            self.error = missing.words().into();
         } else if self.native {
             self.control("run", "", json!({}));
         } else {

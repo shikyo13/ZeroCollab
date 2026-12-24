@@ -1,6 +1,9 @@
 #![cfg(feature = "preview")]
-use eframe::egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use eframe::egui::{Event, Key, Modifiers, accesskit::Role, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use rusqlite::Connection;
 use std::time::{Duration, Instant};
 use zerocollab::{session::Source, studio::Studio, workspace::room::Room};
@@ -124,4 +127,156 @@ fn chat_mouse_send_preserves_focus_persists_two_posts_and_bounds_composer_height
         send_bounds.max.y <= 800.0 && send_bounds.min.y >= 550.0,
         "40-line draft overflowed or broke composer vertical bounds: send_bounds={send_bounds:?}"
     );
+}
+
+/// Steps the window until the room has answered.
+fn wait_for(
+    h: &mut Harness<'_, Studio>,
+    what: &str,
+    reached: impl Fn(&Harness<'_, Studio>) -> bool,
+) {
+    let deadline = Instant::now() + PATIENCE;
+    while !reached(h) {
+        assert!(Instant::now() < deadline, "Timed out waiting for {what}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.run_steps(3);
+}
+
+/// Types into the field that `find` picks.
+fn write(h: &mut Harness<'_, Studio>, role: Role, label: Option<&str>, text: &str) {
+    match label {
+        Some(label) => h.get_by_role_and_label(role, label).click(),
+        None => h.get_by_role(role).click(),
+    }
+    h.run_steps(2);
+    h.input_mut().events.push(Event::Text(text.into()));
+    h.run_steps(3);
+}
+
+/// The window on a new project, which has nobody on its team.
+fn empty_project(room: std::path::PathBuf) -> Harness<'static, Studio> {
+    drop(Room::open(room.clone(), true).unwrap());
+    let app = Studio::new(Source::Room {
+        path: room,
+        create: false,
+    });
+    let mut h = Harness::builder()
+        .with_size(vec2(1280., 800.))
+        .build_state(|ctx, s: &mut Studio| s.draw(ctx), app);
+    wait_for(&mut h, "the room", |h| {
+        h.state().runtime["agents"].is_object()
+    });
+    h
+}
+
+fn open_page(h: &mut Harness<'_, Studio>, page: &str) {
+    h.get_by_role_and_label(Role::Button, page).click();
+    h.run_steps(4);
+}
+
+/// Presses the lowest key of this name: a form's own, or the one under a page.
+fn press_lowest(h: &mut Harness<'_, Studio>, key: &str) {
+    let lowest = h
+        .query_all_by_role_and_label(Role::Button, key)
+        .max_by(|a, b| a.rect().bottom().total_cmp(&b.rect().bottom()));
+    lowest.unwrap().click();
+    h.run_steps(4);
+}
+
+/// Fills the open form for the first teammate.
+fn first_joins(h: &mut Harness<'_, Studio>, name: &str) {
+    write(h, Role::TextInput, Some("Handle"), name);
+    h.get_by_label("Claude").click();
+    h.run_steps(3);
+    press_lowest(h, "Add teammate");
+    wait_for(h, "the first teammate", |h| {
+        h.state().runtime["responders"]["configured"]["lead"] == name
+    });
+}
+
+/// From an empty project to a goal that can start, each step reached by the key
+/// beside what is missing. Starting it is left out: that would call a provider.
+#[test]
+fn an_empty_project_leads_to_its_first_goal() {
+    let dir = temp_dir();
+    let folder = dir.path().join("work");
+    std::fs::create_dir(&folder).unwrap();
+    let mut h = empty_project(dir.path().join("Studio"));
+
+    open_page(&mut h, "Board");
+    h.get_by_label("Run team").click();
+    h.run_steps(4);
+    assert_eq!(
+        h.query_all_by_label("Nobody is on the team yet. Add a teammate first.")
+            .count(),
+        2
+    );
+    h.query_all_by_label("Add teammate").last().unwrap().click();
+    h.run_steps(4);
+    first_joins(&mut h, "zoe");
+
+    open_page(&mut h, "Board");
+    write(
+        &mut h,
+        Role::MultilineTextInput,
+        None,
+        "Write the first page",
+    );
+    assert!(h.get_by_label("Start goal").accesskit_node().is_disabled());
+    h.get_by_label("Link folder").click();
+    h.run_steps(4);
+    write(
+        &mut h,
+        Role::TextInput,
+        Some("Local folder"),
+        folder.to_str().unwrap(),
+    );
+    h.get_by_label("Link folder").click();
+    wait_for(&mut h, "the linked folder", |h| {
+        h.state().settings["repository"] != ""
+    });
+
+    open_page(&mut h, "Board");
+    assert!(!h.get_by_label("Start goal").accesskit_node().is_disabled());
+}
+
+/// A task that cannot start gives way to the page that fixes it, and what was
+/// typed is still there afterwards.
+#[test]
+fn a_refused_task_makes_room_for_what_is_missing() {
+    let dir = temp_dir();
+    let mut h = empty_project(dir.path().join("Studio"));
+    open_page(&mut h, "Team");
+    press_lowest(&mut h, "Add teammate");
+    first_joins(&mut h, "zoe");
+
+    open_page(&mut h, "Board");
+    h.get_by_label_contains("New task").click();
+    h.run_steps(4);
+    write(&mut h, Role::TextInput, Some("Title"), "Read the logs");
+    h.get_by_label("Zoe").click();
+    h.run_steps(3);
+    for (key, field) in [("Link folder", "Local folder"), ("Add teammate", "Handle")] {
+        h.get_by_label("Create and run").click();
+        wait_for(&mut h, "the refusal", |h| {
+            h.query_by_label("Dismiss").is_some()
+        });
+        press_lowest(&mut h, key);
+        assert!(h.query_by_label("Create and run").is_none());
+        write(&mut h, Role::TextInput, Some(field), "typed");
+        let typed = h.get_by_role_and_label(Role::TextInput, field).value();
+        assert_eq!(typed.as_deref(), Some("typed"));
+        if field == "Handle" {
+            h.get_by_label("Cancel").click();
+            h.run_steps(4);
+        }
+
+        open_page(&mut h, "Board");
+        h.get_by_label_contains("New task").click();
+        h.run_steps(4);
+        let title = h.get_by_role_and_label(Role::TextInput, "Title").value();
+        assert_eq!(title.as_deref(), Some("Read the logs"));
+    }
 }

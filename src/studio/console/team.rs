@@ -4,7 +4,8 @@ use super::{
     super::{
         crew,
         home::Art,
-        team::{Act, ENGINES, Grid, Mate, Setup, effort_name},
+        presets, start,
+        team::{Act, ENGINES, Grid, Grow, Mate, Setup, effort_name},
     },
     *,
 };
@@ -17,6 +18,8 @@ pub const GRID: Grid = Grid {
     shortest: 628.,
     tallest: 660.,
 };
+/// The page of a team that has nobody yet, low enough for a small window.
+pub const INVITING: Grid = Grid::whole(300., 620.);
 /// Room between a module's edge and its parts.
 const PAD: f32 = 20.;
 /// The lens, and the face behind it.
@@ -29,6 +32,8 @@ const TURN: f32 = 0.25;
 const PRINT: f32 = 14.;
 const LINE: f32 = 19.;
 const KEY: f32 = 36.;
+/// The key beside the lens that takes the agent off the team.
+const REMOVE: f32 = 34.;
 
 pub fn unit(ui: &Ui, r: Rect, n: usize, mate: &Mate, art: &Art, p: Paint) -> Option<Act> {
     let g = ui.painter();
@@ -86,6 +91,12 @@ pub fn unit(ui: &Ui, r: Rect, n: usize, mate: &Mate, art: &Art, p: Paint) -> Opt
     act = finish(ui, inner, y, mate, p).or(act);
     if mate.setup.is_some() {
         act = keys(ui, inner, mate, p).or(act);
+    }
+    if mate.removable {
+        let corner = rect(inner.right() - REMOVE, inner.top() + 29., REMOVE, REMOVE);
+        if symbol_key(ui, corner, "Remove", &mate.remove_key(), p) {
+            act = Some(Act::Remove);
+        }
     }
     act
 }
@@ -293,8 +304,9 @@ fn keys(ui: &Ui, inner: Rect, mate: &Mate, p: Paint) -> Option<Act> {
     legend(ui, r, word, &name, mate.stopped, p).then_some(Act::Halt)
 }
 
-/// The empty bay at the end of the rack. Returns whether one is to be added.
-pub fn slot(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// The empty bay at the end of the rack, with a key for the presets when they
+/// have no other place.
+pub fn slot(ui: &mut Ui, r: Rect, with_presets: bool, p: Paint) -> Option<Grow> {
     let r = r.shrink(1.);
     let edge = Stroke::new(2_f32, design::alpha(p.ink, 90));
     let corners = [
@@ -307,5 +319,66 @@ pub fn slot(ui: &mut Ui, r: Rect, p: Paint) -> bool {
     ui.painter()
         .extend(Shape::dashed_line(&corners, edge, 7., 5.));
     let key = Rect::from_center_size(r.center(), vec2(156., 44.));
-    legend(ui, key, "+ Add teammate", "Add teammate", false, p)
+    if with_presets {
+        let below = key.translate(vec2(0., key.height() + 12.));
+        if legend(ui, below, presets::NAME, presets::NAME, false, p) {
+            return Some(Grow::Presets);
+        }
+    }
+    legend(ui, key, "+ Add teammate", "Add teammate", false, p).then_some(Grow::Add)
+}
+
+/// The whole page of a team that has nobody yet: a module whose lenses are
+/// dark. With `known` teams kept as presets there is a key for them too.
+pub fn invite(ui: &mut Ui, r: Rect, known: bool, p: Paint) -> Option<Grow> {
+    const LENSES: usize = 3;
+    const GLASS: Vec2 = vec2(470., 70.);
+    const KEY: Vec2 = vec2(220., 46.);
+    const GAP: f32 = 18.;
+    let g = ui.painter();
+    module(g, r, p);
+    screws(g, r, p);
+    let inner = r.shrink2(vec2(PAD, 14.));
+    heading(
+        g,
+        inner,
+        ["00", "Team", "Nobody yet"],
+        Some((GREEN, false)),
+        p,
+    );
+    // Lenses, display and key stand together in the middle. A low window
+    // gets smaller lenses, so the key stays in sight.
+    let below = inner.with_min_y(inner.top() + 26.);
+    let lens = LENS.min(below.height() - GLASS.y - KEY.y - GAP * 2.);
+    let tall = lens + GLASS.y + KEY.y + GAP * 2.;
+    let top = below.center().y - tall / 2.;
+    let apart = lens * 1.3;
+    for i in 0..LENSES {
+        let x = inner.center().x + (i as f32 - (LENSES - 1) as f32 / 2.) * apart;
+        eye(g, pos2(x, top + lens / 2.), lens, GREEN, false, p);
+    }
+    let size = vec2(GLASS.x.min(inner.width()), GLASS.y);
+    let glass =
+        Rect::from_center_size(pos2(inner.center().x, top + lens + GAP + size.y / 2.), size);
+    display(g, glass, p);
+    lit_text(
+        g,
+        glass.shrink2(vec2(16., 14.)),
+        start::INVITATION,
+        15.,
+        AMBER,
+        4,
+    );
+    let key = Rect::from_center_size(
+        pos2(inner.center().x, glass.bottom() + GAP + KEY.y / 2.),
+        KEY,
+    );
+    let aside = if known { (KEY.x + GAP) / 2. } else { 0. };
+    let first = key.translate(vec2(-aside, 0.));
+    let add = design::action(ui, first, "Add teammate", "", p, true);
+    let second = key.translate(vec2(aside, 0.));
+    if known && design::action(ui, second, presets::OFFER, "", p, false) {
+        return Some(Grow::Presets);
+    }
+    add.then_some(Grow::Add)
 }

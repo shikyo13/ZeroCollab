@@ -19,6 +19,7 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
     }
     ensure!(paused(dst)?, "Pause the project first");
     ensure!(!dst.query_row("SELECT EXISTS(SELECT 1 FROM work UNION ALL SELECT 1 FROM posts UNION ALL SELECT 1 FROM records)",[],|r|r.get::<_,bool>(0))?,"Choose an empty project for this import");
+    let unled = members::leader(c).is_none();
     let folder = path.is_dir();
     let mut links = vec![];
     let mut entries = 0usize;
@@ -134,6 +135,9 @@ pub(super) fn import(dst: &Connection, c: &mut V, file: &str) -> Result<()> {
         !links.is_empty() || entries + messages != 0,
         "No project records found"
     );
+    if unled {
+        members::first_lead(c, &chosen_lead(dst)?);
+    }
     let (saved,expected):(i64,Option<i64>)=dst.query_row(
         "SELECT (SELECT count(*) FROM archived_cards), max(CAST(doc AS INTEGER)) FROM imported WHERE section='archived_tasks' AND json_type(doc)='integer'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if let Some(expected) = expected.filter(|n| *n != saved) {
@@ -195,6 +199,18 @@ fn source_record(dst: &Connection, section: &str, doc: &V) -> Result<()> {
         params![section, doc.to_string()],
     )?;
     Ok(())
+}
+
+/// The lead and backup its owner had chosen, if the project recorded any.
+fn chosen_lead(dst: &Connection) -> Result<V> {
+    let doc: Option<String> = dst
+        .query_row(
+            "SELECT doc FROM imported WHERE section='responders' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(doc.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
 }
 
 fn roster(dst: &Connection, c: &mut V, doc: &V) -> Result<()> {

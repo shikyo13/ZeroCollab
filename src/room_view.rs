@@ -472,19 +472,12 @@ impl Room {
         state["project_name"] = project["name"].clone();
         let mut audit = c["audit"].clone();
         audit["project_id"] = json!(self.id);
-        let first = [text(&c, "lead"), text(&c, "backup")]
-            .into_iter()
-            .chain(
-                cfg.as_object()
-                    .into_iter()
-                    .flat_map(|o| o.keys().map(String::as_str)),
-            )
-            .find(|a| enabled(&c, a) && !is_paused);
+        let first = ops::lead(&c).ok().filter(|_| !is_paused);
         #[cfg(windows)]
         let release_manager = release::manager(db).unwrap_or_default();
         #[cfg(not(windows))]
         let release_manager = String::new();
-        let runtime = json!({"release_manager":release_manager,"agents":cfg,"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        let runtime = json!({"release_manager":release_manager,"agents":cfg,"looks":c["looks"],"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
         let folders = rows(
             &self.catalog.db,
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",
@@ -500,7 +493,7 @@ impl Room {
         publish(json!({"type":"settings","data":settings}))?;
         publish(json!({"type":"runtime_state","data":runtime}))?;
         publish(
-            json!({"type":"management","data":{"audit":audit,"projects":projects,"usage":usage,"records":records,"receipts":receipts,"activity":tools,"tools":["Tasks","Delegation","Reviews","Check-ins","Goals","Chat","Handoffs","Evidence","Decisions","Memory"]}}),
+            json!({"type":"management","data":{"audit":audit,"projects":projects,"presets":self.presets()?,"usage":usage,"records":records,"receipts":receipts,"activity":tools,"tools":["Tasks","Delegation","Reviews","Check-ins","Goals","Chat","Handoffs","Evidence","Decisions","Memory"]}}),
         )?;
         publish(
             json!({"type":"scene","data":{"project_id":self.id,"agents":people,"interactions":links}}),

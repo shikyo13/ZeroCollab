@@ -175,15 +175,17 @@ impl Studio {
             ui.horizontal_wrapped(|ui| open = !self.form_keys(ui, p, editing));
         });
         if !self.pending && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // What was typed for a new task waits for the next time.
-            if editing {
-                open = false;
-            } else {
-                self.creating = false;
-            }
+            self.put_form_away();
         }
         if !open {
             self.creating = false;
+            self.draft = Draft::default();
+        }
+    }
+    /// Closes the form. What was typed for a new task waits for the next time.
+    pub(super) fn put_form_away(&mut self) {
+        self.creating = false;
+        if self.draft.editing.is_some() {
             self.draft = Draft::default();
         }
     }

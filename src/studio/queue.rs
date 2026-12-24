@@ -156,6 +156,10 @@ impl Studio {
             },
         };
         let chat = if job["chat"] == 1 { ", from Chat" } else { "" };
+        // A goal nobody is left to lead waits without a name.
+        if who.is_empty() {
+            return doing;
+        }
         format!("{}: {doing}{chat}", sentence(who))
     }
     /// How the queue is run: by this computer, a paired one or over the network.

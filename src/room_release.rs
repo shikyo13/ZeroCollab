@@ -236,6 +236,14 @@ pub(super) fn assign(db: &Connection, c: &V, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// The right to release ends when its holder leaves the project.
+pub(super) fn revoke(db: &Connection, c: &V, agent: &str) -> Result<()> {
+    if root_for(db)?.join("updates.sqlite").is_file() && Store::open(db)?.grant()?.0 == agent {
+        assign(db, c, "")?;
+    }
+    Ok(())
+}
+
 pub(super) fn stop(db: &Connection, actor: &str) -> Result<()> {
     if !root_for(db)?.join("updates.sqlite").is_file() {
         return Ok(());

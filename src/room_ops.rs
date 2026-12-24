@@ -9,22 +9,18 @@ fn owner(db: &Connection, id: &str) -> Result<String> {
     .context("This task is no longer open")
 }
 pub(super) fn lead(c: &V) -> Result<&str> {
-    [text(c, "lead"), text(c, "backup")]
-        .into_iter()
-        .chain(
-            c["agents"]
-                .as_object()
-                .into_iter()
-                .flat_map(|o| o.keys().map(String::as_str)),
-        )
-        .find(|k| enabled(c, k))
-        .context("Choose an available manager")
+    start::check(start::team(&c["agents"]))?;
+    members::heir(&c["agents"], text(c, "lead"), text(c, "backup"))
+        .filter(|k| enabled(c, k))
+        .context("Choose a lead who is not stopped")
 }
-fn agents(c: &V, name: &str) -> Result<()> {
-    ensure!(
-        c["agents"].get(name).is_some(),
-        "Choose a member of this room"
-    );
+pub(super) fn agents(c: &V, name: &str) -> Result<()> {
+    if !members::member(c, name) {
+        // On an empty team no name helps, so the refusal says that instead.
+        start::check(start::team(&c["agents"]).filter(|m| *m == start::Missing::Teammate))?;
+        ensure!(!name.is_empty(), "Choose a teammate first");
+        bail!("@{name} is not on the team");
+    }
     Ok(())
 }
 pub(super) fn ticket(
@@ -91,7 +87,8 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
         {
             recipients.clear();
         } else {
-            ensure!(!recipients.is_empty() && cmd["confirmed_team"] == json!(recipients),
+            start::check(start::team(&c["agents"]))?;
+            ensure!(cmd["confirmed_team"] == json!(recipients),
                 "Confirm the current team before asking everyone");
         }
     } else {
@@ -251,7 +248,6 @@ fn delete_card(db: &Connection, c: &mut V, id: &str, mut undo: V) -> Result<()> 
         [id], |r| r.get(0),
     )?;
     undo["edges"] = serde_json::from_str(&links)?;
-    undo["owner"] = json!(db.query_row("SELECT owner FROM work WHERE id=?1", [id], |r| r.get::<_, String>(0))?);
     if c["goal"]["id"] == id {
         undo["goal"] = c["goal"].take();
     }
@@ -327,20 +323,26 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         let note = text(cmd, "update");
         ensure!(!note.trim().is_empty(), "Provide feedback to the editor");
         let reviewer:String=db.query_row("SELECT actor FROM receipts WHERE task=?1 AND run=?2 AND phase='review' ORDER BY turn DESC LIMIT 1",params![id,text(&edit,"run")],|row|row.get(0))?;
+        // A reviewer who left is replaced by whoever the editor hands it to.
+        let reviewer = Some(reviewer).filter(|k| members::member(c, k));
         let worker = owner(db, &id)?;
         ensure!(
-            enabled(c, &reviewer) && reviewer != worker && scheduler::task_turns(db, c, &id)? != 1,
+            reviewer.as_deref().is_none_or(|k| enabled(c, k) && k != worker)
+                && scheduler::task_turns(db, c, &id)? != 1,
             "Enable the original reviewer and allow two turns to revise a file"
         );
-        scheduler::enqueue(
-            db,
-            c,
-            &id,
-            &worker,
-            ("correct", "File revision requested"),
-            0,
-            &json!({"worker":worker,"reviewer":reviewer,"findings":note,"replacement":edit["candidate"]}),
-        )?;
+        // Without an owner the card is open again and keeps the feedback.
+        if !worker.is_empty() {
+            scheduler::enqueue(
+                db,
+                c,
+                &id,
+                &worker,
+                ("correct", "File revision requested"),
+                0,
+                &json!({"worker":worker,"reviewer":reviewer,"findings":note,"replacement":edit["candidate"]}),
+            )?;
+        }
     }
     if cmd.get("labels").is_some() {
         let labels = strings(cmd, "labels")?;
@@ -393,6 +395,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 db.execute("UPDATE jobs SET due=unixepoch() WHERE task=?1", [id])? == 1,
                 "Turn already finished"
             );
+            scheduler::redirect(db, id)?;
             decisions::revisit(db, c, id)?;
         }
         "pause_task" => {
@@ -433,7 +436,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         V::Null
                     } else {
                         db.query_row(
-                            "SELECT json_object('task',w.id,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
+                            "SELECT json_object('task',w.id,'owner',w.owner,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
                              'archived',EXISTS(SELECT 1 FROM archived_cards a WHERE a.task=w.id),\
                              'handoff',(SELECT recipient FROM handoff h WHERE h.task=w.id),\
                              'job',(SELECT json_object('id',j.id,'phase',j.phase,'actor',j.actor,'state',j.state,'token',j.token,'due',j.due,'info',j.info) FROM jobs j WHERE j.task=w.id)) \
@@ -495,6 +498,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         };
                         goal_tree(db, c, id, action)?;
                         if action == "resume" {
+                            members::settle_goal(db, c)?;
                             db.execute("UPDATE jobs SET state='queued',due=unixepoch() WHERE task=?1 AND state='blocked'",[id])?;
                             // Resuming reopens paused cards in the tree; the goal card stays where it was put.
                             db.execute("UPDATE work SET status='working' WHERE id=?1", [id])?;
@@ -510,6 +514,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     check_dependencies(db, id)?;
                     check_scopes(db, id)?;
                     activity(db, id, "user", op, &format!("{current} → {desired}"))?;
+                    members::settle_card(db, c, id)?;
                     if undo.is_object() {
                         let mut undo = undo;
                         undo["changed"] = json!(revision(db)?);
@@ -542,7 +547,6 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             let status = text(&u, "status");
             if u["moved_to"] == "deleted" {
                 db.execute("DELETE FROM deleted_cards WHERE task=?1", [id])?;
-                db.execute("UPDATE work SET owner=?2 WHERE id=?1", params![id, text(&u, "owner")])?;
                 db.execute("INSERT INTO edge SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1)", [u["edges"].to_string()])?;
                 if u["goal"].is_object() {
                     ensure!(c["goal"].is_null(), "Another goal has started");
@@ -555,7 +559,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     }
                 }
             }
-            db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5 WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str()])?;
+            // An undo kept by an earlier version names the owner only for a deleted card.
+            db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5,owner=coalesce(?6,owner) WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str(),u["owner"].as_str()])?;
             db.execute("DELETE FROM jobs WHERE task=?1 AND state!='running'", [id])?;
             let j = &u["job"];
             if j.is_object() {
@@ -576,6 +581,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 format!("Undo: {} → {status}", text(&u, "moved_to"))
             };
             activity(db, id, "user", "move_card", &undone)?;
+            members::settle_card(db, c, id)?;
             return Ok(());
         }
         "exception" => {
@@ -645,6 +651,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             );
             let on = audit["enabled"] == true;
             if on {
+                start::check(start::team(&c["agents"]))?;
                 ensure!(enabled(c, a), "Choose an active lead");
             }
             c["lead"] = json!(a);
@@ -675,7 +682,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             agents(c, agent)?;
             c["agents"][agent]["paused"] = json!(op == "stop");
             if op == "stop" {
-                scheduler::interrupt(db, agent, "Teammate stopped")?;
+                scheduler::interrupt(db, agent, scheduler::STOPPED)?;
             }
         }
         "team_draft" => requests::draft(db, c, agent, b)?,
@@ -684,6 +691,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             label(name)?;
             let engine = text(b, "engine");
             let editing = op == "edit_member";
+            let unled = members::leader(c).is_none();
             let mut member = if editing {
                 agents(c, name)?;
                 let mut old = c["agents"][name].clone();
@@ -715,6 +723,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             }
             c["agents"][name] = member;
             c["agents"][name]["role"] = json!(msg);
+            if unled {
+                members::first_lead(c, &V::Null);
+            }
         }
         "skill" => {
             agents(c, agent)?;
@@ -735,6 +746,11 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     text(b, "phase")
                 ),
             )?;
+            return Ok(());
+        }
+        "look" => {
+            agents(c, agent)?;
+            c["looks"][agent] = presets::look(&b["look"])?;
             return Ok(());
         }
         "role" => {
@@ -873,13 +889,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 let project = b["folder"].is_string();
                 let budget = b["max_rounds"].as_i64().unwrap_or(0);
                 ensure!(budget >= 0, "Choose a valid turn count");
-                let phase = if project {
-                    "project"
-                } else if (1..3).contains(&budget) {
-                    "answer"
-                } else {
-                    "delegate"
-                };
+                let phase = start::goal_phase(project, budget);
                 c["goal"] = json!({"id":task,"owner":who,"text":msg,"status":"active","rounds":0,"max_rounds":budget,"folder":b["folder"]});
                 scheduler::enqueue(
                     db,
@@ -906,6 +916,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         )? == 1,
                         "No active project goal"
                     );
+                    scheduler::redirect(db, task)?;
                     c["goal"]["direction"] = json!(note);
                     decisions::revisit(db, c, task)?;
                     c["goal"]["direction_id"] = json!(activity(db, task, "user", "steer", note)?);
@@ -918,6 +929,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     "block" => "blocked",
                     _ => bail!("Unsupported goal action"),
                 };
+                if action == "resume" {
+                    members::settle_goal(db, c)?;
+                }
                 goal_tree(db, c, task, action)?;
                 if matches!(action, "block" | "complete") {
                     ensure!(!text(b, "evidence").is_empty(), "Evidence required");

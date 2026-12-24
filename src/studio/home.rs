@@ -177,6 +177,8 @@ impl Studio {
                 "Queued"
             };
             (state, field(job, "title").into(), "Open queue")
+        } else if self.nobody() {
+            ("Team", String::new(), "Add a teammate")
         } else if total == 0 {
             ("Board", "No tasks yet".to_owned(), "Create a task")
         } else {
@@ -189,6 +191,8 @@ impl Studio {
             project: self.project_name(),
             goal: if active && !field(goal, "text").is_empty() {
                 plain(field(goal, "text"))
+            } else if subject.is_empty() {
+                start::INVITATION.into()
             } else {
                 format!("{state}: {subject}")
             },
@@ -382,6 +386,7 @@ impl Studio {
     fn choose(&mut self, choice: Choice, home: &Home) {
         match choice {
             Choice::Next => match home.next {
+                "Add a teammate" => self.recruit(),
                 "Create a task" => self.new_task(),
                 "Watch progress" => self.page = Page::Live,
                 "View tasks" => self.page = Page::Board,
@@ -414,10 +419,7 @@ impl Studio {
                 self.control(if stopped { "resume" } else { "stop" }, &name, json!({}));
             }
             Choice::Run => self.toggle_run(),
-            Choice::Projects => {
-                self.page = Page::Rooms;
-                self.admin.tab = 5;
-            }
+            Choice::Projects => self.open_projects(),
             Choice::Personal => self.open_personal(),
         }
     }

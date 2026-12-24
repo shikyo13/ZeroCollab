@@ -7,6 +7,7 @@ use super::{
     pace::unix_now,
     *,
 };
+use crate::workspace::room::start::Missing;
 use egui::{ScrollArea, TextEdit, vec2};
 
 /// Page width at which chats and teammates get a column of their own.
@@ -268,9 +269,12 @@ impl Studio {
             self.desk.chat_editor = 1;
         }
         ui.add_space(12.);
-        ui.label(design::title("Ask", 20.));
+        let team = self.members();
+        if !team.is_empty() {
+            ui.label(design::title("Ask", 20.));
+        }
         let mut asked = None;
-        for (i, m) in self.members().iter().enumerate() {
+        for (i, m) in team.iter().enumerate() {
             let r = if p.comic() {
                 block(ui, CARD)
             } else {
@@ -609,20 +613,30 @@ impl Studio {
                 });
             });
     }
+    /// Whom a message without a name goes to. On an empty team it is a note.
+    fn route(&self) -> usize {
+        if self.nobody() { 0 } else { self.desk.route }
+    }
     /// Who answers the message, and the message it quotes.
     fn routes(&mut self, ui: &mut egui::Ui, p: Paint) {
+        let nobody = self.nobody();
+        if nobody {
+            self.missing_note(ui, p, Missing::Teammate, None);
+        }
+        let chosen = self.route();
         ui.horizontal_wrapped(|ui| {
             let manager = self.runtime["responders"]["lead"]
                 .as_str()
                 .map_or("Ask manager".to_owned(), |n| format!("Ask @{n}"));
-            for (id, label) in [
+            let routes = [
                 (1, manager.as_str()),
                 (2, "Ask team"),
                 (DECISION, "Team decision"),
                 (0, "Just post"),
-            ] {
+            ];
+            for (id, label) in routes.into_iter().filter(|(id, _)| *id == 0 || !nobody) {
                 let free = id != DECISION || self.settings["panel"].is_null();
-                let key = design::toggle(self.desk.route == id, label);
+                let key = design::toggle(chosen == id, label);
                 if ui.add_enabled(!self.pending && free, key).clicked() {
                     if id == 0 {
                         self.desk.quote = None;
@@ -630,7 +644,7 @@ impl Studio {
                     self.desk.route = id;
                 }
             }
-            if self.desk.route == DECISION {
+            if chosen == DECISION {
                 design::tick(ui, p, &mut self.desk.manual_rounds, "Pause between rounds");
             }
             if let Some(n) = self.desk.quote {
@@ -645,7 +659,9 @@ impl Studio {
     /// The field for the message, which leaves `keys` free at its right.
     fn message_field(&mut self, ui: &mut egui::Ui, keys: f32) -> egui::Response {
         let width = (ui.available_width() - keys).max(NARROWEST);
-        let hint = if self.native {
+        let hint = if self.nobody() {
+            "Write a note"
+        } else if self.native {
             "Message or @mention"
         } else if self.hosted {
             "Message this room. Mentions can wake teammates."
@@ -732,9 +748,10 @@ impl Studio {
     }
     /// The send key, which names who will answer.
     fn send_key(&mut self, ui: &mut egui::Ui, edit: &egui::Response, p: Paint, available: bool) {
+        let route = self.route();
         let addresses = if self.native {
             complete_address(ui, edit, &mut self.message, &self.runtime["agents"]);
-            let standing = ["", "manager", "all", "all"][self.desk.route];
+            let standing = ["", "manager", "all", "all"][route];
             crate::mentions::addresses(&self.runtime["agents"], &self.message, standing)
         } else {
             Vec::new()
@@ -749,7 +766,7 @@ impl Studio {
             .filter(|(_, a)| a["paused"] == false)
             .map(|(n, _)| n.clone())
             .collect();
-        let panel = self.native && self.desk.route == DECISION;
+        let panel = self.native && route == DECISION;
         let unanswered = address.is_empty();
         let ready = available
             && !self.dictating()

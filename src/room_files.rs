@@ -127,7 +127,7 @@ impl<'a> Git<'a> {
         ensure!(
             out.status.success(),
             "Git {} failed. {}",
-            args[0],
+            args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
         );
         write?;
@@ -880,6 +880,10 @@ impl Room {
             ensure!(!editable.is_empty(), "Select at least one editable file");
             let c = config(&tx)?;
             let lead = ops::lead(&c)?;
+            ensure!(
+                !start::alone(&c["agents"], lead),
+                "A teammate from another provider checks every file change, and none is available. Add one first."
+            );
             let s = &originals[0];
             let path = paths[0];
             let bundle =
@@ -1072,6 +1076,27 @@ pub(super) fn checkout_plan(db: &Connection, root: &str, actor: &str) -> Result<
     Ok(
         json!({"path":path,"branch":format!("zerocollab/{suffix}"),"owner":actor,"source":root,"moved":source_key!=root}),
     )
+}
+
+/// Notes what an agent's checkout holds that the project does not have: files
+/// that were never committed, and commits missing from the project's branch.
+pub(super) fn survey(plan: &mut V) -> Result<()> {
+    let own = Git::open(text(plan, "path"))?;
+    let branch = own.line(&["branch", "--show-current"], None)?;
+    // Without the optional lock this cannot get in the way of other Git work.
+    let status = ["--no-optional-locks", "status", "--porcelain=v1", "-z"];
+    let changed = own.run(
+        &[&status[..], &["--no-renames", "--untracked-files=normal"]].concat(),
+        None,
+    )?;
+    let base = format!("^{}", Git::open(text(plan, "source"))?.head()?);
+    let ahead = own.line(&["rev-list", "--count", "HEAD", &base], None)?;
+    if !branch.is_empty() {
+        plan["branch"] = json!(branch);
+    }
+    plan["uncommitted"] = json!(changed.split(|b| *b == 0).filter(|s| !s.is_empty()).count());
+    plan["unmerged"] = json!(ahead.parse::<u64>()?);
+    Ok(())
 }
 
 pub(super) fn checkout(plan: &V) -> Result<PathBuf> {

@@ -23,14 +23,24 @@ fn tools() -> &'static [V] {
 fn turn_tool() -> V {
     json!({
         "name":"room_turn",
-        "description":"Choose the next operation for your current turn. Speak normally in your final reply. The room applies the operation with the completed reply. Use handoff with to, delegate with tasks for parallel work, continue with optional wait_seconds, finish, block, panel, deliver, approve or revise. In a voting round use vote with YES, NO or ABSTAIN. A later call replaces this turn's previous choice.",
+        "description":"Choose the next operation for your current turn. Speak normally in your final reply. The room applies the operation with the completed reply. Use handoff with to, delegate with tasks to put teammates to work, continue with optional wait_seconds, finish, block, panel, deliver, approve or revise. In a voting round use vote with YES, NO or ABSTAIN. A later call replaces this turn's previous choice. Delegate is the exception: its assignments start at once, all together, while you go on, and stay started whatever you choose later. The answer says where each one stands. If one cannot start, none does and the error says why. Repeating a call starts nothing twice.",
         "inputSchema":{
             "type":"object",
             "properties":{
                 "action":{"type":"string","enum":["handoff","delegate","continue","finish","block","panel","deliver","approve","revise","vote"]},
                 "to":{"type":"string","description":"Team handle for a handoff, delegation or reviewer"},
-                "wait_seconds":{"type":"integer"},
-                "tasks":{"type":"array","items":{"type":"object"},"description":"Each assignment has to, title, details and optional paths"},
+                "wait_seconds":{"type":"integer","description":"When to wake you again after continue or handoff. While assignments are open their results wake you instead."},
+                "tasks":{"type":"array","description":"Assignments for delegate. Name a card that is already on the board with task_id: it gets its owner and its turn, and keeps its title, text, labels, priority and history. What you add in details is kept as the assignment. Without task_id a new card is made from title and details.","items":{"type":"object","properties":{
+                    "to":{"type":"string","description":"Team handle"},
+                    "task_id":{"type":"string","description":"A card on the board. Never describe an existing card as a new one."},
+                    "title":{"type":"string"},
+                    "details":{"type":"string"},
+                    "paths":{"type":"array","items":{"type":"string"}},
+                    "depends_on":{"type":"array","items":{"type":"string"},"description":"Card ids that have to be done first"},
+                    "labels":{"type":"array","items":{"type":"string"},"description":"New cards only"},
+                    "priority":{"type":"integer","description":"1 to 5, new cards only"},
+                    "next_action":{"type":"string"}
+                },"required":["to"]}},
                 "accept":{"type":"boolean"},
                 "vote":{"type":"string","enum":["YES","NO","ABSTAIN"]},
                 "text":{"type":"string","description":"Optional explicit work result or panel question. Otherwise the final message is used."},
@@ -67,7 +77,7 @@ pub fn project_tools() -> V {
                 "Save progress, memory, reference, decision, spec, blocker or handoff in this project. During a private panel round your update is sealed with your position."
             }
             "room_task" => {
-                "Get, create, claim, update, delegate, accept or release a task. Set next_action_state to ready to schedule an owner. Delegating the running task creates a child assignment and preserves this turn. Delegating another card offers a transfer until its recipient accepts. During an independent round, changes are held for reveal."
+                "Get, create, claim, update, delegate, offer, accept or release a task. Delegate puts a teammate (owner) to work at once while your turn goes on: with task_id on that card of the board, which keeps its title, text, labels, priority and history, or without task_id on a new card from title and details. The answer says where it stands, and repeating it starts nothing twice. An owner or the status working alone starts nobody. Set next_action_state to ready to schedule a card's own owner. Offer proposes one of your cards to a teammate, who has to accept it. During an independent round, changes are held for reveal."
             }
             "room_review" => {
                 "Request independent review with reviewer, text, task_id, revision and optionally files in your project. Inspect captured copies using room_read section review_artifact and query <id>:<path>. Respond with review_id, exact revision, text and verdict, or cancel. Requests during private rounds wait for reveal."
@@ -469,6 +479,8 @@ mod tests {
         assert_eq!(arguments("room_turn", handoff.clone()).unwrap(), handoff);
         assert!(arguments("room_turn", json!({})).is_err());
         assert!(arguments("room_turn", json!({"action":"vote","vote":"maybe"})).is_err());
+        let hand_out = json!({"action":"delegate","tasks":[{"to":"opus","task_id":"d68905b1178a"}]});
+        assert_eq!(arguments("room_turn", hand_out.clone()).unwrap(), hand_out);
     }
 
     #[test]

@@ -29,7 +29,10 @@ pub(crate) fn choices(agents: &V) -> Vec<&str> {
     {
         names.push("neon");
     }
-    names.extend(["manager", "all"]);
+    // On an empty team there is nobody to call.
+    if !names.is_empty() {
+        names.extend(["manager", "all"]);
+    }
     names
 }
 

@@ -16,6 +16,7 @@ mod finder;
 mod handoff;
 mod history;
 mod home;
+mod leave;
 #[cfg(test)]
 mod interaction_tests;
 mod looks;
@@ -26,12 +27,14 @@ mod page_turn;
 pub use looks::{Appearance, Style};
 mod poses;
 mod preferences;
+mod presets;
 mod prose;
 mod queue;
 mod resources;
 mod rooms;
 mod shell;
 mod stage;
+mod start;
 mod story;
 mod task;
 mod task_form;
@@ -152,6 +155,8 @@ pub struct Studio {
     pub page: Page,
     files: files::Files,
     admin: rooms::RoomControls,
+    leaving: Option<leave::Leaving>,
+    presets: presets::Presets,
     crew: crew::Crew,
     cast: design::Cast,
     latest: Arc<V>,
@@ -255,6 +260,8 @@ impl Studio {
             page: if hosted { Page::Board } else { Page::Overview },
             files: files::Files::default(),
             admin: rooms::RoomControls::default(),
+            leaving: None,
+            presets: Default::default(),
             crew: crew::Crew::default(),
             cast: design::Cast::new(),
             latest: Arc::new(V::Null),
@@ -591,6 +598,8 @@ impl Studio {
         self.views = views::Views::default();
         self.finder = finder::Finder::default();
         self.runtime = V::Null;
+        self.leaving = None;
+        self.presets = Default::default();
         self.settings = V::Null;
         self.selected.clear();
         self.channel.clear();
@@ -692,7 +701,9 @@ impl Studio {
                 if self.admin.limit.as_ref() == Some(&self.runtime["limits"]) {
                     self.admin.limit = None;
                 }
-                self.runtime = data;
+                let before = std::mem::replace(&mut self.runtime, data);
+                self.crew.follow(&self.runtime["looks"]);
+                self.forget_absent(&before);
             }
             "settings" => {
                 if self.native {
@@ -849,6 +860,10 @@ impl Studio {
                             data
                         };
                     }
+                } else if v["stream"] == self.board.stream && v["op"] == "member" {
+                    self.leave_facts(data);
+                } else if v["stream"] == self.board.stream && v["op"] == "members" {
+                    self.presets.receive(data);
                 } else if v["stream"] == self.board.stream && v["op"] == "journal" {
                     if data["detail"].is_object() {
                         self.desk.detail = data["detail"].clone();
@@ -906,6 +921,7 @@ impl Studio {
                     "project_add" => {
                         self.admin.project_name.clear();
                         self.admin.repo.clear();
+                        self.admin.preset.clear();
                     }
                     "review" | "followup" => {
                         self.note.clear();
@@ -916,6 +932,8 @@ impl Studio {
                         self.admin.exceptions.remove(&self.admin.saving_exception);
                     }
                     "edit_member" => self.desk.saved("role"),
+                    crate::workspace::room::members::LEFT => self.leaving = None,
+                    op if op.starts_with("preset_") => self.presets.saved(op),
                     "spec" | "memory" | "decision" | "reference" | "blocker" | "add_member"
                     | "role" | "channel" | "resolve" | "project_rename" | "repository"
                     | "rename_chat" | "import_legacy" => self.desk.saved(field(&v, "op")),
@@ -1384,14 +1402,7 @@ impl Studio {
         if !self.error.is_empty() {
             egui::TopBottomPanel::bottom("error")
                 .frame(Frame::new().fill(p.rail).inner_margin(10))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Dismiss").clicked() {
-                            self.error.clear();
-                        }
-                        ui.colored_label(p.stages[2], &self.error);
-                    });
-                });
+                .show(ctx, |ui| self.refusal(ui, p));
         }
         let place = self.task_place(ctx.content_rect().size());
         if place == Some(task::Place::Beside) {
@@ -1476,6 +1487,8 @@ impl Studio {
         if self.creating {
             self.compose(ctx, p);
         }
+        self.leave_window(ctx, p);
+        self.preset_window(ctx, p);
         if let Some(tex) = &self.zoom {
             /// Share of the window an enlarged picture may fill.
             const FILL: f32 = 0.82;

@@ -48,6 +48,17 @@ impl Look {
             sheet.draw(g, at, size, self);
         }
     }
+    /// A look as rooms and presets keep it, unless this version has no such one.
+    pub fn read(kept: &V) -> Option<Self> {
+        let number = |i: usize| kept[i].as_u64().and_then(|n| u8::try_from(n).ok());
+        Some(Self(number(0)?, number(1)?)).filter(|look| look.known())
+    }
+    pub fn kept(self) -> V {
+        json!([self.0, self.1])
+    }
+    fn known(self) -> bool {
+        usize::from(self.0) < SHELLS.len() && usize::from(self.1) < FINISH.len()
+    }
     pub(super) fn initial(key: &str) -> Self {
         if let Some(s) = DEFAULTS.get(id(key)) {
             return *s;
@@ -60,7 +71,10 @@ impl Look {
 }
 #[derive(Default)]
 pub struct Crew {
+    /// Looks for every project that keeps none of its own for that name.
     saved: BTreeMap<String, Look>,
+    /// Looks the open project keeps. They came with a team preset.
+    own: BTreeMap<String, Look>,
     db: Option<Connection>,
     /// The agent whose card is turned over.
     pub selected: String,
@@ -126,15 +140,33 @@ impl Crew {
         self.attach(db)?;
         self.appearance()
     }
-    pub fn look(&self, k: &str) -> Look {
-        self.saved
-            .get(k)
+    /// How someone looks in the open project.
+    pub fn look(&self, who: &str) -> Look {
+        self.own
+            .get(who)
             .copied()
-            .unwrap_or_else(|| Look::initial(k))
+            .unwrap_or_else(|| self.shared(who))
+    }
+    /// How someone looks in a preset or project that keeps `looks`.
+    pub fn look_in(&self, looks: &V, who: &str) -> Look {
+        Look::read(&looks[who]).unwrap_or_else(|| self.shared(who))
+    }
+    fn shared(&self, who: &str) -> Look {
+        self.saved
+            .get(who)
+            .copied()
+            .unwrap_or_else(|| Look::initial(who))
+    }
+    /// Takes over the looks the open project keeps.
+    pub(super) fn follow(&mut self, looks: &V) {
+        let looks = looks.as_object().into_iter().flatten();
+        self.own = looks
+            .filter_map(|(who, look)| Some((who.clone(), Look::read(look)?)))
+            .collect();
     }
     pub(super) fn save(&mut self, name: &str, look: Look, preview: bool) -> Result<()> {
         anyhow::ensure!(
-            !name.is_empty() && name.chars().count() <= 256 && look.0 < 3 && look.1 < 10,
+            !name.is_empty() && name.chars().count() <= 256 && look.known(),
             "Invalid portrait"
         );
         if !preview {
@@ -147,6 +179,15 @@ impl Crew {
     }
 }
 impl Studio {
+    /// Gives a teammate another look: in this project alone when it keeps its
+    /// own for them, and otherwise in every project that does not.
+    pub(super) fn dress(&mut self, name: &str, look: Look) {
+        if self.crew.own.contains_key(name) {
+            self.control("look", name, json!({"look":look.kept()}));
+        } else if let Err(e) = self.crew.save(name, look, self.preview) {
+            self.error = e.to_string();
+        }
+    }
     pub(super) fn roster(&self) -> Vec<String> {
         let mut agents = BTreeSet::new();
         if let Some(roster) = self.runtime["agents"].as_object() {
@@ -156,6 +197,11 @@ impl Studio {
                     .filter(|(_, v)| v["archived"] != true)
                     .map(|(k, _)| k.as_str()),
             );
+            // This computer's room knows its whole team. Names on old cards
+            // and turns may belong to someone who left it.
+            if self.native {
+                return agents.into_iter().map(str::to_owned).collect();
+            }
         }
         agents.extend(self.live.people.keys().map(String::as_str));
         for card in self.board.all.values() {
@@ -222,6 +268,25 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_project_with_its_own_looks_leaves_the_others_alone() -> Result<()> {
+        let mut crew = Crew::default();
+        crew.attach(Connection::open_in_memory()?)?;
+        crew.save("opus", Look(2, 8), false)?;
+        let looks = json!({"opus":[1,4],"auditor":[9,9],"codex":"red"});
+        assert_eq!(crew.look_in(&looks, "opus"), Look(1, 4));
+        assert_eq!(crew.look("opus"), Look(2, 8));
+        crew.follow(&looks);
+        assert_eq!(crew.look("opus"), Look(1, 4));
+        // A look this version does not know is not shown.
+        assert_eq!(crew.look("auditor"), Look::initial("auditor"));
+        assert_eq!(crew.look("codex"), Look(0, 0));
+        // The next project keeps none, and has what was chosen before.
+        crew.follow(&V::Null);
+        assert_eq!(crew.look("opus"), Look(2, 8));
+        assert_eq!(Look::read(&Look(1, 4).kept()), Some(Look(1, 4)));
+        Ok(())
+    }
     #[test]
     fn separate_identities_survive_restart() -> Result<()> {
         let tmp = tempfile::tempdir()?;

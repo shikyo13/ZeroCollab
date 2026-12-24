@@ -4,7 +4,8 @@ use super::{
         crew,
         home::Art,
         poses::{Pose, Robot},
-        team::{Act, Grid, Mate, Setup, effort_name},
+        presets, start,
+        team::{Act, Grid, Grow, Mate, Setup, effort_name},
         turning::turned,
     },
     *,
@@ -15,9 +16,11 @@ use std::f32::consts::PI;
 pub const GRID: Grid = Grid {
     narrowest: 236.,
     gap: 18.,
-    shortest: 560.,
+    shortest: 604.,
     tallest: 700.,
 };
+/// The page of a team that has nobody yet.
+pub const INVITING: Grid = Grid::whole(440., 620.);
 /// Seconds a card takes to turn, and how far it swings past the end.
 const TURNING: f32 = 0.7;
 const SWING: f32 = 0.9;
@@ -363,7 +366,7 @@ fn back(ui: &Ui, r: Rect, mate: &Mate, p: Paint, c: &Palette) -> Option<Act> {
     act = colours(ui, &mut flow, mate, c).or(act);
     if let Some(setup) = &mate.setup {
         flow.line(45.);
-        if flow.area.bottom() - flow.at.y > 170. {
+        if flow.area.bottom() - flow.at.y > 213. {
             let width = flow.area.width();
             stat(g, flow.at, width, "Skills", &setup.skills(), 3, p, c);
         }
@@ -419,9 +422,12 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     const HEIGHT: f32 = 34.;
     let area = frame.shrink2(vec2(PAD, 14.));
     let half = (area.width() - 10.) / 2.;
-    let top = area.bottom() - HEIGHT - 4.;
-    let left = rect(area.left(), top, half, HEIGHT);
-    let above = rect(area.left(), top - HEIGHT - 9., area.width() - 3., HEIGHT);
+    let row = |up: f32, w: f32| {
+        let top = area.bottom() - HEIGHT - 4. - up * (HEIGHT + 9.);
+        rect(area.left(), top, w, HEIGHT)
+    };
+    let whole = area.width() - 3.;
+    let (above, left, below) = (row(2., whole), row(1., half), row(0., whole));
     let who = &mate.name;
     let key = |r: Rect, word: &str, kind: Pow| {
         pow_at(ui, r, &format!("{word} for {who}"), word, kind, 16., c).clicked()
@@ -432,6 +438,11 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     if key(left, "Skills", Pow::Plain) {
         return Some(Act::Skills);
     }
+    let remove = "Remove from team";
+    if mate.removable && pow_at(ui, below, &mate.remove_key(), remove, Pow::Plain, 16., c).clicked()
+    {
+        return Some(Act::Remove);
+    }
     let (word, kind) = if mate.stopped {
         ("Resume", Pow::Blue)
     } else {
@@ -440,8 +451,8 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     key(left.translate(vec2(half + 7., 0.)), word, kind).then_some(Act::Halt)
 }
 
-/// The empty place at the end of the team. Returns whether one is to be added.
-pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+/// The empty place at the end of the team.
+pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> Option<Grow> {
     let c = Palette::new(p.look);
     let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW)).shrink(2.);
     let edge = Stroke::new(4_f32, alpha(c.words, if c.day() { 90 } else { 64 }));
@@ -469,4 +480,80 @@ pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
         &c,
     )
     .clicked()
+    .then_some(Grow::Add)
+}
+
+/// The whole page of a team that has nobody yet. With `known` teams kept as
+/// presets there is a key for them too.
+pub fn invite(ui: &mut Ui, r: Rect, known: bool, art: &Art, p: Paint) -> Option<Grow> {
+    /// Tilt of the shout, its size, and the widest caption.
+    const TILT: f32 = -0.06;
+    const SHOUT: f32 = 76.;
+    const WORDS: f32 = 430.;
+    const KEY: Vec2 = vec2(236., 54.);
+    /// From one key to the next.
+    const APART: f32 = 20.;
+    let c = Palette::new(p.look);
+    let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW));
+    let (ground, ray) = home::sky(p.look.night);
+    panel(ui.painter(), r, ground, &c, |g| {
+        let middle = r.lerp_inside(vec2(0.5, 0.62));
+        rays(g, r, middle, SUNBURST, art.clock * RAY_SPEED, ray);
+        halftone(
+            g,
+            r.with_min_y(r.lerp_inside(vec2(0., 0.7)).y),
+            alpha(c.ink, 22),
+        );
+    });
+    let g = ui.painter();
+    // A narrow page gets smaller lettering.
+    let size = SHOUT.min(r.width() * 0.13);
+    let at = pos2(r.center().x, r.top() + 22. + size * 0.6);
+    effect(g, at, "Who joins first?", size, c.yellow, TILT, &c);
+    let width = WORDS.min(r.width() - 40.);
+    let words = pos2(r.center().x - width / 2., at.y + size * 0.6 + 18.);
+    let said = caption(g, words, start::INVITATION, width, false, &c);
+    let key = Rect::from_center_size(pos2(r.center().x, said.bottom() + 18. + KEY.y / 2.), KEY);
+    // The robots stand under the key, on the panel's floor.
+    let floor = r.bottom() - 6.;
+    let height = (r.height() * 0.46).min(floor - key.bottom() - 14.);
+    let g = g.with_clip_rect(r.intersect(ui.clip_rect()));
+    strangers(&g, r, floor, height, art, &c);
+    let aside = if known { (KEY.x + APART) / 2. } else { 0. };
+    let first = key.translate(vec2(-aside, 0.));
+    let add = pow_at(ui, first, "Add teammate", "Add teammate", Pow::Red, 24., &c).clicked();
+    if known {
+        let second = key.translate(vec2(aside, 0.));
+        let (name, kind) = (presets::OFFER, Pow::Yellow);
+        if pow_at(ui, second, name, name, kind, 24., &c).clicked() {
+            return Some(Grow::Presets);
+        }
+    }
+    add.then_some(Grow::Add)
+}
+/// Three robots nobody knows yet, on the floor of `r`.
+pub fn strangers(g: &Painter, r: Rect, floor: f32, height: f32, art: &Art, c: &Palette) {
+    const CAST: [(&str, Pose); 3] = [
+        ("codex", Pose::Idea),
+        ("gemini", Pose::Cheer),
+        ("opus", Pose::Check),
+    ];
+    /// Height of the question mark on a chest, of the robot's.
+    const MARK: f32 = 0.42;
+    let slot = r.width() / CAST.len() as f32;
+    let height = height.min(slot * 1.3);
+    for (i, (who, pose)) in CAST.into_iter().enumerate() {
+        let feet = pos2(r.left() + (i as f32 + 0.5) * slot, floor);
+        let robot = Robot {
+            pose,
+            look: crew::Look::initial(who),
+            feet,
+            height,
+            flip: i == 2,
+            life: art.life(g.ctx(), who, pose, false),
+        };
+        art.poses.silhouette(g, &robot, alpha(c.ink, 215));
+        let chest = feet - vec2(0., height * MARK);
+        sound_effect(g, chest, "?", height * MARK, c.yellow, c);
+    }
 }

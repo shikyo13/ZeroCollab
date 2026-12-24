@@ -1,4 +1,5 @@
 use super::{design::*, *};
+use crate::workspace::room::start::{self, Missing};
 use egui::{ScrollArea, TextEdit, Ui, vec2};
 use std::sync::mpsc;
 #[derive(Default)]
@@ -22,8 +23,9 @@ pub(super) struct RoomControls {
     pub evidence: String,
     pub review: String,
     pub project_name: String,
-    pub include_roles: bool,
     pub repo: String,
+    /// The team a new project starts with. Empty is nobody.
+    pub preset: String,
 
     pub limit: Option<V>,
     /// A switch outside the forms was pressed, so what they hold is not saved.
@@ -87,7 +89,7 @@ impl Tab {
         match self {
             Self::Manager => "project manager lead check-ins ready tasks",
             Self::Goals => "shared goal",
-            Self::Agents => "models roles skills team",
+            Self::Agents => "models roles skills team presets",
             Self::Limits => "usage budget turns cost",
             Self::Queue => "jobs running waiting",
             Self::Projects => "new import switch folder",
@@ -147,7 +149,14 @@ fn pair(ui: &mut Ui, mut draw: impl FnMut(&mut Ui, usize)) {
         }
     });
 }
-fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
+/// Who leads a goal, as it reads after its state.
+fn led_by(goal: &V) -> String {
+    match field(goal, "owner") {
+        "" => "no lead".into(),
+        who => format!("@{who}"),
+    }
+}
+pub(super) fn member(ui: &mut Ui, label: &str, k: &mut String, runtime: &V, empty: &str) {
     ui.vertical(|ui| {
         ui.small(label);
         design::dropdown(
@@ -355,20 +364,23 @@ impl Studio {
             if !saved.is_empty() {
                 ui.small(format!("Assigned manager   @{saved}"));
             }
-            ui.horizontal_wrapped(|ui| {
-                if !who.is_empty() {
-                    handoff::emblem(ui, p, &self.crew, who, 39.);
-                }
-                ui.label(if who.is_empty() {
-                    if self.runtime["paused"] == true {
-                        "Room stopped".into()
-                    } else {
-                        "No responder available".into()
+            if let Some(missing) = self.team_missing() {
+                self.missing_note(ui, p, missing, None);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if who.is_empty() {
+                        let stopped = self.runtime["paused"] == true;
+                        ui.label(if stopped {
+                            "Room stopped"
+                        } else {
+                            "No responder available"
+                        });
+                        return;
                     }
-                } else {
-                    format!("@{who} answers first")
+                    handoff::emblem(ui, p, &self.crew, who, 39.);
+                    ui.label(format!("@{who} answers first"));
                 });
-            });
+            }
             let prev = (
                 &self.admin.lead,
                 &self.admin.backup,
@@ -616,12 +628,6 @@ impl Studio {
     fn new_project(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
             ui.label(title("New project", 18.));
-            design::tick(
-                ui,
-                p,
-                &mut self.admin.include_roles,
-                "Copy team role instructions",
-            );
             let cap = ui.label("Project name");
             ui.add(
                 TextEdit::singleline(&mut self.admin.project_name)
@@ -636,14 +642,16 @@ impl Studio {
                     .hint_text("Optional local path"),
             )
             .labelled_by(cap.id);
+            self.preset_choice(ui, p);
             if primary(
                 ui,
                 p,
                 "Create project",
                 !self.admin.project_name.trim().is_empty(),
             ) {
-                self.control("project_add","",json!({"name":self.admin.project_name.trim(),"team":"current","include_roles":self.admin.include_roles,"path":self.admin.repo.trim()}));
-                self.admin.include_roles = false;
+                let body = json!({"name":self.admin.project_name.trim(),"path":self.admin.repo.trim(),
+                    "preset":self.admin.preset});
+                self.control("project_add", "", body);
             }
         });
     }
@@ -697,9 +705,9 @@ impl Studio {
                     format!("{} of {} turns", goal["rounds"], goal["max_rounds"])
                 };
                 ui.label(format!(
-                    "{}    /    @{}    /    {count}",
+                    "{}    /    {}    /    {count}",
                     field(&goal, "status"),
-                    field(&goal, "owner")
+                    led_by(&goal)
                 ));
                 if let Some(path) = goal["folder"].as_str() {
                     ui.monospace(path);
@@ -752,7 +760,7 @@ impl Studio {
                     self.page = Page::Rooms;
                     self.admin.tab = 1;
                 }
-                ui.colored_label(p.focus, format!("@{}", field(&goal, "owner")));
+                ui.colored_label(p.focus, led_by(&goal));
                 let title = field(&goal, "text");
                 if ui
                     .add(
@@ -771,14 +779,16 @@ impl Studio {
             }
         }
         let lead = field(&self.runtime["responders"], "lead");
-        if !active && self.admin.owner.is_empty() {
-            self.admin.owner = if !lead.is_empty() {
-                lead.to_owned()
-            } else {
-                self.admin.lead.clone()
-            };
+        let agents = &self.runtime["agents"];
+        // The one chosen may have left, or belong to another project's team.
+        if !active && agents.get(&self.admin.owner).is_none() {
+            self.admin.owner = [lead, &self.admin.lead]
+                .into_iter()
+                .find(|name| agents.get(*name).is_some())
+                .unwrap_or_default()
+                .to_owned();
             if self.admin.owner.is_empty()
-                && let Some((k, _)) = self.runtime["agents"]
+                && let Some((k, _)) = agents
                     .as_object()
                     .into_iter()
                     .flatten()
@@ -786,6 +796,16 @@ impl Studio {
             {
                 self.admin.owner = k.clone();
             }
+        }
+        let missing = Some(start::goal_phase(in_folder, self.admin.rounds.into()))
+            .filter(|_| self.native && !active && self.runtime["agents"].is_object())
+            .and_then(|phase| {
+                let verify = in_folder && self.admin.verify;
+                start::work(&self.runtime["agents"], &self.admin.owner, phase, verify)
+            });
+        if let Some(missing) = missing {
+            self.goal_note(ui, p, missing, linked);
+            ui.add_space(4.);
         }
         let compact = ui.available_width() < 458.;
         let mut send = false;
@@ -835,15 +855,15 @@ impl Studio {
                                         "Discussion only",
                                     );
                                     if ui.button("Change folder").clicked() {
-                                        self.admin.tab = 5;
-                                        self.page = Page::Rooms;
+                                        self.open_projects();
                                         ui.close();
                                     }
                                 },
                             );
-                        } else if ui.button("Link folder").clicked() {
-                            self.admin.tab = 5;
-                            self.page = Page::Rooms;
+                        } else if missing != Some(Missing::Checker)
+                            && ui.button("Link folder").clicked()
+                        {
+                            self.open_projects();
                         }
                     }
                 }
@@ -878,6 +898,7 @@ impl Studio {
                         .hint_text(hint),
                 );
                 let ready = available
+                    && missing.is_none()
                     && !value.trim().is_empty()
                     && (active || !self.admin.owner.is_empty());
                 send = primary(ui, p, if active { "Steer" } else { "Start goal" }, ready)
@@ -909,6 +930,21 @@ impl Studio {
                 );
             } else {
                 self.control("goal","",json!({"action":"start","text":self.admin.goal,"owner":self.admin.owner,"channel":self.channel,"folder":in_folder.then_some(folder),"max_rounds":self.admin.rounds,"run":self.native,"verify":in_folder&&self.admin.verify}));
+            }
+        }
+    }
+    /// Why this goal cannot start yet, with the ways out.
+    fn goal_note(&mut self, ui: &mut Ui, p: Paint, missing: Missing, linked: bool) {
+        let also = match missing {
+            Missing::Checker if linked => Some("Use project folder"),
+            Missing::Reviewer => Some("Skip peer review"),
+            _ => None,
+        };
+        if self.missing_note(ui, p, missing, also) {
+            if missing == Missing::Reviewer {
+                self.admin.verify = false;
+            } else {
+                self.admin.discussion = false;
             }
         }
     }
@@ -1016,12 +1052,22 @@ impl Studio {
     }
     fn agents_panel(&mut self, ui: &mut Ui, p: Paint) {
         if self.native {
-            card(ui, p, |ui| self.roster_form(ui, p));
+            if self.nobody() {
+                self.missing_note(ui, p, Missing::Teammate, None);
+            }
+            card(ui, p, |ui| {
+                self.roster_form(ui, p);
+                ui.add_space(4.);
+                if ui.button(presets::NAME).clicked() {
+                    self.open_presets();
+                }
+            });
         }
         if !self.native && ui.button("Refresh connections").clicked() {
             self.control("refresh_providers", "", json!({}));
         }
         let mut command = None;
+        let mut leaves = None;
         let agents: Vec<_> = self.runtime["agents"]
             .as_object()
             .into_iter()
@@ -1086,6 +1132,9 @@ impl Studio {
                                     k.clone(),
                                     json!({}),
                                 ));
+                            }
+                            if self.native && ui.button("Remove agent").clicked() {
+                                leaves = Some(k.clone());
                             }
                         });
                         if !field(v, "detail").is_empty() {
@@ -1158,6 +1207,9 @@ impl Studio {
         }
         if let Some((op, agent, body)) = command {
             self.control(op, &agent, body);
+        }
+        if let Some(name) = leaves {
+            self.ask_to_remove(&name);
         }
     }
     fn limits_panel(&mut self, ui: &mut Ui, p: Paint) {
