@@ -4,9 +4,9 @@
 use super::{
     super::{
         home::Art,
-        prose,
         review::{Entry, Kind, Said, Sheet, Sign},
     },
+    speech::{READABLE, Speech},
     *,
 };
 use design::{alpha, rect};
@@ -20,16 +20,13 @@ const HEAD: f32 = 48.;
 /// Least width of a panel with a place for the robot, that place's share of
 /// the panel, and its least and greatest width.
 const STAGE: (f32, f32, f32, f32) = (600., 0.21, 128., 300.);
-/// Widest balloon that is comfortable to read.
-const MOST: f32 = 940.;
 /// Widest panel that its robot and balloon fill.
-pub const WIDEST: f32 = STAGE.3 + MOST + PAD * 2.;
+pub const WIDEST: f32 = STAGE.3 + READABLE + PAD * 2.;
 /// The face beside a balloon whose speaker does not stand on the stage.
 const MUG: f32 = 44.;
 const SPEAKER: f32 = MUG + 24.;
 /// Room for a balloon's tail.
 const TAIL: f32 = 20.;
-const INSIDE: Vec2 = vec2(20., 13.);
 
 pub fn entry(g: &Painter, r: Rect, press: Press, e: &Entry, p: Paint) {
     let c = Palette::new(p.look);
@@ -162,7 +159,7 @@ pub fn text(ui: &mut Ui, s: &Sheet, width: f32, p: Paint) {
 /// The narrator's box, as wide as its words.
 fn narrated(ui: &mut Ui, words: &str, c: &Palette) {
     let pad = vec2(13., 7.);
-    let width = (ui.available_width() - 4.).min(MOST) - pad.x * 2.;
+    let width = (ui.available_width() - 4.).min(READABLE) - pad.x * 2.;
     let words = ui.painter().layout(words.into(), hand(17.), c.ink, width);
     let (r, _) = ui.allocate_exact_size(words.size() + pad * 2., Sense::hover());
     let g = ui.painter();
@@ -180,22 +177,18 @@ fn speech(ui: &mut Ui, said: &Said, staged: bool, since: f32, p: Paint) {
     let c = Palette::new(p.look);
     let room = ui.available_width();
     let left = ui.cursor().left() + if staged { TAIL } else { SPEAKER };
-    let width = (ui.cursor().left() + room - left - 6.).min(MOST);
-    let words = prose::layout(&said.text, &chat::face(&c), width - INSIDE.x * 2.);
-    let words = ui.painter().layout_job(words);
+    let width = ui.cursor().left() + room - left - 6.;
     let name = if said.did.is_empty() { 0. } else { 25. };
-    let size = vec2(
-        (words.size().x + INSIDE.x * 2.).max(110.),
-        words.size().y + name + INSIDE.y * 2.,
-    );
-    let r = Rect::from_min_size(pos2(left, ui.cursor().top() + 2.), size);
     let from = motion::mark(ui.painter());
+    let spoken = Speech::new(ui.painter(), &said.text, width, name, &c);
+    // The page scrolls, so that nothing in the balloon has to.
+    let at = pos2(left, ui.cursor().top() + 2.);
+    let r = spoken.show(ui, egui::Id::new("said"), at, f32::INFINITY, &c);
     let g = ui.painter();
-    balloon_shape(g, r, Tail::Left, &c);
     if name > 0. {
         let hue = said.look.map_or(c.red, |look| look.hue(c.day()));
         let who = format!("{} {}", dashboard::sentence(&said.who), said.did);
-        let at = r.min + INSIDE + vec2(0., 10.);
+        let at = r.min + speech::INSIDE + vec2(0., 10.);
         design::label(g, at.x, at.y, who, lettering(16.5), hue);
     }
     if !staged {
@@ -205,10 +198,9 @@ fn speech(ui: &mut Ui, said: &Said, staged: bool, since: f32, p: Paint) {
             None => you(g, at, MUG, &said.who, &c),
         }
     }
-    let inside = Rect::from_min_size(r.min + INSIDE + vec2(0., name), words.size());
     let least = if staged { 0. } else { MUG + 4. };
     let bottom = r.bottom().max(r.top() + least) + 4.;
-    printed(ui, r.with_max_y(bottom), inside, words);
+    ui.advance_cursor_after_rect(r.with_max_y(bottom));
     motion::pop(ui.painter(), from, r.left_top() + vec2(0., 20.), since);
 }
 /// A remark on the result, in a dashed box: red when it keeps the card locked.
@@ -219,7 +211,7 @@ fn note(ui: &mut Ui, words: &str, bad: bool, c: &Palette) {
     } else {
         (c.balloon, c.words)
     };
-    let width = (ui.available_width() - 4.).min(MOST) - pad.x * 2.;
+    let width = (ui.available_width() - 4.).min(READABLE) - pad.x * 2.;
     let words = ui.painter().layout(words.into(), hand(16.), ink, width);
     let (r, _) = ui.allocate_exact_size(words.size() + pad * 2., Sense::hover());
     let g = ui.painter();

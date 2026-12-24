@@ -6,6 +6,7 @@ use super::{
         history::{Act, Past, people},
         story::Event,
     },
+    written::Written,
     *,
 };
 use design::{hit, rect};
@@ -301,20 +302,20 @@ fn deck(ui: &mut Ui, r: Rect, past: &Past, p: Paint) -> Option<Act> {
         pos2(inner.right(), keys.top() - 14.),
     );
     display(&g, glass, p);
-    let text = glass.shrink2(vec2(14., 11.));
     if let Some(e) = event {
-        let mut y = text.top();
-        let mut line = |s: &str, size: f32, c: C, rows: usize| {
-            y += lit_text(&g, text.with_min_y(y), s, size, c, rows) + 5.;
+        let mut all = Written::new(glass.width());
+        let mut line = |s: &str, font: egui::FontId, c: C| {
+            let y = if all.height > 0. { all.height + 5. } else { 0. };
+            all.put(&g, vec2(0., y), all.width, s, (font, c));
         };
         let head = format!("{} · {}", e.beat.name(), people(e)).to_uppercase();
-        line(&head, 14., hue(e, past), 1);
-        line(&e.title.to_uppercase(), 14., AMBER, 2);
-        let rows = ((text.bottom() - y) / 18.) as usize;
-        if rows > 0 && !e.text.is_empty() {
-            let rest = text.with_min_y(y);
-            design::text_rect(&g, rest, &e.text, mono(13.), DISPLAY_INK, rows);
+        line(&head, design::lit(14.), hue(e, past));
+        line(&e.title.to_uppercase(), design::lit(14.), AMBER);
+        if !e.text.is_empty() {
+            line(&e.text, mono(13.), DISPLAY_INK);
+            all.plain();
         }
+        all.show(ui, egui::Id::new(("jog", e.id)), glass, |_, _| {});
     }
 
     let w = (keys.width() - 16.) / 3.;

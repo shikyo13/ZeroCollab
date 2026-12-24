@@ -16,8 +16,20 @@ const TALL: f32 = 700.;
 const GAP: f32 = 12.;
 /// Shares of the panel's width for the summary and the controls.
 const SHARES: (f32, f32) = (0.42, 0.31);
-/// Height of the summary at the top of a task's own page.
+/// Space over that panel, and the shadow under its last part.
+const PANEL_TOP: f32 = 12.;
+const PANEL_FOOT: f32 = 6.;
+/// Least height of that panel, and its greatest share of the window.
+const PANEL_LEAST: f32 = 220.;
+const PANEL_SHARE: f32 = 0.5;
+/// Height it leaves to the board when it grows: its tools and one whole card.
+const BOARD_LEAST: f32 = 290.;
+/// Seconds it takes to reach the height of another task.
+const GLIDE: f32 = 0.25;
+/// Height of the summary at the top of a task's own page, and the share of the
+/// page that a long one may take.
 const HEADER: f32 = 218.;
+const HEADER_SHARE: f32 = 0.4;
 /// Least height of that page with room for the summary above what is read.
 const ROOMY: f32 = 560.;
 /// Updates listed in a task's history.
@@ -70,6 +82,11 @@ fn main(ui: &mut Ui, p: Paint, label: &str, free: bool) -> bool {
 fn keys_at(ui: &mut Ui, r: Rect) -> Ui {
     let row = Layout::right_to_left(Align::Center);
     ui.new_child(egui::UiBuilder::new().max_rect(r).layout(row))
+}
+/// The width that the parts of the panel under the board share.
+fn shared(panel: f32) -> f32 {
+    // Shadows reach a little past the last part.
+    panel - GAP * 2. - 4.
 }
 /// A file change that is waiting to be looked at has its own review page.
 fn file_change(c: &Card) -> bool {
@@ -125,13 +142,23 @@ impl Studio {
                 .collect(),
         }
     }
-    /// Draws the task's summary at `r`. Returns the room for keys in it.
-    fn introduce(&self, ui: &mut Ui, r: Rect, c: &Card, p: Paint) -> Rect {
+    /// Draws the task's summary at `r`, which is `usual` high when little is
+    /// said. Returns the room for keys in it.
+    fn introduce(&self, ui: &mut Ui, r: Rect, usual: f32, c: &Card, p: Paint) -> Rect {
         let about = self.summary(c);
         match p.look.style {
-            Style::Comic => comic::task::draw(ui, r, &about, &self.art(), p),
+            Style::Comic => comic::task::draw(ui, r, usual, &about, &self.art(), p),
             Style::Console => console::task::draw(ui, r, &about, p),
         }
+    }
+    /// Height of a summary of `width` that shows every word, `usual` at least.
+    fn introduced(&self, ui: &Ui, width: f32, usual: f32, c: &Card, p: Paint) -> f32 {
+        let (g, about) = (ui.painter(), self.summary(c));
+        let needs = match p.look.style {
+            Style::Comic => comic::task::height(g, width, usual, &about, p),
+            Style::Console => console::task::height(g, width, &about, p),
+        };
+        needs.max(usual)
     }
     /// The top of a task's own page, which leads back to the board. A low
     /// window gets one line, so that the page's text has room.
@@ -140,8 +167,10 @@ impl Studio {
             self.task_line(ui, c, p);
             return;
         }
-        let r = block(ui, HEADER);
-        let head = self.introduce(ui, r.with_max_x(r.right() - 4.), c, p);
+        let width = ui.available_width() - 4.;
+        let most = (ui.available_height() * HEADER_SHARE).max(HEADER);
+        let r = block(ui, self.introduced(ui, width, HEADER, c, p).min(most));
+        let head = self.introduce(ui, r.with_max_x(r.left() + width), HEADER, c, p);
         if key(&mut keys_at(ui, head), "All tasks", true) {
             self.select("");
         }
@@ -167,38 +196,93 @@ impl Studio {
             self.select("");
         }
     }
-    /// The task under the board: its summary, its controls, and the rest.
-    pub(super) fn task_below(&mut self, ui: &mut Ui, p: Paint) {
+    /// The panel with the task under the board. It grows with what there is to
+    /// read, up to its share of the window. Where its edge was dragged, it stays
+    /// for that task, and is the usual height for the others.
+    pub(super) fn task_panel(&mut self, ui: &mut Ui, p: Paint) {
         let Some(c) = self.board.all.get(&self.selected).cloned() else {
             return;
         };
+        let ctx = ui.ctx().clone();
+        let window = ctx.content_rect().height();
+        let (least, most) = (PANEL_LEAST, window * PANEL_SHARE);
+        let id = egui::Id::new("board-task");
+        let set_at = id.with("set by hand");
+        let set: Option<(String, f32)> = ctx.data(|d| d.get_temp(set_at));
+        let usual = set
+            .as_ref()
+            .map_or((window * 0.34).clamp(248., 380.), |(_, height)| *height)
+            .clamp(least, most);
+        let around = PANEL_TOP + PANEL_FOOT;
+        let full = if set.is_some_and(|(task, _)| task == c.id()) {
+            usual
+        } else {
+            let width = shared(ui.available_width()) * SHARES.0;
+            let needs = self.introduced(ui, width, usual - around, &c, p);
+            let room = most.min(ui.available_height() - BOARD_LEAST);
+            (needs + around).min(room.max(usual))
+        };
+        let edge = ctx.read_response(id.with("__resize"));
+        let dragged = edge.is_some_and(|edge| edge.dragged());
+        if !dragged {
+            let time = if motion::on(&ctx) { GLIDE } else { 0. };
+            let height = ctx.animate_value_with_time(id, full, time);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(0., height));
+            let state = egui::containers::panel::PanelState { rect };
+            ctx.data_mut(|d| d.insert_persisted(id, state));
+        }
+        let panel = egui::TopBottomPanel::bottom(id)
+            .frame(Frame::new().outer_margin(Margin {
+                top: PANEL_TOP as i8,
+                ..Default::default()
+            }))
+            .show_separator_line(false)
+            .resizable(true)
+            .height_range(least..=most)
+            .show_inside(ui, |ui| {
+                // While it grows, its parts have their height and rise with it.
+                let now = ui.available_height();
+                let height = if dragged {
+                    now
+                } else {
+                    now.max(full - PANEL_TOP)
+                };
+                let parts = [height, usual - PANEL_TOP].map(|h| h - PANEL_FOOT);
+                self.task_below(ui, parts, &c, p);
+            });
+        if dragged {
+            let height = panel.response.rect.height();
+            ctx.data_mut(|d| d.insert_temp(set_at, (c.id().to_owned(), height)));
+            ctx.animate_value_with_time(id, height, 0.);
+        }
+    }
+    /// The task's summary, its controls, and the rest, side by side in parts of
+    /// a `height`, which is `usual` when little is said.
+    fn task_below(&mut self, ui: &mut Ui, [height, usual]: [f32; 2], c: &Card, p: Paint) {
         let area = ui.available_rect_before_wrap();
-        // Shadows reach a little past the last part.
-        let width = area.width() - GAP * 2. - 4.;
-        let height = area.height() - 6.;
+        let width = shared(area.width());
         let mut x = area.left();
         let mut part = |share: f32| {
             let r = rect(x, area.top(), width * share, height);
             x = r.right() + GAP;
             r
         };
-        let head = self.introduce(ui, part(SHARES.0), &c, p);
-        self.task_keys(&mut keys_at(ui, head), &c, Place::Below);
+        let head = self.introduce(ui, part(SHARES.0), usual, c, p);
+        self.task_keys(&mut keys_at(ui, head), c, Place::Below);
         let controls = captioned(ui, part(SHARES.1), "Controls", p);
         let more = captioned(ui, part(1. - SHARES.0 - SHARES.1), "More", p);
         for (name, r) in [("task-controls", controls), ("task-more", more)] {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(r).id_salt(name), |ui| {
-                ScrollArea::vertical()
-                    .id_salt((name, c.id()))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if r == controls {
-                            self.task_controls(ui, p, &c, Place::Below);
-                        } else {
-                            self.task_facts(ui, p, &c, Place::Below);
-                        }
-                    });
-            });
+            let place = egui::UiBuilder::new().max_rect(r).id_salt(name);
+            ScrollArea::vertical()
+                .id_salt((name, c.id()))
+                .auto_shrink([false, false])
+                .show(&mut ui.new_child(place), |ui| {
+                    if r == controls {
+                        self.task_controls(ui, p, c, Place::Below);
+                    } else {
+                        self.task_facts(ui, p, c, Place::Below);
+                    }
+                });
         }
         ui.advance_cursor_after_rect(area);
     }
@@ -310,11 +394,7 @@ impl Studio {
         let team = c.lane == 1 && c.owner() == "team" && (!self.hosted || self.native);
         let waits = self.asks(c.id());
         if waits {
-            let label = if c.lane == 3 {
-                "Look closer"
-            } else {
-                "Answer"
-            };
+            let label = if c.lane == 3 { "Look closer" } else { "Answer" };
             if main(ui, p, label, true) {
                 self.open_review(c.id());
             }

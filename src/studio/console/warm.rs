@@ -69,7 +69,7 @@ pub fn finish(ctx: &egui::Context, page: Rect) {
         g.rect_filled(r.with_min_y(y), 6., DISPLAY);
         let line = |up: f32, a: u8| {
             let band = r.with_min_y((y - up).max(r.top())).with_max_y(y);
-            blend(band, C::TRANSPARENT, design::alpha(AMBER, a))
+            design::blend(band, C::TRANSPARENT, design::alpha(AMBER, a))
         };
         g.add(line(26., 70));
         g.add(line(3., 235));

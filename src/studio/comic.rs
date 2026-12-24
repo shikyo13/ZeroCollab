@@ -18,6 +18,7 @@ pub mod live;
 pub mod projects;
 pub mod review;
 pub mod settings;
+pub mod speech;
 pub mod task;
 pub mod team;
 
@@ -322,10 +323,6 @@ pub fn balloon_parts(r: Rect, tail: Tail, p: &Palette) -> Shape {
 pub fn balloon(g: &Painter, at: Pos2, text: &str, width: f32, tail: Tail, p: &Palette) -> Rect {
     balloon_rows(g, at, text, width, usize::MAX, tail, p)
 }
-/// Height of a balloon around `rows` lines of words.
-pub fn balloon_height(rows: usize) -> f32 {
-    rows as f32 * BALLOON_LINE + (BALLOON_PAD.y + LINE_INK) * 2.
-}
 /// A speech balloon that keeps its first `rows` lines.
 pub fn balloon_rows(
     g: &Painter,
@@ -355,15 +352,8 @@ pub fn balloon_rows(
 /// short label in lettering on the brighter yellow.
 pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Palette) -> Rect {
     let pad = CAPTION_PAD + Vec2::splat(LINE_INK);
-    let (job, fill) = if tag {
-        (lettered(text, 18., p.ink, 0.06), p.yellow)
-    } else {
-        (
-            LayoutJob::simple(text.into(), hand(15.5), p.ink, (width - pad.x * 2.).max(1.)),
-            p.caption,
-        )
-    };
-    let words = g.layout_job(job);
+    let words = caption_words(g, text, width, tag, p);
+    let fill = if tag { p.yellow } else { p.caption };
     let r = Rect::from_min_size(at, words.size() + pad * 2.);
     g.rect(
         r,
@@ -374,6 +364,19 @@ pub fn caption(g: &Painter, at: Pos2, text: &str, width: f32, tag: bool, p: &Pal
     );
     g.galley(r.min + pad, words, p.ink);
     r
+}
+/// The words of a caption, set in a box up to `width` wide.
+fn caption_words(g: &Painter, text: &str, width: f32, tag: bool, p: &Palette) -> Arc<egui::Galley> {
+    let pad = CAPTION_PAD + Vec2::splat(LINE_INK);
+    g.layout_job(if tag {
+        lettered(text, 18., p.ink, 0.06)
+    } else {
+        LayoutJob::simple(text.into(), hand(15.5), p.ink, (width - pad.x * 2.).max(1.))
+    })
+}
+/// Height of such a caption.
+fn caption_height(g: &Painter, text: &str, width: f32, tag: bool, p: &Palette) -> f32 {
+    caption_words(g, text, width, tag, p).size().y + (CAPTION_PAD.y + LINE_INK) * 2.
 }
 
 /// Outline of a box around `at` with round corners, turned by `tilt`.
@@ -528,68 +531,6 @@ pub fn you(g: &Painter, at: Pos2, size: f32, who: &str, c: &Palette) {
     g.circle(at, size / 2., ground, (2.5, c.ink));
     let font = lettering(size * if word.len() > 1 { 0.36 } else { 0.5 });
     design::center(g, at.x, at.y, word, font, ink);
-}
-
-/// Someone who tells something in a panel of their own colour.
-pub struct Teller<'a> {
-    pub who: &'a str,
-    /// Their robot, or none for the owner, the team and nobody.
-    pub look: Option<crew::Look>,
-    pub pose: poses::Pose,
-    pub caption: &'a str,
-    pub said: &'a str,
-    /// Room kept free for keys next to the caption and under the balloon.
-    pub keys_beside: f32,
-    pub keys_below: f32,
-}
-/// Draws the panel: the figure on the left, a caption and a balloon beside
-/// it. Returns where the balloon starts.
-pub fn told(ui: &Ui, r: Rect, t: &Teller, art: &super::home::Art, c: &Palette) -> f32 {
-    /// Widest balloon that is comfortable to read.
-    const READABLE: f32 = 620.;
-    // Keys beside the caption need the whole top row.
-    let corner = t.keys_beside > 0.;
-    let top = if corner { 46. } else { 26. };
-    let tall = (r.height() - top).min(r.width() * 0.42);
-    let stage = r.left() + (tall * 0.95).min(r.width() * 0.3);
-    let ground = match t.look {
-        Some(look) => c.wash(look.hue(false)),
-        None => c.caption,
-    };
-    let middle = (r.left() + stage) / 2.;
-    panel(ui.painter(), r, ground, c, |g| {
-        halftone(g, r, design::alpha(c.ink, TONE));
-        match t.look {
-            Some(look) => {
-                let feet = pos2(middle + 4., r.bottom() - 10.);
-                let robot = poses::Robot {
-                    pose: t.pose,
-                    look,
-                    feet,
-                    height: tall,
-                    flip: false,
-                    life: art.life(g.ctx(), t.who, t.pose, false),
-                };
-                live::robot(g, &robot, art);
-            }
-            None => you(g, pos2(middle, r.center().y), tall.min(104.), t.who, c),
-        }
-    });
-    let g = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    let top = if corner {
-        r.min
-    } else {
-        pos2(stage + 6., r.top() + 16.)
-    };
-    let width = r.right() - top.x - 16. - t.keys_beside;
-    let head = caption(&g, top, t.caption, width, corner, c);
-    let left = stage + 18.;
-    let width = (r.right() - stage - 40.).min(READABLE);
-    let room = r.bottom() - t.keys_below - head.bottom() - 14.;
-    let rows = ((room - balloon_height(0)) / BALLOON_LINE).max(1.) as usize;
-    let at = pos2(left, head.bottom() + 12.);
-    balloon_rows(&g, at, t.said, width, rows, Tail::Left, c);
-    left
 }
 
 /// A filled star-shaped outline: a fan from its centre, edged with a thin

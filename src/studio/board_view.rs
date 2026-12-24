@@ -920,17 +920,7 @@ impl Studio {
         let narrow = ui.available_width() < 535.;
         let window = ui.ctx().content_rect().size();
         if self.task_place(window) == Some(task::Place::Below) {
-            let half = window.y * 0.5;
-            egui::TopBottomPanel::bottom("board-task")
-                .frame(Frame::new().outer_margin(Margin {
-                    top: 12,
-                    ..Default::default()
-                }))
-                .show_separator_line(false)
-                .resizable(true)
-                .default_height((window.y * 0.34).clamp(248., 380.))
-                .height_range(220.0..=half)
-                .show_inside(ui, |ui| self.task_below(ui, p));
+            self.task_panel(ui, p);
         } else if self.native {
             let frame = if p.comic() {
                 Frame::new()

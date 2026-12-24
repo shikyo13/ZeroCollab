@@ -974,6 +974,79 @@ pub fn tick(ui: &mut Ui, p: Paint, on: &mut bool, name: impl Into<String>) -> eg
 pub fn end_at_edge(ui: &mut Ui) {
     ui.visuals_mut().clip_rect_margin = 0.;
 }
+/// A text in a frame of its own. Where it is higher than its room it scrolls: a
+/// bar stays in view beside it, and it fades out where more of it follows.
+pub struct Scroller {
+    /// Room of the text and, at its right edge, of the bar.
+    pub room: Rect,
+    /// The frame. The wheel moves the text, and nothing behind it, all over it.
+    pub frame: Rect,
+    pub ground: C,
+    pub ink: C,
+}
+impl Scroller {
+    /// Shows a text of `height`, which stays where it was scrolled to at `id`.
+    pub fn show(&self, ui: &mut Ui, id: egui::Id, height: f32, text: impl FnOnce(&mut Ui)) {
+        /// Width of the bar, and while the pointer is not on it.
+        const BAR: f32 = 10.;
+        const THIN: f32 = 4.;
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(self.room));
+        // Panels are placed on whole pixels, which may take a part of one.
+        if height <= self.room.height() + 1. {
+            return text(&mut ui);
+        }
+        end_at_edge(&mut ui);
+        let bar = &mut ui.spacing_mut().scroll;
+        (bar.bar_width, bar.floating_width) = (BAR, THIN);
+        (bar.dormant_handle_opacity, bar.active_handle_opacity) = (0.5, 0.75);
+        let looks = &mut ui.visuals_mut().widgets;
+        for look in [&mut looks.inactive, &mut looks.hovered, &mut looks.active] {
+            look.fg_stroke.color = self.ink;
+        }
+        let mut shown = egui::ScrollArea::vertical()
+            .id_salt(id)
+            .auto_shrink(false)
+            .min_scrolled_height(0.)
+            .show(&mut ui, text);
+        let most = (shown.content_size.y - self.room.height()).max(0.);
+        if ui.rect_contains_pointer(self.frame) {
+            // What the text did not take: it is at its end, or the pointer is
+            // beside it.
+            let left = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            let at = &mut shown.state.offset.y;
+            let to = (*at - left).clamp(0., most);
+            if to != *at {
+                *at = to;
+                shown.state.store(ui.ctx(), shown.id);
+                ui.ctx().request_repaint();
+            }
+        }
+        let at = shown.state.offset.y;
+        self.fade(ui.painter(), BAR, at, most - at);
+    }
+    /// Fades the text out at the top and the bottom, where `above` and `below`
+    /// of it are out of sight.
+    fn fade(&self, g: &Painter, bar: f32, above: f32, below: f32) {
+        const HIGH: f32 = 22.;
+        let text = self.room.with_max_x(self.room.right() - bar);
+        let ground = |hidden: f32| self.ground.gamma_multiply((hidden / HIGH).clamp(0., 1.));
+        let top = text.with_max_y(text.top() + HIGH);
+        let bottom = text.with_min_y(text.bottom() - HIGH);
+        g.add(blend(top, ground(above), C::TRANSPARENT));
+        g.add(blend(bottom, C::TRANSPARENT, ground(below)));
+    }
+}
+/// A vertical blend between two colours.
+pub fn blend(r: Rect, top: C, bottom: C) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(r.right_bottom(), bottom);
+    mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh.into()
+}
 /// A text field as wide as its place, with room for the edge the look draws
 /// around it.
 pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {

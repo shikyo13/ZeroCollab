@@ -20,6 +20,7 @@ pub mod sheet;
 pub mod task;
 pub mod team;
 pub mod warm;
+mod written;
 pub use sheet::{Hardware, Kit};
 
 /// Glass, lit text and unlit text of a display.
@@ -50,17 +51,6 @@ fn image(g: &Painter, tex: TextureId, r: Rect, turn: f32) {
         mesh.rotate(egui::emath::Rot2::from_angle(turn), r.center());
     }
     g.add(mesh);
-}
-/// A vertical blend between two colours.
-pub fn blend(r: Rect, top: C, bottom: C) -> Shape {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(r.left_top(), top);
-    mesh.colored_vertex(r.right_top(), top);
-    mesh.colored_vertex(r.right_bottom(), bottom);
-    mesh.colored_vertex(r.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    mesh.into()
 }
 /// A sideways blend between two colours.
 pub fn across(r: Rect, left: C, right: C) -> Shape {
@@ -199,6 +189,11 @@ fn lit_in(g: &Painter, r: Rect, text: &str, font: egui::FontId, c: C, rows: usiz
 const GLOW: [(f32, u8); 2] = [(1.2, 14), (2.8, 9)];
 const GLOW_COPIES: usize = 8;
 fn glowing(g: &Painter, at: Pos2, words: Arc<egui::Galley>, c: C) {
+    glow(g, at, &words, c);
+    g.galley(at, words, c);
+}
+/// The glow alone, under words that are drawn after it.
+fn glow(g: &Painter, at: Pos2, words: &Arc<egui::Galley>, c: C) {
     // Unlit print has no glow.
     if c != DISPLAY_DIM {
         for (away, strength) in GLOW {
@@ -212,7 +207,6 @@ fn glowing(g: &Painter, at: Pos2, words: Arc<egui::Galley>, c: C) {
             }
         }
     }
-    g.galley(at, words, c);
 }
 /// A display of figures, each under its name, side by side.
 pub fn readouts(g: &Painter, r: Rect, facts: &[(&str, String)], c: C, p: Paint) {

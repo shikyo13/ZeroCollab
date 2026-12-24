@@ -56,7 +56,7 @@ pub fn paper(g: &Painter, r: Rect, p: Paint) {
     g.add(across(page.with_max_x(page.left() + curl), dark, clear));
     g.add(across(page.with_min_x(page.right() - curl), clear, dark));
     let shade = page.with_max_y(page.top() + 10.);
-    g.add(blend(shade, C::from_black_alpha(90), C::TRANSPARENT));
+    g.add(design::blend(shade, C::from_black_alpha(90), C::TRANSPARENT));
 }
 /// Colour of the printer's paper, height of its slot, and how far the paper
 /// sits in from the slot's ends.
