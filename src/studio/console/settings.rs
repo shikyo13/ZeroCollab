@@ -25,9 +25,11 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let columns = if columns == 3. { 2. } else { columns };
     let w = (width - GAP * (columns - 1.)) / columns;
     let modules = 4. / columns * (TALL + GAP);
-    // One area for all of it, because every key drawn moves egui's own place on.
     let under = prefs.processor.as_ref().map_or(0., |_| under(width));
     let area = design::block(ui, modules + under);
+    // Every key drawn moves egui's own place on, which would leave the page with
+    // empty room to scroll into. In here it moves nothing outside.
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
     let mut set = None;
     for i in 0..4 {
         let (column, row) = (i as f32 % columns, (i as f32 / columns).floor());
