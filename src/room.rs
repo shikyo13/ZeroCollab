@@ -34,6 +34,8 @@ pub(crate) mod materials;
 pub(crate) mod members;
 #[path = "room_ops.rs"]
 mod ops;
+#[path = "room_overview.rs"]
+mod overview;
 #[path = "room_presets.rs"]
 pub(crate) mod presets;
 #[cfg(windows)]
@@ -50,6 +52,9 @@ pub(crate) mod start;
 #[cfg(test)]
 #[path = "room_tests.rs"]
 pub(crate) mod tests;
+#[cfg(test)]
+#[path = "room_overview_tests.rs"]
+mod overview_tests;
 #[cfg(test)]
 #[path = "room_verification_tests.rs"]
 mod verification_tests;
@@ -187,6 +192,8 @@ fn post(
     ensure!(db.execute("INSERT INTO posts(channel,actor,body,task,kind) SELECT id,?2,?3,?4,?5 FROM channels WHERE id=?1 AND closed=0", params![channel,actor,body,id,kind])?==1,"Open a current channel first");
     Ok(())
 }
+/// The id of the open project while none is open.
+const NONE: &str = "";
 fn valid_key(id: &str) -> bool {
     id == "home" || id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -197,7 +204,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
         initial.is_some() != path.try_exists()?,
         "Missing project or duplicate ID"
     );
-    let mut d = Workspace::open(&path)?;
+    let d = Workspace::open(&path)?;
     // A journal reader can take a long snapshot while agents keep writing.
     // SQLite reports the selected mode if this volume requires a fallback.
     let mode: String =
@@ -205,6 +212,15 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
     if !mode.eq_ignore_ascii_case("wal") {
         eprintln!("Project uses SQLite journal {mode}");
     }
+    prepare(d, initial)
+}
+/// What stands in while no project is open: a project in memory, paused and
+/// without a team. Everything that reads the open project goes on unchanged.
+fn no_project() -> Result<Workspace> {
+    prepare(Workspace::in_memory()?, Some(&defaults()))
+}
+/// Brings a project's tables up to date and settles what a crash left open.
+fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
     let tx =
         d.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(ROOM_SCHEMA)?;
@@ -315,6 +331,7 @@ fn new_project(root: &Path, id: &str, initial: Option<&V>) -> Result<Workspace> 
 pub struct Room {
     root: PathBuf,
     catalog: Workspace,
+    /// The open project. While none is open its id is `NONE`.
     data: Workspace,
     id: String,
     stream: String,
@@ -346,7 +363,7 @@ impl Room {
         let mut catalog = Workspace::open(&file)?;
         if create {
             let tx = catalog.db.transaction()?;
-            tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE COLLATE NOCASE,path TEXT NOT NULL,active INTEGER NOT NULL,archived INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX active_project ON projects(active) WHERE active=1; INSERT INTO projects VALUES('home','Studio','',1,0);")?;
+            tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE COLLATE NOCASE,path TEXT NOT NULL,active INTEGER NOT NULL,archived INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX active_project ON projects(active) WHERE active=1;")?;
             tx.commit()?;
         }
         // The original projects.path remains authoritative for all file operations.
@@ -357,73 +374,115 @@ impl Room {
              CREATE TABLE IF NOT EXISTS pending_reads(
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), token TEXT NOT NULL,
                 label TEXT NOT NULL, event TEXT NOT NULL, created REAL NOT NULL DEFAULT(unixepoch('subsec')));
-             CREATE INDEX IF NOT EXISTS pending_by_project ON pending_reads(project);",
+             CREATE INDEX IF NOT EXISTS pending_by_project ON pending_reads(project);
+             CREATE TABLE IF NOT EXISTS opened_projects(project TEXT PRIMARY KEY REFERENCES projects(id), at REAL NOT NULL);",
         )?;
         catalog.db.execute_batch(presets::SCHEMA)?;
-        let id: String = catalog.db.query_row(
-            "SELECT id FROM projects WHERE active=1 AND archived=0",
-            [],
-            |r| r.get(0),
-        )?;
-        let data = new_project(&root, &id, create.then(defaults).as_ref())?;
+        let last: Option<String> = catalog
+            .db
+            .query_row(
+                "SELECT id FROM projects WHERE active=1 AND archived=0",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let data = match &last {
+            Some(id) => {
+                sessions::note_opened(&catalog.db, id)?;
+                new_project(&root, id, None)?
+            }
+            None => no_project()?,
+        };
         Ok(Self {
             root,
             catalog,
             data,
-            id,
+            id: last.unwrap_or_else(|| NONE.to_owned()),
             stream: nonce()?,
             workers: Default::default(),
             background: Vec::new(),
             _lock: lock,
         })
     }
-    fn project(&mut self, op: &str, b: &V) -> Result<()> {
+    /// Whether this can be done now. Without an open project there is nothing
+    /// to do but look at the projects and create, open or arrange them, and to
+    /// tidy the team presets. What was still asked of an earlier project
+    /// passes, and is ignored later on.
+    fn admit(&self, input: &V) -> Result<()> {
+        const ARRANGE: [&str; 7] = [
+            "project_add",
+            "project_switch",
+            "project_close",
+            "project_rename",
+            "project_archive",
+            "preset_rename",
+            "preset_delete",
+        ];
+        let allowed = match text(input, "action") {
+            "refresh" | "management" | "composing" | "overview" => true,
+            "trail" | "browser" => input["stream"] != self.stream,
+            "control" => ARRANGE.contains(&text(input, "op")),
+            _ => false,
+        };
+        ensure!(self.id != NONE || allowed, "Open or create a project first");
+        Ok(())
+    }
+    /// Creates a project, opens it when asked to, and answers its id.
+    pub fn add_project(&mut self, b: &V) -> Result<String> {
         let name = text(b, "name");
         let folder = text(b, "path");
+        if !folder.is_empty() {
+            ensure!(
+                Path::new(folder).is_absolute() && Path::new(folder).is_dir(),
+                "Choose a local project directory"
+            );
+        }
+        let tx = self
+            .catalog
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        free_name(&tx, name, NONE)?;
+        let key = nonce()?;
+        tx.execute(
+            "INSERT INTO projects VALUES(?1,?2,?3,0,0)",
+            params![key, name, folder],
+        )?;
+        let mut init = defaults();
+        let preset = text(b, "preset");
+        if !preset.is_empty() {
+            presets::seat(&mut init, &presets::find(&tx, preset)?)?;
+        }
+        new_project(&self.root, &key, Some(&init))?;
+        tx.commit()?;
+        if b["open"] == true {
+            self.select_project(&key)?;
+        }
+        Ok(key)
+    }
+    fn project(&mut self, op: &str, b: &V) -> Result<()> {
+        let folder = text(b, "path");
         let id = text(b, "id");
-        if op == "project_switch" {
-            return self.select_project(id);
+        match op {
+            "project_switch" => {
+                ensure!(id != NONE, "Missing project");
+                return self.select_project(id);
+            }
+            "project_close" => return self.select_project(NONE),
+            "project_archive" => return self.archive_project(id),
+            "project_add" => return self.add_project(b).map(drop),
+            _ => {}
         }
         let tx = self
             .catalog
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match op {
-            "project_add" | "project_rename" => {
-                ensure!(!name.is_empty(), "Choose a unique project name");
-                if op == "project_rename" {
-                    ensure!(
-                        tx.execute("UPDATE projects SET name=?1 WHERE id=?2", params![name, id])?
-                            == 1,
-                        "Missing project"
-                    );
-                } else {
-                    if !folder.is_empty() {
-                        ensure!(
-                            Path::new(folder).is_absolute() && Path::new(folder).is_dir(),
-                            "Choose a local project directory"
-                        );
-                    }
-                    let key = nonce()?;
-                    tx.execute(
-                        "INSERT INTO projects VALUES(?1,?2,?3,0,0)",
-                        params![key, name, folder],
-                    )?;
-                    let mut init = defaults();
-                    let preset = text(b, "preset");
-                    if !preset.is_empty() {
-                        presets::seat(&mut init, &presets::find(&tx, preset)?)?;
-                    }
-                    new_project(&self.root, &key, Some(&init))?;
-                }
-            }
-            "project_archive" => {
+            "project_rename" => {
+                let name = text(b, "name");
+                free_name(&tx, name, id)?;
                 ensure!(
-                    tx.execute(
-                        "UPDATE projects SET archived=1-archived WHERE id=?1 AND active=0",
-                        [id]
-                    )? == 1,
-                    "Switch projects first"
+                    tx.execute("UPDATE projects SET name=?1 WHERE id=?2", params![name, id])? == 1,
+                    "Missing project"
                 );
             }
             "repository" => {
@@ -486,11 +545,14 @@ impl Room {
         let action = text(cmd, "action");
         let op = text(cmd, "op");
         let b = &cmd["body"];
-        // A preset does not depend on what the team does meanwhile, and a look
-        // changes nothing about its work.
-        let append =
-            action == "message" || action == "control"
-                && (op == "project_switch" || op == "look" || op.starts_with("preset_")
+        // Projects and presets are kept in the catalogue, whatever the open
+        // project's team has written meanwhile, and a look changes nothing
+        // about its work.
+        let append = action == "message"
+            || action == "control"
+                && (op.starts_with("project_")
+                    || op.starts_with("preset_")
+                    || op == "look"
                     || op == "goal" && b["action"] == "steer");
         if action != "pause" {
             ensure!(
@@ -669,6 +731,23 @@ impl Room {
             release::stop(&self.data.db, if action == "pause" { "" } else { text(cmd, "agent") })?;
         }
         Ok(id)
+    }
+}
+
+/// Whether `name` can be given to project `id`.
+fn free_name(catalog: &Connection, name: &str, id: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "Choose a unique project name");
+    let taken: Option<bool> = catalog
+        .query_row(
+            "SELECT archived FROM projects WHERE name=?1 COLLATE NOCASE AND id<>?2",
+            [name, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match taken {
+        None => Ok(()),
+        Some(false) => bail!("Another project is called {name}"),
+        Some(true) => bail!("An archived project is called {name}. Restore it or choose another name"),
     }
 }
 
@@ -1199,11 +1278,7 @@ pub(crate) fn run(
                 Ok(false) => {}
                 Err(e) => publish(json!({"type":"room_error","text":format!("{e:#}")}))?,
             }
-            let mut state = room.workers.worker
-                .as_ref()
-                .map(Link::receipt)
-                .or_else(|| room.workers.local.as_ref().map(LocalTeam::receipt))
-                .unwrap_or_else(|| json!({"status":room.workers.status}));
+            let mut state = room.workers.link();
             state["background_work"] = json!(background_work);
             room.present(publish, state)?;
             seen = rev;
@@ -1216,6 +1291,17 @@ pub(crate) fn run(
         };
         let a = text(&input, "action");
         let op = text(&input, "op");
+        if let Err(e) = room.admit(&input) {
+            publish(json!({"type":"refused","text":format!("{e:#}")}))?;
+            continue;
+        }
+        if a == "overview" {
+            publish(match room.overview() {
+                Ok(data) => json!({"type":"overview","data":data}),
+                Err(e) => json!({"type":"room_error","text":format!("{e:#}")}),
+            })?;
+            continue;
+        }
         if a == "browser" {
             if input["stream"] == room.stream && input["room"] == room.id {
                 room.workers.browser.user(input["body"].clone());
@@ -1419,7 +1505,9 @@ pub(crate) fn run(
             if let Some(team) = room.workers.local.as_mut() {
                 team.next_poll = std::time::Instant::now();
             }
-            if a == "control" && matches!(op, "project_switch" | "lead" | presets::USE) {
+            if a == "control"
+                && (op.starts_with("project_") || matches!(op, "lead" | presets::USE))
+            {
                 room.workers.next_check = std::time::Instant::now();
             }
             if let Some(link) = room.workers.worker.as_mut() {

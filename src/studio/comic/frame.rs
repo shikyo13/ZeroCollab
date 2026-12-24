@@ -123,6 +123,11 @@ impl Studio {
             .show_separator_line(false)
             .frame(Frame::new().fill(c.side))
             .show(ctx, |ui| self.comic_side(ui, &c, size));
+        // The bar holds the team's controls, and the menu where the sidebar
+        // has no room for it.
+        if self.closed() && size == Room::Wide {
+            return;
+        }
         let compact = size == Room::Compact;
         let side = if compact { 9 } else { 18 };
         egui::TopBottomPanel::top("project-head")
@@ -141,7 +146,7 @@ impl Studio {
         g.vline(r.right() - 0.5, r.y_range(), (1., c.edge));
         let top = self.comic_project(ui, r, c, size);
         let foot = self.comic_foot(ui, r, c, size);
-        let entries = self.destinations().len() as f32;
+        let entries = self.destinations().len().max(1) as f32;
         let waiting = (size == Room::Wide).then(|| self.waiting()).flatten();
         let room = foot - top;
         let card = waiting.filter(|_| room - DECISION >= ROW_LEAST * entries);
@@ -171,8 +176,8 @@ impl Studio {
             pos2(r.center().x - 1., r.top() + 12. + side / 2.)
         };
         let tile = Rect::from_center_size(at, Vec2::splat(side));
-        let home = if self.native { "Home" } else { "Overview" };
-        let res = hit(ui, tile, "Overview", "brand").on_hover_text(home);
+        let name = self.logo_name();
+        let res = hit(ui, tile, name, "brand").on_hover_text(name);
         let g = ui.painter();
         let tilt = if res.hovered() { 0. } else { TILE_TILT };
         let round = TILE_ROUND * side / TILE;
@@ -181,7 +186,7 @@ impl Studio {
         let edge = Stroke::new(MARK_INK * mark / 32., c.ink);
         brand_mark(g, at, mark, MARK, edge, tilt);
         if res.clicked() {
-            self.page = Page::Overview;
+            self.press_logo();
         }
         if !wide {
             return tile.bottom() + 14.;
@@ -198,6 +203,9 @@ impl Studio {
                 Button::new(T::new(name).font(plain_bold(16.)).color(ink)).frame(false)
             });
         });
+        if self.closed() {
+            return tile.bottom() + PAD;
+        }
         let (done, total) = (self.board.lane(4).len(), self.board.all.len());
         let g = ui.painter();
         label(
@@ -432,6 +440,9 @@ impl Studio {
                     });
                 }
             }
+            if self.closed() {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.comic_run(ui, paused, c);
                 if !self.native {
@@ -549,4 +560,4 @@ impl Studio {
 /// Tilt of the decision card's heading.
 const HEADING_TILT: f32 = -0.035;
 /// The lamp of a team at work.
-const LAMP: C = C::from_rgb(0x3d, 0xdc, 0x84);
+pub(super) const LAMP: C = C::from_rgb(0x3d, 0xdc, 0x84);

@@ -3,18 +3,6 @@ use super::*;
 use crate::board::{Card, TITLES};
 use egui::{ScrollArea, TextEdit};
 
-/// Priority of a task nobody gave one, from 1 (first) to 5.
-const PRIORITY: u8 = 3;
-/// What each priority means, the first being the most urgent.
-const PRIORITIES: [&str; 5] = ["Urgent", "High", "Normal", "Low", "Someday"];
-/// A priority as it is read: its number and what it means.
-pub(super) fn priority_name(level: u64) -> String {
-    let place = usize::try_from(level).ok().and_then(|n| n.checked_sub(1));
-    match place.and_then(|n| PRIORITIES.get(n)) {
-        Some(words) => format!("P{level} {words}"),
-        None => format!("P{level}"),
-    }
-}
 /// Kinds of work and the first step each begins with.
 const STARTERS: [(&str, &str); 4] = [
     ("Blank", ""),
@@ -140,7 +128,7 @@ impl Studio {
             let all = items(t, key).iter().filter_map(V::as_str);
             all.collect::<Vec<_>>().join(", ")
         };
-        let priority = t["priority"].as_u64().and_then(|n| u8::try_from(n).ok());
+        let level = t["priority"].as_u64().and_then(|n| u8::try_from(n).ok());
         self.draft = Draft {
             editing: Some(t.clone()),
             title: field(t, "title").to_owned(),
@@ -150,7 +138,7 @@ impl Studio {
             area: joined("labels"),
             depends: joined("depends_on"),
             step: field(t, "next_action").to_owned(),
-            priority: priority.or(Some(PRIORITY)),
+            priority: level.or(Some(priority::USUAL)),
         };
         self.new_task();
     }
@@ -215,9 +203,9 @@ impl Studio {
         line(ui, "Next action", &mut self.draft.step, "First step");
         design::subhead(ui, "Priority");
         ui.horizontal_wrapped(|ui| {
-            let value = self.draft.priority.get_or_insert(PRIORITY);
-            for (level, _) in (1..).zip(PRIORITIES) {
-                design::pick(ui, value, level, priority_name(level.into()));
+            let value = self.draft.priority.get_or_insert(priority::USUAL);
+            for (level, _) in (1..).zip(priority::LEVELS) {
+                design::pick(ui, value, level, priority::name(level.into()));
             }
         });
         ui.collapsing("Files and prerequisites", |ui| {
@@ -288,7 +276,7 @@ impl Studio {
         let mut data = json!({"action":"create","start":run,"run":run,
             "folder":folder.filter(|s| run && !s.is_empty()),
             "title":d.title,"owner":d.owner,"details":d.details,
-            "priority":d.priority.unwrap_or(PRIORITY),"labels":split(&d.area),
+            "priority":d.priority.unwrap_or(priority::USUAL),"labels":split(&d.area),
             "paths":split(&d.paths),"depends_on":split(&d.depends),"next_action":d.step});
         if let Some(t) = &d.editing {
             data["action"] = json!("update");

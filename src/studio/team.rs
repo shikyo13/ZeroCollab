@@ -382,8 +382,8 @@ fn tailored(info: &V) -> bool {
         || !field(info, "effort").trim().is_empty()
         || info["env_account"] == true
 }
-/// A place for each of `n` agents, left to right and down.
-fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
+/// A place for each of `n` cards, left to right and down.
+pub fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
     // Shadows reach a little past the last column.
     let width = ui.available_width() - 8.;
     let fit = ((width + grid.gap) / (grid.narrowest + grid.gap)) as usize;

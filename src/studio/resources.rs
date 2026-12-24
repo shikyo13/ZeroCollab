@@ -51,9 +51,43 @@ pub(super) fn choose() -> Option<String> {
     }
     String::from_utf16(&buf[..buf.iter().position(|v| *v == 0)?]).ok()
 }
+/// Asks for a folder in the system's own window.
+#[cfg(all(windows, not(feature = "preview")))]
+pub(super) fn choose_folder() -> Option<String> {
+    use windows::Win32::{
+        System::Com::*,
+        UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    };
+    // SAFETY: every object is created, used and released on this thread, while
+    // COM is open here. The path is copied before its buffer is freed.
+    let ask = || unsafe {
+        let window: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+        window.SetOptions(window.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        window.Show(None)?;
+        let path = window.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let folder = path.to_string();
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        Ok::<_, anyhow::Error>(folder?)
+    };
+    // SAFETY: paired with `CoUninitialize` below when it opened COM.
+    let opened = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    // Closing the window without a choice is an error too.
+    let folder = ask().ok();
+    if opened {
+        // SAFETY: this call opened COM on this thread, and nothing of it is left.
+        unsafe { CoUninitialize() }
+    }
+    folder
+}
 /// Page tests run on a desktop someone is using, so they never open one.
 #[cfg(any(not(windows), feature = "preview"))]
 pub(super) fn choose() -> Option<String> {
+    None
+}
+#[cfg(any(not(windows), feature = "preview"))]
+pub(super) fn choose_folder() -> Option<String> {
     None
 }
 impl Resources {

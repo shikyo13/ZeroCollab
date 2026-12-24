@@ -470,10 +470,14 @@ impl Studio {
                     {
                         target = Some(id.to_owned());
                     }
+                    // Archiving the open project closes it.
+                    let free = id != self.board.project || !self.dirty();
                     if self.native
-                        && id != self.board.project
                         && row["archived"] != true
-                        && ui.button("Archive project").clicked()
+                        && ui
+                            .add_enabled(free, Button::new("Archive project"))
+                            .on_disabled_hover_text("Save or clear drafts first.")
+                            .clicked()
                     {
                         toggle = Some(id.to_owned());
                     }
@@ -625,7 +629,7 @@ impl Studio {
             }
         });
     }
-    fn new_project(&mut self, ui: &mut Ui, p: Paint) {
+    pub(super) fn new_project(&mut self, ui: &mut Ui, p: Paint) {
         card(ui, p, |ui| {
             ui.label(title("New project", 18.));
             let cap = ui.label("Project name");
@@ -649,9 +653,15 @@ impl Studio {
                 "Create project",
                 !self.admin.project_name.trim().is_empty(),
             ) {
-                let body = json!({"name":self.admin.project_name.trim(),"path":self.admin.repo.trim(),
+                let mut body = json!({"name":self.admin.project_name.trim(),"path":self.admin.repo.trim(),
                     "preset":self.admin.preset});
-                self.control("project_add", "", body);
+                if self.page == Page::Projects {
+                    // From the start window a new project opens right away.
+                    body["open"] = json!(true);
+                    self.change_project("project_add", body, projects::Entry::Home);
+                } else {
+                    self.control("project_add", "", body);
+                }
             }
         });
     }

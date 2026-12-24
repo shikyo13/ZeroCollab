@@ -30,7 +30,7 @@ fn finish(db: &mut Connection, token: &str, delivery: &V) -> Result<()> {
     scheduler::finish(db, token, delivery)
 }
 
-fn temporary_room() -> std::io::Result<tempfile::TempDir> {
+pub(super) fn temporary_room() -> std::io::Result<tempfile::TempDir> {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root),
         None => tempfile::tempdir(),
@@ -46,8 +46,15 @@ fn seat_everyone(room: &Room) -> Result<()> {
     c["backup"] = json!("opus");
     save(&room.data.db, &c)
 }
+/// A room as it was made while every new one came with the project Studio and
+/// a full team.
 pub(crate) fn with_studio(root: PathBuf) -> Result<Room> {
-    let room = Room::open(root, true)?;
+    let mut room = Room::open(root.clone(), true)?;
+    room.catalog
+        .db
+        .execute("INSERT INTO projects VALUES('home','Studio','',0,0)", [])?;
+    new_project(&root, "home", Some(&defaults()))?;
+    room.select_project("home")?;
     seat_everyone(&room)?;
     Ok(room)
 }
@@ -74,7 +81,7 @@ fn ready(room: &mut Room, who: &str) -> String {
     .unwrap();
     id
 }
-fn reply(f: &V, word: &str, to: &str) -> V {
+pub(super) fn reply(f: &V, word: &str, to: &str) -> V {
     json!({"key":f["key"],"provider":f["provider"],"model":f["model"],"input_hash":providers::digest(text(f,"prompt")),"ms":100,"stream_hash":"a".repeat(64),"session_hash":"b".repeat(64),"report":{"decision":word,"accept":true,"to":to,"text":format!("Result of {word} for {to}")}})
 }
 fn call(room: &mut Room, n: u64, engine: &str) -> V {

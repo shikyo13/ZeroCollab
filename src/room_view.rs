@@ -170,7 +170,12 @@ impl Room {
             &self.catalog.db,
             "SELECT json_object('name',name,'id',id,'path',path,'archived',json(iif(archived,'true','false'))) FROM projects ORDER BY active DESC,name",
         )?;
-        let project = projects.first().context("Project missing")?;
+        // There is none in the catalogue while no project is open.
+        let project = projects
+            .iter()
+            .find(|p| p["id"] == self.id)
+            .cloned()
+            .unwrap_or_default();
         let mut state = self.data.room_snapshot()?;
         let db = &self.data.db;
         let c = config(db)?;
@@ -215,16 +220,14 @@ impl Room {
         let mut people = vec![];
         let mut links = vec![];
         let mut runs = vec![];
-        let mut approvals = vec![];
+        let approvals = overview::approvals(db)?;
         for (index, (k, v)) in cfg
             .as_object_mut()
             .context("Bad team")?
             .iter_mut()
             .enumerate()
         {
-            let current = jobs
-                .iter()
-                .find(|r| r["agent"] == *k && r["state"] == "running");
+            let current = overview::turn(&jobs, k);
             let paused = is_paused || v["paused"] == true;
             let queued = jobs
                 .iter()
@@ -348,9 +351,6 @@ impl Room {
             tasks.retain(|t| !hidden.contains(text(t, "id")));
         }
         for (i, t) in tasks.iter_mut().enumerate() {
-            if t["status"] == "review" && t["approved"].is_null() {
-                approvals.push(t["id"].clone());
-            }
             // Receipts in management have abbreviated previews. Match the
             // full saved response and the room's own roll call, including
             // project submissions created before this version.

@@ -15,6 +15,7 @@ mod frame;
 pub mod history;
 pub mod home;
 pub mod live;
+pub mod projects;
 pub mod settings;
 pub mod task;
 pub mod team;
@@ -120,6 +121,7 @@ pub struct Palette {
     pub balloon: C,
     /// Primary colours of the page: buttons, bursts, stamps.
     pub yellow: C,
+    pub orange: C,
     pub caption: C,
     pub red: C,
     pub blue: C,
@@ -159,6 +161,7 @@ impl Palette {
             words,
             balloon,
             yellow: rgb(0xffd23f),
+            orange: rgb(0xff8a2b),
             caption: rgb(0xffe680),
             red: rgb(0xd83823),
             blue: rgb(0x2a70c4),
@@ -677,6 +680,7 @@ pub fn stamp(g: &Painter, at: Pos2, text: &str, size: f32, c: C, tilt: f32) -> R
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pow {
     Yellow,
+    Orange,
     Red,
     Blue,
     Plain,
@@ -706,6 +710,7 @@ pub fn pow_at(
 ) -> Response {
     let (fill, ink) = match kind {
         Pow::Yellow => (p.yellow, p.ink),
+        Pow::Orange => (p.orange, p.ink),
         Pow::Red => (p.red, C::WHITE),
         Pow::Blue => (p.blue, C::WHITE),
         Pow::Plain => (p.balloon, p.words),

@@ -1300,6 +1300,244 @@ fn console_black_pages() {
     every_page("console-black", look(Style::Console, false, false), WIDE);
 }
 
+/// Cards of every priority in every column: with an owner and without, at
+/// work, failed, waiting for the owner, with tags and with marks.
+fn priorities(app: &mut Studio) {
+    const LEVELS: [&str; 5] = ["Urgent", "High", "Normal", "Low", "Someday"];
+    const OWNERS: [&str; 5] = ["codex", "opus", "", "gemini", "claude-screen"];
+    let now = since_epoch();
+    let mut tasks = Vec::new();
+    for (lane, status) in ["open", "working", "blocked", "review", "done"]
+        .into_iter()
+        .enumerate()
+    {
+        for (n, level) in LEVELS.into_iter().enumerate() {
+            let id = lane * LEVELS.len() + n;
+            let mut t = json!({"id":format!("{id:08x}"),"status":status,"priority":n + 1,
+                "title":format!("{level} work that is {status}"),"owner":OWNERS[(lane + n) % OWNERS.len()],
+                "next_action":"Compare both runs","updated":now - 500. * (id as f64 + 1.)});
+            match status {
+                "open" if n % 2 == 1 => t["labels"] = json!(["Research", "UX"]),
+                "working" if n < 2 => {
+                    t["job"] = json!({"id":format!("run-{id}"),"state":"running","tool":"Read","draft":"Reading the trace."});
+                }
+                "blocked" if n % 2 == 0 => {
+                    t["job"] = json!({"state":"failed","reason":"The provider closed the connection."});
+                }
+                "blocked" => t["paths"] = json!(["study/measure.rs"]),
+                "review" => {
+                    t["reviewer"] = json!("user");
+                    t["submitted"] = json!("5f1c");
+                }
+                _ => {}
+            }
+            tasks.push(t);
+        }
+    }
+    app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":78,"tasks":tasks}}));
+}
+/// Every priority on the board and in the list, in both versions of a look
+/// and in windows from wide to small. Then a board with one card open, one
+/// that just changed and one that is dragged.
+fn every_priority(name: &str, looks: [(&str, Appearance); 2]) {
+    use eframe::egui::vec2;
+    const TALL: f32 = 1300.;
+    /// The second is the narrowest window with all columns side by side.
+    const WINDOWS: [(&str, f32); 3] = [("wide", 1400.), ("columns", 990.), ("small", 620.)];
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let mut app = example();
+    app.set_appearance(looks[0].1);
+    priorities(&mut app);
+    let mut h = ready(app, save.is_some(), vec2(WINDOWS[0].1, TALL));
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        if let Some(dir) = &save {
+            let file = format!("{name}{state}.png");
+            h.render().unwrap().save(dir.join(file)).unwrap();
+        }
+    };
+    for (version, look) in looks {
+        // A preview keeps the look to itself.
+        h.state_mut().preview = true;
+        h.state_mut().set_appearance(look);
+        h.state_mut().detach();
+        for (key, place) in [("List", "board"), ("Columns", "list")] {
+            for (window, width) in WINDOWS {
+                h.set_size(vec2(width, TALL));
+                h.run_steps(6);
+                shot(&mut h, &format!("{version}-priority-{place}-{window}"));
+                h.get_by_label("Someday work that is open");
+            }
+            h.set_size(vec2(WINDOWS[0].1, TALL));
+            h.run_steps(4);
+            h.get_by_label(key).click();
+            h.run_steps(4);
+        }
+        h.get_by_label("Low work that is open").click();
+        h.run_steps(8);
+        let mut changed = h.state().board.all["00000005"].data.clone();
+        changed["updated"] = json!(since_epoch());
+        let rev = h.state().board.revision;
+        let delta = json!({"stream_id":"preview","project_id":"lab","base":rev,"rev":rev + 1,
+            "upsert":{"tasks":[changed]}});
+        h.state_mut().board.delta(delta).unwrap();
+        let card = h.get_by_label("Urgent work that is blocked").rect().center();
+        h.drag_at(card);
+        h.run_steps(1);
+        h.hover_at(card + vec2(24., 40.));
+        h.run_steps(2);
+        shot(&mut h, &format!("{version}-priority-states"));
+        h.drop_at(card);
+        h.run_steps(2);
+        h.get_by_label("Close").click();
+        h.run_steps(4);
+    }
+}
+#[test]
+fn comic_priorities() {
+    let looks = [("", false), ("-night", true)].map(|(v, night)| (v, look(Style::Comic, false, night)));
+    every_priority("comic", looks);
+}
+#[test]
+fn console_priorities() {
+    let looks = [("", true), ("-black", false)].map(|(v, light)| (v, look(Style::Console, light, false)));
+    every_priority("console", looks);
+}
+
+/// Projects as the room reports them: name, agents at work, tasks done, all
+/// tasks, tasks to review, and whether the team runs.
+type Project<'a> = (&'a str, &'a [&'a str], usize, usize, usize, bool);
+const PROJECTS: [Project; 14] = [
+    ("Studio trials", &["codex", "gemini", "opus"], 14, 40, 1, true),
+    ("Garden", &["claude-screen"], 3, 9, 0, true),
+    ("Attic", &[], 21, 21, 0, false),
+    ("Measurements of the northern greenhouse, second season", &["codex", "gemini", "opus",
+        "claude-voice", "claude-review", "claude-screen", "auditor"], 180, 412, 12, true),
+    ("Poster", &[], 0, 0, 0, false),
+    ("Field notes", &[], 5, 16, 3, false),
+    ("Radio", &["opus", "auditor"], 1, 2, 0, true),
+    ("Tide tables", &[], 8, 11, 0, true),
+    ("Letters", &["gemini"], 30, 31, 2, true),
+    ("Orchard", &[], 0, 7, 0, false),
+    ("Clockwork", &[], 63, 70, 0, false),
+    ("Winter garden", &["codex"], 2, 24, 0, true),
+    ("Archive scans", &[], 9, 18, 0, false),
+    ("Workshop", &["claude-voice", "opus"], 6, 13, 1, true),
+];
+fn overview(projects: &[Project]) -> Vec<serde_json::Value> {
+    projects.iter().enumerate().map(|(i, (name, crew, done, total, reviews, runs))| {
+        let work: Vec<_> = crew.iter()
+            .map(|who| json!({"agent":who,"state":"running","task_id":"t","title":"Compare both runs"}))
+            .collect();
+        let mut jobs = work.clone();
+        if *name == "Clockwork" {
+            jobs.push(json!({"agent":"codex","state":"failed","task_id":"t","title":"Wind the spring"}));
+        }
+        let waiting: Vec<_> = (0..*reviews).map(|n| format!("review-{n}")).collect();
+        json!({"id":format!("p{i}"),"name":name,"path":format!("D:/Dev/{name}"),"paused":!runs,
+            "members":crew.len(),"runs":work,"jobs":jobs,"approvals":waiting,"done":done,"total":total,
+            "link":{"connected":runs}})
+    }).collect()
+}
+/// The start window of a room with these projects, none of them open.
+fn start_window(projects: &[Project]) -> Studio {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.preview = true;
+    let rows = overview(projects);
+    let mut known = rows.clone();
+    known.push(json!({"id":"old","name":"Studio","archived":true}));
+    for (kind, data) in [
+        ("project_state", json!({"stream_id":"none","project_id":"","rev":0,"tasks":[]})),
+        ("runtime_state", json!({"project_id":"","paused":true,"agents":{},"runs":[],"jobs":[],"approvals":[]})),
+        ("management", json!({"audit":{"project_id":""},"projects":known})),
+        ("overview", json!({"projects":rows})),
+    ] {
+        app.apply_preview(json!({"type":kind,"data":data}));
+    }
+    app
+}
+/// The start window with no project and with a few, in windows from wide to
+/// small, the dialog of its last tile, and the same page while a project is
+/// open.
+fn every_start(name: &str, look: Appearance) {
+    let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
+    let shot = |h: &mut Harness<'_, Studio>, state: &str| {
+        if let Some(dir) = &save {
+            h.render().unwrap().save(dir.join(format!("{name}{state}.png"))).unwrap();
+        }
+    };
+    let windows = [("wide", WIDE), ("medium", MEDIUM), ("small", SMALL)];
+    for (count, some) in [("none", 0), ("one", 1), ("three", 3), ("many", PROJECTS.len())] {
+        let mut app = start_window(&PROJECTS[..some]);
+        app.set_appearance(look);
+        let mut h = ready(app, save.is_some(), WIDE);
+        for (window, size) in windows {
+            h.set_size(size);
+            h.run_steps(6);
+            shot(&mut h, &format!("-{count}-{window}"));
+            assert!(h.query_by_label("Board").is_none());
+            h.get_by_label("Add a project");
+            if some > 0 {
+                h.get_by_label("Open Studio trials");
+                h.get_by_label("1 to review in Studio trials");
+                for who in ["codex", "gemini", "opus"] {
+                    h.get_by_label(&format!("@{who} in Studio trials"));
+                }
+            }
+        }
+        if count == "none" || count == "three" {
+            h.set_size(WIDE);
+            h.run_steps(4);
+            h.get_by_label("Add a project").click();
+            h.run_steps(6);
+            h.get_by_label("Create project");
+            h.get_by_label("Restore");
+            shot(&mut h, &format!("-{count}-add"));
+            h.set_size(SMALL);
+            h.run_steps(4);
+            shot(&mut h, &format!("-{count}-add-small"));
+            h.get_by_label("Cancel").click();
+            h.run_steps(2);
+            assert!(h.query_by_label("Create project").is_none());
+        }
+    }
+    let mut app = example();
+    app.set_appearance(look);
+    let mut rows = overview(&PROJECTS);
+    rows[0]["id"] = json!("lab");
+    app.apply_preview(json!({"type":"overview","data":{"projects":rows}}));
+    let mut h = ready(app, save.is_some(), WIDE);
+    h.get_by_label("All projects").click();
+    h.run_steps(6);
+    shot(&mut h, "-open");
+    h.get_by_label("2 to review in Studio trials");
+    // Beside the name, where the tile has nothing else to press.
+    let name = h.get_by_label("Open Studio trials").rect().center_top() + eframe::egui::vec2(0., 20.);
+    h.drag_at(name);
+    h.run_steps(1);
+    h.drop_at(name);
+    h.run_steps(4);
+    h.get_by_label("Switch project");
+}
+#[test]
+fn comic_start() {
+    every_start("comic", look(Style::Comic, false, false));
+}
+#[test]
+fn comic_night_start() {
+    every_start("comic-night", look(Style::Comic, false, true));
+}
+#[test]
+fn console_start() {
+    every_start("console", look(Style::Console, true, false));
+}
+#[test]
+fn console_black_start() {
+    every_start("console-black", look(Style::Console, false, false));
+}
+
 /// Frames a second of the pictures taken of something that moves.
 const RATE: f32 = 60.;
 /// Keeps every `every`th of the next `frames` frames.

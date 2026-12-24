@@ -13,6 +13,7 @@ pub mod frame;
 pub mod history;
 pub mod home;
 pub mod live;
+pub mod projects;
 pub mod settings;
 pub mod sheet;
 pub mod task;

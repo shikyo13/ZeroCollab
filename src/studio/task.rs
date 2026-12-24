@@ -154,8 +154,8 @@ impl Studio {
     fn task_line(&mut self, ui: &mut Ui, c: &Card, p: Paint) {
         let about = self.summary(c);
         let name = title(about.title, 19.);
-        let priority = task_form::priority_name(about.priority);
-        let facts = format!("{}, {priority}, {}", about.who(), about.age);
+        let level = priority::name(about.priority);
+        let facts = format!("{}, {level}, {}", about.who(), about.age);
         let mut back = false;
         ui.horizontal(|ui| {
             back = key(ui, "All tasks", true);
@@ -258,7 +258,7 @@ impl Studio {
                 "" => "Unassigned".into(),
                 owner => dashboard::sentence(owner),
             });
-            ui.colored_label(p.quiet, task_form::priority_name(c.priority));
+            ui.colored_label(p.quiet, priority::name(c.priority));
         });
     }
     /// Closing, editing, and a look at what was done.

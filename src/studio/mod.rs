@@ -28,6 +28,10 @@ pub use looks::{Appearance, Style};
 mod poses;
 mod preferences;
 mod presets;
+mod priority;
+mod projects;
+#[cfg(test)]
+mod projects_tests;
 mod prose;
 mod queue;
 mod resources;
@@ -72,9 +76,14 @@ pub(crate) struct Paint {
     line: C,
     focus: C,
     stages: [C; 5],
+    /// High, medium and low priority. `Paint::priority` picks one.
+    grades: [C; 3],
 }
 #[derive(PartialEq, Clone, Copy)]
 pub enum Page {
+    /// Every project, and the start window while none is open.
+    Projects,
+    /// Home of the open project.
     Overview,
     Board,
     Live,
@@ -154,6 +163,7 @@ pub struct Studio {
     pub settings: V,
     pub page: Page,
     files: files::Files,
+    projects: projects::Projects,
     admin: rooms::RoomControls,
     leaving: Option<leave::Leaving>,
     presets: presets::Presets,
@@ -259,6 +269,7 @@ impl Studio {
             settings: V::Null,
             page: if hosted { Page::Board } else { Page::Overview },
             files: files::Files::default(),
+            projects: Default::default(),
             admin: rooms::RoomControls::default(),
             leaving: None,
             presets: Default::default(),
@@ -413,7 +424,13 @@ impl Studio {
     fn busy(&self) -> bool {
         self.pending || self.dirty()
     }
+    /// Whether leaving the open project would lose something typed.
     fn dirty(&self) -> bool {
+        self.drafts()
+            || self.hosted && !(self.admin.project_name.is_empty() && self.admin.repo.is_empty())
+    }
+    /// The same, apart from the form for a new project.
+    fn drafts(&self) -> bool {
         self.creating
             || self.files.dirty()
             || self.resources.dirty()
@@ -433,8 +450,6 @@ impl Studio {
                     || !self.admin.goal.is_empty()
                     || !self.admin.evidence.is_empty()
                     || !self.admin.review.is_empty()
-                    || !self.admin.project_name.is_empty()
-                    || !self.admin.repo.is_empty()
                     || self
                         .admin
                         .limit
@@ -598,6 +613,7 @@ impl Studio {
         self.views = views::Views::default();
         self.finder = finder::Finder::default();
         self.runtime = V::Null;
+        self.crew.follow(&V::Null);
         self.leaving = None;
         self.presets = Default::default();
         self.settings = V::Null;
@@ -694,6 +710,7 @@ impl Studio {
                 }
             }
             "team" => self.team = data,
+            "overview" => self.projects.receive(&data, self.clock),
             "runtime_state" => {
                 if !self.follow_project(&data) {
                     return;
@@ -890,6 +907,7 @@ impl Studio {
                 }
                 self.pending = false;
                 self.receipt = "Saved".into();
+                self.projects.outdated();
                 match field(&v, "op") {
                     "annotate" => self.resources.saved_note(),
                     "panel_reveal" | "panel_end" | "panel_next" | "panel_save" => {
@@ -948,6 +966,8 @@ impl Studio {
             }
             "room_error" => {
                 self.pending = false;
+                // It may be about another project, so the way to one goes on.
+                self.projects.ask_later(self.clock);
                 if self.motion.undo.as_ref().is_some_and(|u| !u.confirmed) {
                     self.motion.undo = None;
                 }
@@ -1080,12 +1100,14 @@ impl Studio {
             }
             "refused" => {
                 self.pending = false;
+                self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
                 self.refresh();
             }
             "offline" => {
                 self.connected = false;
                 self.pending = false;
+                self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
                 self.loading = false;
             }
@@ -1147,17 +1169,19 @@ impl Studio {
     fn beat(&self) -> Option<f32> {
         self.moving().then_some(self.clock as f32)
     }
-    /// Where the open page is among the pages, in the order of the keys.
+    /// Where the open page is among the pages: all projects, then those of the
+    /// open one in the order of their keys.
     fn place(&self) -> usize {
         match self.page {
-            Page::Overview => 0,
-            Page::Board => 1,
-            Page::Chat => 2,
-            Page::Live => 3,
-            Page::Files => 4,
-            Page::Crew => 5,
-            Page::Rooms if self.showing(Page::Rooms, "History") => 6,
-            Page::Rooms => 7,
+            Page::Projects => 0,
+            Page::Overview => 1,
+            Page::Board => 2,
+            Page::Chat => 3,
+            Page::Live => 4,
+            Page::Files => 5,
+            Page::Crew => 6,
+            Page::Rooms if self.showing(Page::Rooms, "History") => 7,
+            Page::Rooms => 8,
         }
     }
     fn set_motion(&mut self, on: bool) {
@@ -1174,7 +1198,7 @@ impl Studio {
         match self.page {
             Page::Overview => self.native,
             Page::Board => self.board_shown(),
-            Page::Crew | Page::Files => true,
+            Page::Projects | Page::Crew | Page::Files => true,
             Page::Rooms => self.hosted && self.native,
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
@@ -1276,6 +1300,10 @@ impl Studio {
                 ctx.request_repaint();
             }
         }
+        if self.closed() {
+            self.page = Page::Projects;
+        }
+        self.finish_arrival();
         if self.fonts_ready.is_none() {
             // On small displays let Windows fit the decorated window to
             // the actual work area, including taskbars and display scale.
@@ -1429,6 +1457,7 @@ impl Studio {
                     console::screws(ui.painter(), r, p);
                 }
                 match self.page {
+                    Page::Projects => self.projects_page(ui, p),
                     Page::Rooms => self.rooms(ui, p),
                     Page::Crew => self.team_page(ui, p),
                     Page::Overview => self.overview(ui, p),

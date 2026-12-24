@@ -88,6 +88,40 @@ fn refused(outcome: Result<String>, says: &str) {
 }
 
 #[test]
+fn presets_are_tidied_and_used_while_no_project_is_open() -> Result<()> {
+    let (_dir, mut room) = home();
+    claude_team(&mut room)?;
+    let kept = keep(&mut room, "Claude team")?;
+    let spare = keep(&mut room, "Spare")?;
+    control(&mut room, "project_close", json!({}))?;
+    for (op, body) in [
+        ("preset_rename", json!({"id":kept["id"],"name":"Builders"})),
+        ("preset_delete", json!({"id":spare["id"]})),
+    ] {
+        room.admit(&json!({"action":"control","op":op}))?;
+        control(&mut room, op, body)?;
+    }
+    // There is no team to keep or to change.
+    for op in ["preset_save", "preset_change", presets::USE] {
+        assert!(room.admit(&json!({"action":"control","op":op})).is_err());
+    }
+    control(
+        &mut room,
+        "project_add",
+        json!({"name":"Garden","preset":kept["id"],"open":true}),
+    )?;
+    let c = config(&room.data.db)?;
+    assert_eq!(setups(&c), setups(&kept));
+    // Its tile shows the team as this project has it.
+    let all = room.overview()?;
+    let mut tiles = all["projects"].as_array().unwrap().iter();
+    let garden = tiles.find(|tile| tile["name"] == "Garden").unwrap();
+    assert_eq!(garden["looks"], looks());
+    assert_eq!(garden["members"], 3);
+    Ok(())
+}
+
+#[test]
 fn a_new_project_gets_the_whole_team_of_a_preset() -> Result<()> {
     let (dir, mut room) = home();
     claude_team(&mut room)?;

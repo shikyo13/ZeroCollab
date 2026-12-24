@@ -159,9 +159,7 @@ impl Studio {
         let jobs = items(&self.runtime, "jobs");
         let (working, queued) = self.workload();
         let first = |state: &str| jobs.iter().find(|j| j["state"] == state);
-        let stuck = jobs
-            .iter()
-            .find(|j| !matches!(field(j, "state"), "queued" | "running"));
+        let stuck = projects::stuck(&self.runtime);
         let waiting = self.waiting();
         let done = self.board.all.values().filter(|c| c.lane == 4).count();
         let total = self.board.all.len();

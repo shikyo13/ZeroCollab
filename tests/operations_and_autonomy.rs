@@ -22,8 +22,13 @@ fn temp_dir() -> tempfile::TempDir {
     }
 }
 
-fn seed_running_project_turn(room_dir: &std::path::Path, token: &str) -> Result<std::path::PathBuf> {
-    let db_path = room_dir.join("project-home.zcwork");
+fn seed_running_project_turn(
+    room: &mut Room,
+    room_dir: &std::path::Path,
+    token: &str,
+) -> Result<std::path::PathBuf> {
+    let project = room.add_project(&json!({"name":"Studio","open":true}))?;
+    let db_path = room_dir.join(format!("project-{project}.zcwork"));
     let db = Connection::open(&db_path)?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     let agent = |engine: &str| json!({"engine":engine,"paused":false,"role":""});
@@ -108,9 +113,9 @@ fn zc_room_mcp_cli_and_jsonrpc_expose_and_validate_room_turn() -> Result<()> {
     // 2. JSON-RPC MCP server in Project mode vs Loopback mode.
     let dir = temp_dir();
     let room_root = dir.path().join("Studio");
-    let _room = Room::open(room_root.clone(), true)?;
+    let mut room = Room::open(room_root.clone(), true)?;
     let token = "1".repeat(32);
-    let db_path = seed_running_project_turn(&room_root, &token)?;
+    let db_path = seed_running_project_turn(&mut room, &room_root, &token)?;
 
     let project_run = Run::Project {
         path: db_path.clone(),
@@ -188,9 +193,9 @@ fn zc_room_mcp_cli_and_jsonrpc_expose_and_validate_room_turn() -> Result<()> {
 fn local_chat_executes_room_turn_and_keeps_command_shaped_quotes_inert() -> Result<()> {
     let dir = temp_dir();
     let room_root = dir.path().join("Studio");
-    let _room = Room::open(room_root.clone(), true)?;
+    let mut room = Room::open(room_root.clone(), true)?;
     let token = "2".repeat(32);
-    let db_path = seed_running_project_turn(&room_root, &token)?;
+    let db_path = seed_running_project_turn(&mut room, &room_root, &token)?;
 
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();

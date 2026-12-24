@@ -68,28 +68,30 @@ impl Appearance {
                 true,
                 [
                     0xfbf5e6, 0xfffdf7, 0x16130f, 0x5b5344, 0xb3a78a, 0x1d5fae, 0x1d5fae, 0xa34a00,
-                    0x6a3fa0, 0x1f7a3f,
+                    0x6a3fa0, 0x1f7a3f, 0xd0142c, 0xffd21f, 0x2e9df2,
                 ],
             ),
             (Style::Comic, _, true) => (
                 false,
                 [
                     0x222937, 0x2b3446, 0xeef1f7, 0xa9b3c7, 0x4a5670, 0xffd23f, 0x7cc0ff, 0xffb279,
-                    0xc9acff, 0x6be59a,
+                    0xc9acff, 0x6be59a, 0xf23a52, 0xffd83a, 0x46a6f5,
                 ],
             ),
+            // Cards and displays are dark in this finish too, so they take
+            // the priorities of the next one. The three here are for metal.
             (Style::Console, true, _) => (
                 true,
                 [
                     0xdcdde0, 0xe6e7e9, 0x1d1e21, 0x505258, 0xa9abb0, 0xa83800, 0x1c5fa8, 0x934c00,
-                    0x6b3fa0, 0x176b3e,
+                    0x6b3fa0, 0x176b3e, 0xb3122c, 0x8a6a00, 0x1f5fc4,
                 ],
             ),
             (Style::Console, false, _) => (
                 false,
                 [
                     0x212226, 0x2a2b2f, 0xd8d9dc, 0x9a9ca3, 0x46484e, 0xffb547, 0x72bbff, 0xffb279,
-                    0xba9aff, 0x39e58c,
+                    0xba9aff, 0x39e58c, 0xff3d5e, 0xffe52e, 0x3d8bff,
                 ],
             ),
         };
@@ -104,6 +106,9 @@ impl Appearance {
             amber,
             purple,
             green,
+            high,
+            medium,
+            low,
         ] = colours.map(rgb);
         Paint {
             look: self,
@@ -117,6 +122,7 @@ impl Appearance {
             line,
             focus,
             stages: [quiet, blue, amber, purple, green],
+            grades: [high, medium, low],
         }
     }
 }
@@ -506,22 +512,11 @@ mod tests {
     }
     #[test]
     fn text_is_readable_in_every_look() {
-        let part = |v: u8| {
-            let v = f32::from(v) / 255.;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let bright =
-            |c: C| 0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b()) + 0.05;
         for code in 0..8 {
             let p = Appearance::from_code(code).paint();
             for ground in [p.base, p.rail] {
                 for ink in [p.ink, p.quiet, p.focus].into_iter().chain(p.stages) {
-                    let (a, b) = (bright(ink), bright(ground));
-                    let contrast = a.max(b) / a.min(b);
+                    let contrast = design::contrast(ink, ground);
                     assert!(contrast >= 4.5, "{code}: {ink:?} on {ground:?} {contrast}");
                 }
             }

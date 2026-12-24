@@ -58,6 +58,15 @@ impl Workers {
             && self.worker.as_ref().is_none_or(|link| link.key.is_empty())
     }
 
+    /// Whether the team is connected, and what it says about itself.
+    pub(super) fn link(&self) -> V {
+        self.worker
+            .as_ref()
+            .map(Link::receipt)
+            .or_else(|| self.local.as_ref().map(LocalTeam::receipt))
+            .unwrap_or_else(|| json!({"status":self.status}))
+    }
+
     fn wait(&self) -> Duration {
         if self.browser.pending() {
             return browser::POLL;
@@ -159,17 +168,30 @@ impl Workers {
     }
 }
 
+/// Remembers that a project was opened now. The overview lists the latest first.
+pub(super) fn note_opened(catalog: &Connection, id: &str) -> Result<()> {
+    catalog.execute(
+        "INSERT OR REPLACE INTO opened_projects VALUES(?1,unixepoch('subsec'))",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub(super) struct Background {
-    id: String,
-    data: Workspace,
+    pub(super) id: String,
+    pub(super) data: Workspace,
     stream: String,
-    workers: Workers,
+    pub(super) workers: Workers,
 }
 
 impl Background {
     fn open(root: &Path, id: String) -> Result<Self> {
         Ok(Self {
-            data: new_project(root, &id, None)?,
+            data: if id == NONE {
+                no_project()?
+            } else {
+                new_project(root, &id, None)?
+            },
             id,
             stream: nonce()?,
             workers: Workers::default(),
@@ -214,7 +236,7 @@ impl Room {
     pub(super) fn resume_projects(&mut self, publish: &impl Fn(V) -> Result<()>) -> Result<()> {
         self.reconnect();
         let ids = self.catalog.db.prepare(
-            "SELECT b.project FROM background_projects b JOIN projects p ON b.project=p.id WHERE p.active=0"
+            "SELECT b.project FROM background_projects b JOIN projects p ON b.project=p.id WHERE p.active=0 AND p.archived=0"
         )?.query_map([],|r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
             match Background::open(&self.root, id.clone()) {
@@ -232,6 +254,8 @@ impl Room {
         Ok(())
     }
 
+    /// Opens a project, or none for `NONE`. The one that was open keeps
+    /// working in the background as long as its team has something to do.
     pub(super) fn select_project(&mut self, id: &str) -> Result<()> {
         if id == self.id {
             return Ok(());
@@ -242,13 +266,16 @@ impl Room {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE projects SET active=0 WHERE active=1", [])?;
-        ensure!(
-            tx.execute(
-                "UPDATE projects SET active=1 WHERE id=?1 AND archived=0",
-                [id]
-            )? == 1,
-            "Missing project"
-        );
+        if id != NONE {
+            ensure!(
+                tx.execute(
+                    "UPDATE projects SET active=1 WHERE id=?1 AND archived=0",
+                    [id]
+                )? == 1,
+                "Missing project"
+            );
+            note_opened(&tx, id)?;
+        }
         let keep = self.workers.connected()
             || (!paused(&self.data.db)?
                 && self.data.db.query_row(
@@ -278,6 +305,45 @@ impl Room {
         if index.is_none() {
             self.reconnect();
         }
+        Ok(())
+    }
+
+    /// Puts a project away or takes it back. An archived project is not open
+    /// and has no team at work out of sight. Taken back, its team rests until
+    /// the project is opened.
+    pub(super) fn archive_project(&mut self, id: &str) -> Result<()> {
+        let archived: bool = self
+            .catalog
+            .db
+            .query_row("SELECT archived FROM projects WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("Missing project")?;
+        if !archived {
+            let working = if id == self.id {
+                !self.workers.idle()
+            } else {
+                self.background
+                    .iter()
+                    .any(|p| p.id == id && !p.workers.idle())
+            };
+            ensure!(
+                !working,
+                "Its team is at work. Pause the team, then archive the project"
+            );
+            if id == self.id {
+                self.select_project(NONE)?;
+            }
+            self.background.retain(|p| p.id != id);
+        }
+        self.catalog
+            .db
+            .execute("DELETE FROM background_projects WHERE project=?1", [id])?;
+        self.catalog.db.execute(
+            "UPDATE projects SET archived=?2 WHERE id=?1",
+            params![id, !archived],
+        )?;
         Ok(())
     }
 

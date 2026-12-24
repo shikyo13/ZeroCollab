@@ -34,6 +34,11 @@ pub(super) struct CardFace {
     pub hovered: bool,
     pub done: bool,
     pub list: bool,
+    /// Finished work has none.
+    pub priority: Option<u64>,
+}
+fn open_priority(c: &Card) -> Option<u64> {
+    (c.lane != 4).then_some(c.priority)
 }
 /// Finished work that waits for the owner's decision.
 fn awaits_owner(c: &Card) -> bool {
@@ -73,7 +78,7 @@ fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a
         look: (!owner.is_empty()).then(|| crew.look(owner)),
         hint: if done { "" } else { card_hint(item, false) },
         trouble: t["job"]["state"] == "failed",
-        priority: (!done && item.priority <= 2).then_some(item.priority),
+        priority: open_priority(item),
         age: age(t["updated"].as_f64().unwrap_or(0.)),
         waits: awaits_owner(item),
         doing: at_work(t).then(|| activity_words(field(&t["job"], "tool"), field(&t["job"], "phase"))),
@@ -439,7 +444,12 @@ fn rack_card(
     let owner = item.owner();
     let (color, ink, list, active) = (face.hue, p.ink, face.list, face.active);
     let live = at_work(t);
-    let (x, y) = (q.left() + 11., q.top() - 1.);
+    let edge = match face.priority {
+        None => 0.,
+        Some(_) if p.comic() => comic::board::EDGE,
+        Some(_) => console::board::EDGE,
+    };
+    let (x, y) = (q.left() + 11. + edge, q.top() - 1.);
     if p.comic() {
         comic::board::ground(g, q, face, p);
     } else {
@@ -521,17 +531,25 @@ fn rack_card(
             1,
         );
     }
-    let end = if wide || done { a - 23. } else { right };
-    let pips = !p.comic() && !done && item.priority <= 2;
-    if pips && wide {
-        console::board::pips(g, end - 4., q.center().y, item.priority);
+    let mut end = if wide || done { a - 23. } else { right };
+    // The comic names the level before the title, the console lights lamps
+    // after it.
+    let mut start = x;
+    if let Some(level) = face.priority {
+        if p.comic() {
+            comic::board::level(g, egui::pos2(x, y + 20.), level, p);
+            start += comic::board::LEVEL_ROOM;
+        } else {
+            let stacked = !list && q.width() < console::board::NARROW;
+            let middle = match (wide, stacked) {
+                (true, _) => q.center().y,
+                (_, true) => y + 30.,
+                _ => y + 21.,
+            };
+            console::board::pips(g, egui::pos2(end + 1., middle), stacked, level, p);
+            end -= console::board::pips_room(stacked);
+        }
     }
-    let end = if pips { end - 38. } else { end };
-    let priority = if !done && p.comic() && item.priority <= 2 {
-        format!("P{}   ", item.priority)
-    } else {
-        String::new()
-    };
     let width = end - x;
     let heading = if p.comic() {
         design::bold(14.5)
@@ -546,28 +564,26 @@ fn rack_card(
                 .x
                 <= width;
         let top = y + 8.;
-        let tail = if pips && !wide { 38. } else { 0. };
         let height = if single { 26. } else { 38. };
-        let strip = design::rect(x - 5., top, width + tail + 10., height);
+        let strip = design::rect(x - 5., top, width + 10., height);
         console::board::label_strip(g, strip, p);
-        if pips && !wide {
-            console::board::pips(g, right + 3., top + 13., item.priority);
-        }
     }
     design::text_rect(
         g,
         design::rect(
-            x,
+            start,
             y + if p.comic() { 10. } else { 14. },
-            width,
+            end - start,
             if list || done { 21. } else { 41. },
         ),
-        &format!("{priority}{name}"),
+        name,
         heading,
         muted,
         if list || done { 1 } else { 2 },
     );
     if !done && (!list || wide) {
+        // On a column the lamps stand above this line.
+        let width = if list { width } else { right - x };
         let hint = card_hint(item, list);
         let tint = if job["state"] == "failed" {
             p.stages[2]
@@ -670,6 +686,7 @@ pub(super) fn task_row(
         hovered: res.hovered(),
         done: item.lane == 4,
         list,
+        priority: open_priority(item),
     };
     if p.comic() && !list {
         let text = card_text(item, crew);

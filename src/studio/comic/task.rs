@@ -19,12 +19,7 @@ const POSES: [Pose; 5] = [
 /// Draws the summary. Returns the room for the panel's keys.
 pub fn draw(ui: &mut Ui, r: Rect, t: &Summary, art: &Art, p: Paint) -> Rect {
     let c = Palette::new(p.look);
-    let caption = format!(
-        "{}, {}, {}",
-        t.stage,
-        task_form::priority_name(t.priority),
-        t.age
-    );
+    let caption = format!("{}, {}, {}", t.stage, priority::name(t.priority), t.age);
     let mut said = format!("{}: {}", t.title, t.says);
     if t.says.is_empty() {
         said = t.title.to_owned();
