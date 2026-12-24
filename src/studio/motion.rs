@@ -186,3 +186,33 @@ pub fn typed(ctx: &Context, id: Id, words: &str) -> String {
     let shown = (since / length * count as f32) as usize;
     words.chars().take(shown).chain(['\u{2588}']).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Color32, LayerId, Rect, pos2};
+
+    /// What jumps out is too large for a moment, and its frame cuts it off.
+    #[test]
+    fn what_pops_stays_inside_its_frame() {
+        /// About when the spring is at its largest.
+        const PEAK: f32 = 0.2;
+        let frame = Rect::from_min_max(pos2(20., 20.), pos2(220., 120.));
+        let line = frame.shrink(2.);
+        let ctx = Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            let g = ctx.layer_painter(LayerId::background());
+            let g = g.with_clip_rect(frame);
+            let from = mark(&g);
+            g.rect_filled(frame, 0., Color32::WHITE);
+            g.with_clip_rect(line).rect_filled(line, 0., Color32::BLACK);
+            pop(&g, from, frame.center(), PEAK);
+        });
+        assert_eq!(out.shapes.len(), 2);
+        for s in out.shapes {
+            let drawn = s.shape.visual_bounding_rect();
+            assert!(!frame.contains_rect(drawn), "{drawn:?} is not too large");
+            assert!(frame.contains_rect(s.clip_rect), "{:?}", s.clip_rect);
+        }
+    }
+}

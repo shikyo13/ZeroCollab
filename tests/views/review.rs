@@ -158,8 +158,8 @@ fn project(cards: &[Waits]) -> Studio {
             "job":if asked{json!({"id":format!("job-{i}"),"state":"blocked"})}else{serde_json::Value::Null},
             "edit":if w.path.is_empty(){serde_json::Value::Null}else{json!({"path":w.path,"base":"4f1c22d09a77"})},
             "submitted":w.handed_in.then_some("5f1c"),"evidence":w.result,"reviewer":w.handed_in.then_some("user"),
-            "updates":[{"id":2,"by":w.who,"kind":"update","text":"The first runs are through.","time":at-600.},
-                {"id":1,"by":"user","kind":"create","text":w.title,"time":at-1800.}]}));
+            "updates":[{"id":2*i+2,"by":w.who,"kind":"update","text":"The first runs are through.","time":at-600.},
+                {"id":2*i+1,"by":"user","kind":"create","text":w.title,"time":at-1800.}]}));
         if w.kind == "held" {
             continue;
         }
@@ -249,11 +249,7 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
             "message-question",
             "to go on with what Opus asked",
         ),
-        (
-            &["Send again", "Drop it"],
-            "message-stuck",
-            "has no answer",
-        ),
+        (&["Send again", "Drop it"], "message-stuck", "has no answer"),
         (
             &["Send answer"],
             "asked-by-another",
@@ -325,13 +321,23 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
     assert!(h.query_by_label("Approve").is_none() && h.query_by_label("On the board").is_none());
     assert!(h.query_by_label_contains(ASKED).is_some());
 }
-/// The same cards on the board and at home: only those that wait say so.
+/// The same cards on the board and at home: only those that wait say so, and the
+/// first one has no words.
 fn elsewhere(name: &str, look: Appearance, size: Vec2) {
-    let mut h = opened(project(&every_kind()), look, size);
-    for (page, place) in [(Page::Board, "board"), (Page::Overview, "home")] {
-        h.state_mut().page = page;
-        shot(&mut h, &format!("{name}-{place}"));
+    let mut cards = every_kind();
+    let silent = |w: &Waits| w.kind == "question" && w.text.is_empty();
+    let first = cards.iter().position(silent).unwrap();
+    cards.swap(0, first);
+    let mut h = opened(project(&cards), look, size);
+    h.state_mut().page = Page::Overview;
+    shot(&mut h, &format!("{name}-home"));
+    h.state_mut().page = Page::Board;
+    h.run_steps(8);
+    // A small window shows one column at a time.
+    if h.query_by_label("Blocked  5").is_some() {
+        h.get_by_label("Blocked  5").click();
     }
+    shot(&mut h, &format!("{name}-board"));
 }
 /// None, one and thirty cards, and a text far longer than the window.
 fn every_amount(name: &str, look: Appearance, size: Vec2) {
@@ -383,6 +389,29 @@ fn the_page_is_a_press_away_when_nothing_waits() {
             h.run_steps(8);
             assert!(h.state().page == Page::Review, "{name} {room}");
         }
+    }
+}
+/// A card with a long text opens frame by frame. Its balloon jumps out and stays
+/// inside the frame around it.
+#[test]
+fn a_long_text_opens() {
+    for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
+        let title = "Compare memory layouts";
+        let cards = [
+            result("Read the index once", "codex", "It is done."),
+            result(title, "opus", &long_text()),
+        ];
+        let mut app = project(&cards);
+        app.set_appearance(look(style, true, false));
+        let mut h = paced(app, pictures().is_some(), WIDE, 1. / 30.);
+        h.state_mut().detach();
+        h.state_mut().page = Page::Review;
+        h.run_steps(40);
+        h.get_all_by_label(title).next().unwrap().click();
+        film(&mut h, &format!("{name}-opens"), 18, 1);
+        // The console prints it line by line.
+        h.run_steps(90);
+        assert!(h.query_by_label_contains(LAST_WORDS).is_some(), "{name}");
     }
 }
 const MANY: [&str; 4] = [

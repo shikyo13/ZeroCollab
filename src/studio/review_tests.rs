@@ -47,7 +47,10 @@ impl Window {
     }
     /// Empties the field that has the cursor.
     fn empty(&mut self) {
-        for (key, modifiers) in [(Key::A, Modifiers::COMMAND), (Key::Backspace, Modifiers::NONE)] {
+        for (key, modifiers) in [
+            (Key::A, Modifiers::COMMAND),
+            (Key::Backspace, Modifiers::NONE),
+        ] {
             let pressed = Event::Key {
                 key,
                 physical_key: None,
@@ -157,8 +160,11 @@ fn an_answer_taken_back_leaves_its_words_in_sight() {
         .unwrap();
     let mut w = Window::open(path, false, Style::Comic, true);
     let here = w.app.board.project.clone();
-    w.app
-        .change_project("project_add", json!({"name":"Garden","open":true}), projects::Entry::Home);
+    w.app.change_project(
+        "project_add",
+        json!({"name":"Garden","open":true}),
+        projects::Entry::Home,
+    );
     w.until("second project", |app| app.board.project != here);
     let garden = w.app.board.project.clone();
     w.app.open_project(&here, projects::Entry::Home);
