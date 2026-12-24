@@ -1,5 +1,6 @@
 use super::*;
 use crate::board::{Card, LANES, TITLES};
+use std::collections::HashSet;
 
 // A deletion has no destination column but shares the same Undo notice.
 pub(super) const DELETE_CARD: usize = LANES.len();
@@ -36,13 +37,37 @@ pub(super) struct CardFace {
     pub list: bool,
     /// Finished work has none.
     pub priority: Option<u64>,
+    /// It waits for the owner.
+    pub waits: bool,
+}
+/// Where and how a card is drawn.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shown<'a> {
+    pub selected: bool,
+    /// As a row of the list.
+    pub list: bool,
+    /// It waits for the owner.
+    pub waits: bool,
+    /// Its place while it moves between columns.
+    pub placed: Option<&'a super::board_motion::Placed>,
+}
+/// The cards that wait for the owner, as the room lists them. A board without a
+/// room has no such list, so there it is the finished work they are to check.
+pub(super) struct Waits<'a>(Option<HashSet<&'a str>>);
+impl<'a> Waits<'a> {
+    pub fn new(room: bool, runtime: &'a V) -> Self {
+        let listed = || projects::waiting(runtime).iter();
+        Self(room.then(|| listed().map(|w| field(w, "id")).collect()))
+    }
+    pub fn has(&self, c: &Card) -> bool {
+        match &self.0 {
+            Some(listed) => listed.contains(c.id()),
+            None => c.lane == 3 && c.data["reviewer"] == "user" && c.data["approved"].is_null(),
+        }
+    }
 }
 fn open_priority(c: &Card) -> Option<u64> {
     (c.lane != 4).then_some(c.priority)
-}
-/// Finished work that waits for the owner's decision.
-fn awaits_owner(c: &Card) -> bool {
-    c.lane == 3 && c.data["reviewer"] == "user" && c.data["approved"].is_null()
 }
 fn card_height(card: &Card, list: bool) -> f32 {
     if list {
@@ -64,7 +89,7 @@ fn at_work(t: &V) -> bool {
     job["state"] == "running" && job["sealed"] != 1 && job["sealed"] != true
 }
 /// What a comic card says.
-fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a> {
+fn card_text<'a>(item: &'a Card, crew: &crew::Crew, waits: bool) -> comic::board::CardText<'a> {
     let t = &item.data;
     let owner = item.owner();
     let done = item.lane == 4;
@@ -80,7 +105,7 @@ fn card_text<'a>(item: &'a Card, crew: &crew::Crew) -> comic::board::CardText<'a
         trouble: t["job"]["state"] == "failed",
         priority: open_priority(item),
         age: age(t["updated"].as_f64().unwrap_or(0.)),
-        waits: awaits_owner(item),
+        waits,
         doing: at_work(t).then(|| activity_words(field(&t["job"], "tool"), field(&t["job"], "phase"))),
         marks: if done { 0 } else { signals(t).len() },
         tags: !done && !items(t, "labels").is_empty(),
@@ -463,7 +488,7 @@ fn rack_card(
     } else {
         console::board::tape_ink(light)
     };
-    let mine = awaits_owner(item);
+    let mine = face.waits;
     let right = q.right() - 12.;
     let a = if wide {
         right - 112.
@@ -631,12 +656,16 @@ fn rack_card(
 pub(super) fn task_row(
     ui: &mut egui::Ui,
     item: &Card,
-    selected: bool,
-    p: Paint,
-    list: bool,
     crew: &crew::Crew,
-    placed: Option<&super::board_motion::Placed>,
+    shown: Shown,
+    p: Paint,
 ) -> bool {
+    let Shown {
+        selected,
+        list,
+        waits,
+        placed,
+    } = shown;
     let height = if list || !p.comic() {
         card_height(item, list)
     } else {
@@ -687,9 +716,10 @@ pub(super) fn task_row(
         done: item.lane == 4,
         list,
         priority: open_priority(item),
+        waits,
     };
     if p.comic() && !list {
-        let text = card_text(item, crew);
+        let text = card_text(item, crew, waits);
         comic::board::card(&g, q, &face, &text, p, |left, right, top| {
             chip_row(&g, t, left, right, top, p);
         });
@@ -953,6 +983,7 @@ impl Studio {
         if self.list {
             self.views.controls(ui, &self.board, &self.filter, p);
         }
+        let waits = Waits::new(self.native, &self.runtime);
         let mut clicked = None;
         let mut dropped = None;
         let mut restore_card = None;
@@ -997,15 +1028,13 @@ impl Studio {
                         rect.min.y += first as f32 * height;
                         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                             for c in &lane[first..last] {
-                                if task_row(
-                                    ui,
-                                    c,
-                                    self.selected == c.id(),
-                                    p,
-                                    true,
-                                    &self.crew,
-                                    None,
-                                ) {
+                                let shown = Shown {
+                                    selected: self.selected == c.id(),
+                                    list: true,
+                                    waits: waits.has(c),
+                                    placed: None,
+                                };
+                                if task_row(ui, c, &self.crew, shown, p) {
                                     clicked = Some(c.id().to_owned());
                                 }
                             }
@@ -1186,7 +1215,8 @@ impl Studio {
                                     let mut y = 0.;
                                     for c in lane {
                                         let h = if p.comic() {
-                                            card_text(c, &self.crew).height(ui.painter(), width - 2., p) + 2.
+                                            let text = card_text(c, &self.crew, waits.has(c));
+                                            text.height(ui.painter(), width - 2., p) + 2.
                                         } else {
                                             card_height(c, false)
                                         };
@@ -1209,15 +1239,13 @@ impl Studio {
                                             ui.scope_builder(
                                                 egui::UiBuilder::new().max_rect(rect),
                                                 |ui| {
-                                                    if task_row(
-                                                        ui,
-                                                        c,
-                                                        self.selected == c.id(),
-                                                        p,
-                                                        false,
-                                                        &self.crew,
-                                                        Some(&placed),
-                                                    ) {
+                                                    let shown = Shown {
+                                                        selected: self.selected == c.id(),
+                                                        list: false,
+                                                        waits: waits.has(c),
+                                                        placed: Some(&placed),
+                                                    };
+                                                    if task_row(ui, c, &self.crew, shown, p) {
                                                         clicked = Some(c.id().to_owned());
                                                     }
                                                 },

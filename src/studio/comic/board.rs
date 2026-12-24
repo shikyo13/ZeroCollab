@@ -52,7 +52,7 @@ pub struct CardText<'a> {
     /// How pressing it is, unless it is finished.
     pub priority: Option<u64>,
     pub age: String,
-    /// Finished work that waits for the owner's decision.
+    /// It waits for the owner.
     pub waits: bool,
     /// What its agent is doing now.
     pub doing: Option<&'static str>,
@@ -298,7 +298,7 @@ fn lettering_on(fill: C, c: &Palette) -> C {
         c.ink
     }
 }
-/// The sticker on a card that waits for the owner's decision. Returns the
+/// The sticker on a card that waits for the owner. Returns the
 /// room it takes from the right.
 fn needs_you(g: &Painter, right: f32, y: f32, p: Paint) -> f32 {
     let c = Palette::new(p.look);
