@@ -338,7 +338,8 @@ impl Studio {
                 let enter = name_field(ui, caption, &mut state.draft);
                 ui.colored_label(p.quiet, LEFT_OUT);
                 let ready = self.available() && !state.draft.trim().is_empty();
-                if primary(ui, p, "Save team", ready) || (enter && ready) {
+                let key = ui.horizontal(|ui| primary(ui, p, "Save team", ready));
+                if key.inner || (enter && ready) {
                     let body = json!({"name":state.draft.trim(),"looks":self.shown_looks()});
                     press = Some(Press::Send("preset_save", body));
                 }
@@ -448,7 +449,7 @@ impl Studio {
     fn preset_use(&self, ui: &mut Ui, p: Paint, state: &Presets, preset: &V) -> Option<Press> {
         let known = state.known();
         self.preset_scroll(ui, |ui| {
-            self.preset_effect(ui, p, preset);
+            // What cannot be taken back comes first.
             if !state.leave.is_empty() {
                 subhead(ui, "Leaves the team");
                 if known {
@@ -457,6 +458,7 @@ impl Studio {
                     ui.label("Looking at their open work…");
                 }
             }
+            self.preset_effect(ui, p, preset);
         });
         ui.add_space(6.);
         let mut leave = state.leave.iter().enumerate();
