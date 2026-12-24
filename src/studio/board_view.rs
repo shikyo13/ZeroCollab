@@ -1225,7 +1225,7 @@ impl Studio {
                                         }
                                         y += h + gap;
                                     }
-                                    ui.set_min_height((y - gap).max(0.));
+                                    ui.expand_to_include_y(top.y + (y - gap).max(0.));
                                 });
                         });
                 }
