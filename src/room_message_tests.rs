@@ -196,6 +196,29 @@ fn a_request_answered_from_another_turn_closes_too() -> Result<()> {
     goal.turn_of("codex").map(drop)
 }
 
+/// A turn can break off after its answer was sent, and is not repeated then.
+#[test]
+fn an_answered_request_gets_no_second_turn_when_its_first_one_fails() -> Result<()> {
+    let mut goal = Goal::start(MAIN)?;
+    let lead = goal.next()?.unwrap();
+    let (request, card) = goal.follow_up(&lead, "gemini", "Pick a journal")?;
+    goal.end(&lead, "continue")?;
+    let gemini = goal.turn_of("gemini")?;
+    let db = &mut goal.room.data.db;
+    scheduler::failure(db, text(&gemini, "key"), "network interrupted")?;
+    // Without an answer it is tried again.
+    let gemini = goal.turn_of("gemini")?;
+    let sent = json!({"action":"resolve","followup_id":request,"text":"The second one"});
+    goal.tool(&gemini, "room_followup", sent)?;
+    let db = &mut goal.room.data.db;
+    scheduler::failure(db, text(&gemini, "key"), "network interrupted")?;
+    assert_eq!(goal.look(&card)["status"], "done");
+    let lead = goal.turn_of("codex")?;
+    assert!(text(&lead, "prompt").contains("The second one"));
+    assert!(goal.next()?.is_none());
+    Ok(())
+}
+
 #[test]
 fn a_question_to_the_owner_waits_beside_the_board_and_ends_with_the_answer() -> Result<()> {
     let mut goal = Goal::start(MAIN)?;

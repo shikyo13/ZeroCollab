@@ -248,6 +248,8 @@ pub(super) fn failure(db: &mut Connection, key: &str, why: &str) -> Result<()> {
             "retry",
             &format!("{why} · retry in {backoff}s"),
         )?;
+        // A message can have its answer already, and needs no other turn.
+        messages::settle(&tx, &config(&tx)?)?;
     }
     tx.commit()?;
     Ok(())
