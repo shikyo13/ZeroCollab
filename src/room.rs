@@ -532,7 +532,9 @@ impl Room {
             .data
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if action != "pause" && !append {
+        // Removing a teammate checks everything it needs here itself, and the
+        // room may go on while Git looks at the work folder.
+        if action != "pause" && !append && !leaving {
             ensure!(cmd["rev"] == revision(&tx)?, "Stale action");
         }
         if !matches!(op, "retry" | "drop_job") || action != "control" {

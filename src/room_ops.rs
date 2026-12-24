@@ -248,7 +248,6 @@ fn delete_card(db: &Connection, c: &mut V, id: &str, mut undo: V) -> Result<()> 
         [id], |r| r.get(0),
     )?;
     undo["edges"] = serde_json::from_str(&links)?;
-    undo["owner"] = json!(db.query_row("SELECT owner FROM work WHERE id=?1", [id], |r| r.get::<_, String>(0))?);
     if c["goal"]["id"] == id {
         undo["goal"] = c["goal"].take();
     }
@@ -437,7 +436,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         V::Null
                     } else {
                         db.query_row(
-                            "SELECT json_object('task',w.id,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
+                            "SELECT json_object('task',w.id,'owner',w.owner,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
                              'archived',EXISTS(SELECT 1 FROM archived_cards a WHERE a.task=w.id),\
                              'handoff',(SELECT recipient FROM handoff h WHERE h.task=w.id),\
                              'job',(SELECT json_object('id',j.id,'phase',j.phase,'actor',j.actor,'state',j.state,'token',j.token,'due',j.due,'info',j.info) FROM jobs j WHERE j.task=w.id)) \
@@ -515,6 +514,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     check_dependencies(db, id)?;
                     check_scopes(db, id)?;
                     activity(db, id, "user", op, &format!("{current} → {desired}"))?;
+                    members::settle_card(db, c, id)?;
                     if undo.is_object() {
                         let mut undo = undo;
                         undo["changed"] = json!(revision(db)?);
@@ -547,7 +547,6 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             let status = text(&u, "status");
             if u["moved_to"] == "deleted" {
                 db.execute("DELETE FROM deleted_cards WHERE task=?1", [id])?;
-                db.execute("UPDATE work SET owner=?2 WHERE id=?1", params![id, text(&u, "owner")])?;
                 db.execute("INSERT INTO edge SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1)", [u["edges"].to_string()])?;
                 if u["goal"].is_object() {
                     ensure!(c["goal"].is_null(), "Another goal has started");
@@ -560,7 +559,8 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     }
                 }
             }
-            db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5 WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str()])?;
+            // An undo kept by an earlier version names the owner only for a deleted card.
+            db.execute("UPDATE work SET status=?2,submitted=?3,reviewer=?4,approved=?5,owner=coalesce(?6,owner) WHERE id=?1",params![id,status,u["submitted"].as_str(),u["reviewer"].as_str(),u["approved"].as_str(),u["owner"].as_str()])?;
             db.execute("DELETE FROM jobs WHERE task=?1 AND state!='running'", [id])?;
             let j = &u["job"];
             if j.is_object() {
@@ -581,6 +581,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 format!("Undo: {} → {status}", text(&u, "moved_to"))
             };
             activity(db, id, "user", "move_card", &undone)?;
+            members::settle_card(db, c, id)?;
             return Ok(());
         }
         "exception" => {

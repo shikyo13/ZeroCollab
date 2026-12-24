@@ -124,12 +124,24 @@ fn decision(db: &Connection, who: &str) -> Result<V> {
         .optional()?
         .unwrap_or_default())
 }
+/// The review, follow-up or team proposal that a turn only exists to answer.
+macro_rules! request {
+    () => {
+        "coalesce(json_extract(info,'$.record'),json_extract(info,'$.team_proposal'))"
+    };
+}
 /// Cards on the board that a teammate still has to finish. Questions from chat
-/// and positions in a decision keep their name.
-const OPEN_CARDS: &str = "FROM work w WHERE w.owner=?1 AND w.status!='done'
+/// and positions in a decision keep their name, and the card of a request ends
+/// with it.
+const OPEN_CARDS: &str = concat!(
+    "FROM work w WHERE w.owner=?1 AND w.status!='done'
+    AND NOT EXISTS(SELECT 1 FROM jobs WHERE task=w.id AND ",
+    request!(),
+    " IS NOT NULL)
     AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id)
     AND NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id)
-    AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=w.id)";
+    AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=w.id)"
+);
 
 /// What the window has to know and say before a teammate is removed.
 pub(super) fn facts(db: &Connection, who: &str) -> Result<V> {
@@ -222,6 +234,7 @@ struct Turn {
     phase: String,
     actor: String,
     state: String,
+    due: i64,
     info: V,
 }
 impl Turn {
@@ -244,6 +257,11 @@ impl Turn {
         for key in ["model", "check"] {
             self.info[key] = V::Null;
         }
+        // Failed attempts and the wait after them belong to whoever had them.
+        if self.info["failures"].as_u64().is_some_and(|n| n != 0) {
+            self.info["failures"] = json!(0);
+            self.due = 0;
+        }
         if member(c, to) {
             scheduler::pin_route(&mut self.info, c, to);
         }
@@ -264,8 +282,8 @@ impl Turn {
     }
     fn save(&self, db: &Connection) -> Result<()> {
         db.execute(
-            "UPDATE jobs SET phase=?2,actor=?3,state=?4,token='',due=iif(?4='queued',max(due,unixepoch()),due),info=?5 WHERE task=?1",
-            params![self.task, self.phase, self.actor, self.state, self.info.to_string()],
+            "UPDATE jobs SET phase=?2,actor=?3,state=?4,token='',due=iif(?4='queued',max(?5,unixepoch()),?5),info=?6 WHERE task=?1",
+            params![self.task, self.phase, self.actor, self.state, self.due, self.info.to_string()],
         )?;
         if self.state == "queued" {
             db.execute(
@@ -279,7 +297,7 @@ impl Turn {
 /// The turns of one teammate, or the turn of one card.
 fn turns(db: &Connection, column: &str, key: &str) -> Result<Vec<Turn>> {
     let mut q = db.prepare_cached(&format!(
-        "SELECT task,id,phase,actor,state,info FROM jobs WHERE {column}=?1 AND state!='running'"
+        "SELECT task,id,phase,actor,state,due,info FROM jobs WHERE {column}=?1 AND state!='running'"
     ))?;
     let mut rows = q.query([key])?;
     let mut found = Vec::new();
@@ -290,7 +308,8 @@ fn turns(db: &Connection, column: &str, key: &str) -> Result<Vec<Turn>> {
             phase: r.get(2)?,
             actor: r.get(3)?,
             state: r.get(4)?,
-            info: serde_json::from_str(r.get_ref(5)?.as_str()?)?,
+            due: r.get(5)?,
+            info: serde_json::from_str(r.get_ref(6)?.as_str()?)?,
         });
     }
     Ok(found)
@@ -456,7 +475,50 @@ fn unassign(db: &Connection, c: &V, who: &str, note: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reviews and follow-ups asked of the teammate end with an answer that says why.
+/// A finished or deleted card keeps the names on it. When it comes back onto
+/// the board, it waits for nobody who left in the meantime.
+pub(super) fn settle_card(db: &Connection, c: &V, id: &str) -> Result<()> {
+    let (status, owner, reviewer, offered): (String, String, String, String) = db.query_row(
+        "SELECT status,owner,coalesce(reviewer,''),coalesce((SELECT recipient FROM handoff WHERE task=w.id),'') FROM work w WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if farewell(db, c, &offered)?.is_some() {
+        db.execute("DELETE FROM handoff WHERE task=?1", [id])?;
+    }
+    // The goal finds its lead when it goes on.
+    if status != "done"
+        && c["goal"]["id"] != id
+        && let Some(note) = farewell(db, c, &owner)?
+    {
+        db.execute("UPDATE work SET owner='' WHERE id=?1", [id])?;
+        activity(db, id, "user", LEFT, &format!("{note} This card has no owner now."))?;
+    }
+    if status == "review"
+        && let Some(note) = farewell(db, c, &reviewer)?
+    {
+        db.execute("UPDATE work SET reviewer='user' WHERE id=?1", [id])?;
+        activity(db, id, "user", LEFT, &format!("{note} The review waits for you now."))?;
+    }
+    Ok(())
+}
+/// What history says about someone who was removed and is not back, with their
+/// work folder. Nothing for other names, such as those on imported cards.
+fn farewell(db: &Connection, c: &V, who: &str) -> Result<Option<String>> {
+    if who.is_empty() || member(c, who) {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT body FROM history WHERE task='' AND kind=?1 AND instr(body,?2)=1 ORDER BY id DESC LIMIT 1",
+            [LEFT, &format!("@{who} was removed from the team.")],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Reviews and follow-ups asked of the teammate end with an answer that says
+/// why, and so do the cards that were made only to answer them.
 fn close_requests(db: &Connection, who: &str) -> Result<()> {
     let mut q = db.prepare(
         "SELECT id,coalesce(task,''),kind FROM records WHERE recipient=?1 AND state='open'",
@@ -465,8 +527,12 @@ fn close_requests(db: &Connection, who: &str) -> Result<()> {
         .query_map([who], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
     for (id, task, kind) in open {
-        let kind = if kind == "followup" { "follow-up" } else { &kind };
-        let answer = format!("@{who} was removed from the team before answering this {kind}.");
+        let asked = match kind.as_str() {
+            "review" => "review",
+            "followup" => "follow-up",
+            _ => "request",
+        };
+        let answer = format!("@{who} was removed from the team before answering this {asked}.");
         db.execute(
             "UPDATE records SET state='cancelled',result=?2 WHERE id=?1",
             params![id, answer],
@@ -474,19 +540,27 @@ fn close_requests(db: &Connection, who: &str) -> Result<()> {
         if !task.is_empty() {
             activity(db, &task, "user", LEFT, &answer)?;
         }
+        let card: Option<String> = db
+            .query_row(
+                concat!("SELECT task FROM jobs WHERE actor=?2 AND ", request!(), "=?1"),
+                params![id, who],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(card) = card {
+            db.execute("DELETE FROM jobs WHERE task=?1", [&card])?;
+            db.execute("UPDATE work SET owner='',status='done' WHERE id=?1", [&card])?;
+            db.execute("INSERT OR IGNORE INTO archived_cards(task) VALUES(?1)", [&card])?;
+            activity(db, &card, "user", LEFT, &answer)?;
+        }
     }
     Ok(())
 }
 
 /// The last card move can still be undone, without bringing the teammate back.
+/// Names on the card itself are settled by [`settle_card`].
 fn mend_undo(c: &mut V, who: &str, note: &str) -> Result<()> {
     let mut undo = c["undo_move"].take();
-    if undo["owner"] == who {
-        undo["owner"] = json!("");
-    }
-    if undo["handoff"] == who {
-        undo["handoff"] = V::Null;
-    }
     let next = leader(c).unwrap_or_default();
     let goal = undo["goal"].is_object();
     if goal && undo["goal"]["owner"] == who {
@@ -502,6 +576,7 @@ fn mend_undo(c: &mut V, who: &str, note: &str) -> Result<()> {
                 phase: text(job, "phase").into(),
                 actor: who.into(),
                 state: "goal_pause".into(),
+                due: job["due"].as_i64().unwrap_or_default(),
                 info: serde_json::from_str(text(job, "info"))?,
             };
             turn.offer_to(c, &next, note);
@@ -509,6 +584,7 @@ fn mend_undo(c: &mut V, who: &str, note: &str) -> Result<()> {
             undo["job"]["phase"] = json!(turn.phase);
             undo["job"]["actor"] = json!(turn.actor);
             undo["job"]["state"] = json!(turn.state);
+            undo["job"]["due"] = json!(turn.due);
             undo["job"]["info"] = json!(turn.info.to_string());
         } else {
             undo["job"] = V::Null;

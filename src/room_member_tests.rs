@@ -170,10 +170,21 @@ fn open_cards_wait_for_a_new_owner_and_history_keeps_the_name() -> Result<()> {
     let facts = members::facts(&room.data.db, "gemini")?;
     assert_eq!(
         json!([facts["cards"], facts["questions"], facts["requests"]]),
-        json!([2, 1, 1])
+        json!([1, 1, 1])
     );
-    remove(&mut room, "gemini", json!({}))?;
+    let request: String = room.data.db.query_row(
+        "SELECT task FROM jobs WHERE json_extract(info,'$.record') IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    // The room may go on while Git looks at the work folder.
+    let press = json!({"action":"control","op":members::LEFT,"agent":"gemini","body":{},
+        "room":room.id,"stream":room.stream,"rev":room.data.revision()?});
+    room.command(&press)?;
 
+    // The card that only carried the follow-up leaves the board with it.
+    assert_eq!(card(&room, &request)["status"], "done");
+    assert!(last_note(&room, &request).ends_with("before answering this follow-up."));
     assert_eq!(card(&room, &waiting)["owner"], "");
     assert!(last_note(&room, &waiting).starts_with("@gemini was removed from the team."));
     assert_eq!(card(&room, &done)["owner"], "gemini");
@@ -331,6 +342,33 @@ fn the_goal_goes_to_the_new_lead_or_waits_with_a_reason() -> Result<()> {
 }
 
 #[test]
+fn a_new_lead_starts_without_the_retry_wait_of_the_old_one() -> Result<()> {
+    let (dir, mut room) = home();
+    let folder = dir.path().join("Main");
+    let path = folder.to_str().unwrap();
+    linked_tree(path)?;
+    let goal = start_project(&mut room, path, "Compare the implementations", 0)?;
+    for n in 0..8 {
+        room.data.db.execute("UPDATE jobs SET due=0", [])?;
+        let turn = scheduler::claim_for(&mut room.data.db, n, Some(path))?.unwrap();
+        scheduler::failure(&mut room.data.db, text(&turn, "key"), "Usage limit reached")?;
+    }
+    assert!(scheduler::claim_for(&mut room.data.db, 8, Some(path))?.is_none());
+    remove(&mut room, "codex", json!({"lead":"opus","backup":""}))?;
+    let turn = scheduler::claim_for(&mut room.data.db, 9, Some(path))?.unwrap();
+    assert_eq!(text(&turn, "provider"), "opus");
+    assert_eq!(job(&room, &goal)["info"]["failures"], 0);
+    // A checkpoint that was chosen for the work itself stays.
+    let mut later = reply(&turn, "continue", "");
+    later["report"]["wait_seconds"] = json!(600);
+    finish(&mut room.data.db, text(&turn, "key"), &later)?;
+    remove(&mut room, "opus", json!({"lead":"gemini","backup":""}))?;
+    assert_eq!(job(&room, &goal)["actor"], "gemini");
+    assert!(scheduler::claim_for(&mut room.data.db, 10, Some(path))?.is_none());
+    Ok(())
+}
+
+#[test]
 fn the_work_folder_stays_and_the_same_name_returns_to_it() -> Result<()> {
     let (dir, mut room) = home();
     let project = dir.path().join("Main");
@@ -375,14 +413,51 @@ fn the_work_folder_stays_and_the_same_name_returns_to_it() -> Result<()> {
 }
 
 #[test]
-fn undoing_a_card_move_does_not_bring_the_teammate_back() -> Result<()> {
+fn a_card_that_comes_back_does_not_bring_the_teammate_back() -> Result<()> {
+    for (op, body) in [
+        ("delete_card", json!({})),
+        ("move_card", json!({"status":"done"})),
+    ] {
+        let (_dir, mut room) = home();
+        let id = ready(&mut room, "gemini");
+        let mut body = body;
+        body["task_id"] = json!(id);
+        control(&mut room, op, body)?;
+        remove(&mut room, "gemini", json!({}))?;
+        control(&mut room, "undo_move", json!({"task_id":id}))?;
+        assert_eq!(card(&room, &id)["owner"], "", "{op}");
+        assert!(job(&room, &id).is_null());
+        assert!(last_note(&room, &id).starts_with("@gemini was removed"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_finished_card_keeps_its_names_until_it_is_opened_again() -> Result<()> {
     let (_dir, mut room) = home();
-    let id = ready(&mut room, "gemini");
-    control(&mut room, "delete_card", json!({"task_id":id}))?;
+    let id = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Checked by a peer"}),
+    )?;
+    send(
+        &mut room,
+        json!({"action":"update","task_id":id,"status":"working"}),
+    )?;
+    send(
+        &mut room,
+        json!({"action":"submit","task_id":id,"reviewer":"gemini","update":"proof"}),
+    )?;
+    control(&mut room, "move_card", json!({"task_id":id,"status":"done"}))?;
     remove(&mut room, "gemini", json!({}))?;
+    assert_eq!(card(&room, &id)["reviewer"], "gemini");
     control(&mut room, "undo_move", json!({"task_id":id}))?;
+    assert_eq!(card(&room, &id)["reviewer"], "user");
+    control(&mut room, "move_card", json!({"task_id":id,"status":"done"}))?;
+    remove(&mut room, "opus", json!({"backup":""}))?;
+    control(&mut room, "move_card", json!({"task_id":id,"status":"open"}))?;
     assert_eq!(card(&room, &id)["owner"], "");
-    assert!(job(&room, &id).is_null());
+    control(&mut room, "undo_move", json!({"task_id":id}))?;
+    assert_eq!(card(&room, &id)["owner"], "opus");
     Ok(())
 }
 
