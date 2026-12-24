@@ -266,13 +266,15 @@ fn light_cursor(ctx: &egui::Context, field: Option<egui::Id>) {
     if field != last {
         since = now;
         ctx.data_mut(|d| d.insert_temp(kept, (field, since)));
-        ctx.request_repaint();
     }
-    let lit = f64::from(ctx.style().visuals.text_cursor.on_duration) - (now - since);
-    let steady = field.is_some() && lit > 0.;
-    ctx.style_mut(|s| s.visuals.text_cursor.blink = !steady);
-    if steady {
-        ctx.request_repaint_after_secs(lit as f32);
+    let cursor = ctx.style().visuals.text_cursor.clone();
+    let left = f64::from(cursor.on_duration) - (now - since);
+    let blink = field.is_none() || left <= 0.;
+    if blink != cursor.blink {
+        ctx.style_mut(|s| s.visuals.text_cursor.blink = blink);
+        ctx.request_repaint();
+    } else if !blink {
+        ctx.request_repaint_after_secs(left as f32);
     }
 }
 

@@ -599,9 +599,12 @@ fn a_field_shows_its_cursor_and_a_key_its_outline() {
             matches!(&new[..], [egui::Shape::LineSegment { .. }]),
             "{code}: the field shows more or less than its cursor: {new:?}"
         );
+        step(&ctx, &mut app, vec![], 1.3);
+        let dark = step(&ctx, &mut app, vec![], 1.7);
+        assert!(news(&dark, place).is_empty(), "{code}: the cursor never blinks");
 
-        step(&ctx, &mut app, vec![focus(key)], 0.66);
-        let reached = step(&ctx, &mut app, vec![], 0.68);
+        step(&ctx, &mut app, vec![focus(key)], 1.72);
+        let reached = step(&ctx, &mut app, vec![], 1.74);
         assert!(news(&reached, place).is_empty(), "{code}: the cursor stays");
         let outline = app.appearance.paint().focus;
         assert!(
