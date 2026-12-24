@@ -12,6 +12,8 @@ use design::{hit, rect};
 const STRIP: f32 = 250.;
 const MASTER: (f32, f32) = (300., 390.);
 const GAP: f32 = 12.;
+/// Free places an empty team shows.
+const BAYS: usize = 3;
 const STRIP_HEIGHT: f32 = 428.;
 /// Height of the owner's module when it sits above the strips.
 const MASTER_ALONE: f32 = 380.;
@@ -36,7 +38,12 @@ pub fn draw(
     let width = ui.available_width();
     let tall = ui.available_height() - PROJECT_KEYS;
     let start = ui.cursor().min;
-    let n = home.crew.len().max(1);
+    // An empty team leaves the bays of its first members free.
+    let n = if home.crew.is_empty() {
+        BAYS
+    } else {
+        home.crew.len()
+    };
     let master = (width * 0.29).clamp(MASTER.0, MASTER.1);
     let beside = width - master - GAP >= STRIP * n.min(2) as f32 + GAP;
     let room = if beside { width - master - GAP } else { width };
@@ -49,15 +56,19 @@ pub fn draw(
         start.y + MASTER_ALONE + GAP
     };
     let mut choice = None;
-    for (i, m) in home.crew.iter().enumerate() {
+    for i in 0..n {
         let r = rect(
             start.x + (i % columns) as f32 * (strip + GAP),
             top + (i / columns) as f32 * (STRIP_HEIGHT + GAP),
             strip,
             STRIP_HEIGHT,
         );
-        if ui.is_rect_visible(r) {
-            choice = channel(ui, r, i, m, art, p).or(choice);
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
+        match home.crew.get(i) {
+            Some(m) => choice = channel(ui, r, i, m, art, p).or(choice),
+            None => bay(ui.painter(), r, i, p),
         }
     }
     let board = if beside {
@@ -168,6 +179,20 @@ fn display_row(
     res.clicked()
 }
 
+/// The place of a teammate who has not joined: a plate with a dark lens.
+fn bay(g: &Painter, r: Rect, i: usize, p: Paint) {
+    module(g, r, p);
+    screws(g, r, p);
+    let number = format!("{:02}", i + 1);
+    heading(
+        g,
+        r.shrink2(vec2(PAD, 14.)),
+        [&number, "Free", ""],
+        Some((GREEN, false)),
+        p,
+    );
+    eye(g, r.center(), EYE, GREEN, false, p);
+}
 /// One agent's strip: its number and name, the display it looks out of, its
 /// share of finished tasks, what it works on, and keys to follow or stop it.
 fn channel(ui: &egui::Ui, r: Rect, i: usize, m: &Member, art: &Art, p: Paint) -> Option<Choice> {

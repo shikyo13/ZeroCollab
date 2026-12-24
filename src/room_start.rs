@@ -17,6 +17,12 @@ pub(crate) enum Missing {
     Reviewer,
 }
 impl Missing {
+    const ALL: [Self; 4] = [Self::Teammate, Self::Awake, Self::Checker, Self::Reviewer];
+
+    /// What a refusal says is missing, if it is one of these.
+    pub(crate) fn said(refusal: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| refusal.contains(m.words()))
+    }
     pub(crate) fn words(self) -> &'static str {
         match self {
             Self::Teammate => "Nobody is on the team yet. Add a teammate first.",

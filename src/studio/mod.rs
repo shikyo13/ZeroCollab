@@ -33,6 +33,7 @@ mod resources;
 mod rooms;
 mod shell;
 mod stage;
+mod start;
 mod story;
 mod task;
 mod task_form;
@@ -1392,14 +1393,7 @@ impl Studio {
         if !self.error.is_empty() {
             egui::TopBottomPanel::bottom("error")
                 .frame(Frame::new().fill(p.rail).inner_margin(10))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Dismiss").clicked() {
-                            self.error.clear();
-                        }
-                        ui.colored_label(p.stages[2], &self.error);
-                    });
-                });
+                .show(ctx, |ui| self.refusal(ui, p));
         }
         let place = self.task_place(ctx.content_rect().size());
         if place == Some(task::Place::Beside) {

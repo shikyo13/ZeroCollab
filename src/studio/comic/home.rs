@@ -32,6 +32,8 @@ pub fn draw(ui: &mut Ui, home: &Home, events: &[Event], art: &Art, p: Paint) -> 
     let c = Palette::new(p.look);
     let width = ui.available_width() - 6.;
     let tall = ui.available_height() - 66.;
+    // Without a team and news there is nothing to put beside the cover.
+    let alone = home.crew.is_empty() && home.waiting.is_none() && events.is_empty();
     if width < SPREAD {
         let r = design::block(ui, tall.clamp(COVER_LEAST, 520.));
         let cover = cover(ui, r, home, art, &c, p);
@@ -41,7 +43,7 @@ pub fn draw(ui: &mut Ui, home: &Home, events: &[Event], art: &Art, p: Paint) -> 
         return news(ui, home, events, &c, p).or(next).or(cover);
     }
     let start = ui.cursor().min;
-    let left = width * COVER;
+    let left = if alone { width } else { width * COVER };
     // The cover fills the page down to the work to come.
     let next = match home.next_up.len() {
         0 => 0.,
@@ -62,7 +64,11 @@ pub fn draw(ui: &mut Ui, home: &Home, events: &[Event], art: &Art, p: Paint) -> 
     let under = rect(start.x, page.bottom() + GUTTER, left, tall);
     let next = column(under, &mut |ui| next_up(ui, home, &c, p));
     let side = rect(page.right() + GUTTER, start.y, width - left - GUTTER, tall);
-    let told = column(side, &mut |ui| news(ui, home, events, &c, p));
+    let told = if alone {
+        None
+    } else {
+        column(side, &mut |ui| news(ui, home, events, &c, p))
+    };
     ui.advance_cursor_after_rect(Rect::from_min_max(start, pos2(side.right(), bottom)));
     choice = next.or(told).or(choice);
     choice
@@ -135,7 +141,7 @@ fn next_up(ui: &mut Ui, home: &Home, c: &Palette, p: Paint) -> Option<Choice> {
 }
 
 /// Cover colours: ground and rays, on day paper and in the night edition.
-fn sky(night: bool) -> (C, C) {
+pub fn sky(night: bool) -> (C, C) {
     if night {
         (rgb(0x3a2f63), rgb(0x4c3f80))
     } else {
@@ -248,6 +254,9 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
         c.ink,
     );
 
+    if home.crew.is_empty() {
+        team::strangers(&g, r, floor, r.height() * 0.42, art, c);
+    }
     for (i, m) in home.crew.iter().take(shown).enumerate() {
         let x = r.left() + (seat(i) as f32 + 0.5) * slot;
         if let Some(name) = robot(
@@ -285,7 +294,9 @@ fn cover(ui: &mut Ui, r: Rect, home: &Home, art: &Art, c: &Palette, p: Paint) ->
 }
 /// The number worth a starburst, what it counts, and the line under it.
 fn figures(home: &Home) -> (String, &'static str, String) {
-    if home.working > 0 {
+    if home.crew.is_empty() {
+        ("0".into(), "Teammates", "so far".into())
+    } else if home.working > 0 {
         let more = if home.queued > 0 {
             format!("{} queued", home.queued)
         } else {

@@ -26,6 +26,12 @@ fn seed_running_project_turn(room_dir: &std::path::Path, token: &str) -> Result<
     let db_path = room_dir.join("project-home.zcwork");
     let db = Connection::open(&db_path)?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
+    let agent = |engine: &str| json!({"engine":engine,"paused":false,"role":""});
+    let team = json!({"codex":agent("codex"),"opus":agent("opus")});
+    db.execute(
+        "UPDATE options SET value=json_set(value,'$.agents',json(?1),'$.lead','codex') WHERE id=1",
+        [team.to_string()],
+    )?;
     db.execute(
         "INSERT INTO work(id,title,owner,status,details,next,priority,changed,updated) VALUES('task-1','Integration test','codex','working','Check room_turn','Verify',2,1,1.0)",
         [],

@@ -146,7 +146,14 @@ fn open_room(
     create: bool,
     time: &mut f64,
 ) -> Studio {
-    let mut app = Studio::new(Source::Room { path, create });
+    // The team is seeded here because a new project starts without one.
+    if create {
+        crate::workspace::room::tests::with_studio(path.clone()).unwrap();
+    }
+    let mut app = Studio::new(Source::Room {
+        path,
+        create: false,
+    });
     until(ctx, &mut app, time, "the first sync", |app| {
         app.connected
             && !app.channel.is_empty()

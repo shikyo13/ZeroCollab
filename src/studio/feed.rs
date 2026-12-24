@@ -144,7 +144,9 @@ impl Studio {
                     ui.add_space(8.);
                     ui.separator();
                 }
-                if count == 0 {
+                if let Some(missing) = self.team_missing().filter(|_| count == 0) {
+                    self.missing_note(ui, p, missing, None);
+                } else if count == 0 {
                     ui.label("No speech received for this selection.");
                 }
                 if !split {

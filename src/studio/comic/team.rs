@@ -4,6 +4,7 @@ use super::{
         crew,
         home::Art,
         poses::{Pose, Robot},
+        start,
         team::{Act, Grid, Mate, Setup, effort_name},
         turning::turned,
     },
@@ -18,6 +19,8 @@ pub const GRID: Grid = Grid {
     shortest: 604.,
     tallest: 700.,
 };
+/// The page of a team that has nobody yet.
+pub const INVITING: Grid = Grid::whole(440., 620.);
 /// Seconds a card takes to turn, and how far it swings past the end.
 const TURNING: f32 = 0.7;
 const SWING: f32 = 0.9;
@@ -477,4 +480,67 @@ pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> bool {
         &c,
     )
     .clicked()
+}
+
+/// The whole page of a team that has nobody yet. Answers whether its key was
+/// pressed.
+pub fn invite(ui: &mut Ui, r: Rect, art: &Art, p: Paint) -> bool {
+    /// Tilt of the shout, its size, and the widest caption.
+    const TILT: f32 = -0.06;
+    const SHOUT: f32 = 76.;
+    const WORDS: f32 = 430.;
+    const KEY: Vec2 = vec2(236., 54.);
+    let c = Palette::new(p.look);
+    let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW));
+    let (ground, ray) = home::sky(p.look.night);
+    panel(ui.painter(), r, ground, &c, |g| {
+        let middle = r.lerp_inside(vec2(0.5, 0.62));
+        rays(g, r, middle, SUNBURST, art.clock * RAY_SPEED, ray);
+        halftone(
+            g,
+            r.with_min_y(r.lerp_inside(vec2(0., 0.7)).y),
+            alpha(c.ink, 22),
+        );
+    });
+    let g = ui.painter();
+    // A narrow page gets smaller lettering.
+    let size = SHOUT.min(r.width() * 0.13);
+    let at = pos2(r.center().x, r.top() + 22. + size * 0.6);
+    effect(g, at, "Who joins first?", size, c.yellow, TILT, &c);
+    let width = WORDS.min(r.width() - 40.);
+    let words = pos2(r.center().x - width / 2., at.y + size * 0.6 + 18.);
+    let said = caption(g, words, start::INVITATION, width, false, &c);
+    let key = Rect::from_center_size(pos2(r.center().x, said.bottom() + 18. + KEY.y / 2.), KEY);
+    // The robots stand under the key, on the panel's floor.
+    let floor = r.bottom() - 6.;
+    let height = (r.height() * 0.46).min(floor - key.bottom() - 14.);
+    let g = g.with_clip_rect(r.intersect(ui.clip_rect()));
+    strangers(&g, r, floor, height, art, &c);
+    pow_at(ui, key, "Add teammate", "Add teammate", Pow::Red, 24., &c).clicked()
+}
+/// Three robots nobody knows yet, on the floor of `r`.
+pub fn strangers(g: &Painter, r: Rect, floor: f32, height: f32, art: &Art, c: &Palette) {
+    const CAST: [(&str, Pose); 3] = [
+        ("codex", Pose::Idea),
+        ("gemini", Pose::Cheer),
+        ("opus", Pose::Check),
+    ];
+    /// Height of the question mark on a chest, of the robot's.
+    const MARK: f32 = 0.42;
+    let slot = r.width() / CAST.len() as f32;
+    let height = height.min(slot * 1.3);
+    for (i, (who, pose)) in CAST.into_iter().enumerate() {
+        let feet = pos2(r.left() + (i as f32 + 0.5) * slot, floor);
+        let robot = Robot {
+            pose,
+            look: crew::Look::initial(who),
+            feet,
+            height,
+            flip: i == 2,
+            life: art.life(g.ctx(), who, pose, false),
+        };
+        art.poses.silhouette(g, &robot, alpha(c.ink, 215));
+        let chest = feet - vec2(0., height * MARK);
+        sound_effect(g, chest, "?", height * MARK, c.yellow, c);
+    }
 }

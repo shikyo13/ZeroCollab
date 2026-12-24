@@ -4,6 +4,7 @@ use super::{
     super::{
         crew,
         home::Art,
+        start,
         team::{Act, ENGINES, Grid, Mate, Setup, effort_name},
     },
     *,
@@ -17,6 +18,8 @@ pub const GRID: Grid = Grid {
     shortest: 628.,
     tallest: 660.,
 };
+/// The page of a team that has nobody yet, low enough for a small window.
+pub const INVITING: Grid = Grid::whole(300., 620.);
 /// Room between a module's edge and its parts.
 const PAD: f32 = 20.;
 /// The lens, and the face behind it.
@@ -316,4 +319,52 @@ pub fn slot(ui: &mut Ui, r: Rect, p: Paint) -> bool {
         .extend(Shape::dashed_line(&corners, edge, 7., 5.));
     let key = Rect::from_center_size(r.center(), vec2(156., 44.));
     legend(ui, key, "+ Add teammate", "Add teammate", false, p)
+}
+
+/// The whole page of a team that has nobody yet: a module whose lenses are
+/// dark. Answers whether its key was pressed.
+pub fn invite(ui: &mut Ui, r: Rect, p: Paint) -> bool {
+    const LENSES: usize = 3;
+    const GLASS: Vec2 = vec2(470., 70.);
+    const KEY: Vec2 = vec2(220., 46.);
+    const GAP: f32 = 18.;
+    let g = ui.painter();
+    module(g, r, p);
+    screws(g, r, p);
+    let inner = r.shrink2(vec2(PAD, 14.));
+    heading(
+        g,
+        inner,
+        ["00", "Team", "Nobody yet"],
+        Some((GREEN, false)),
+        p,
+    );
+    // Lenses, display and key stand together in the middle. A low window
+    // gets smaller lenses, so the key stays in sight.
+    let below = inner.with_min_y(inner.top() + 26.);
+    let lens = LENS.min(below.height() - GLASS.y - KEY.y - GAP * 2.);
+    let tall = lens + GLASS.y + KEY.y + GAP * 2.;
+    let top = below.center().y - tall / 2.;
+    let apart = lens * 1.3;
+    for i in 0..LENSES {
+        let x = inner.center().x + (i as f32 - (LENSES - 1) as f32 / 2.) * apart;
+        eye(g, pos2(x, top + lens / 2.), lens, GREEN, false, p);
+    }
+    let size = vec2(GLASS.x.min(inner.width()), GLASS.y);
+    let glass =
+        Rect::from_center_size(pos2(inner.center().x, top + lens + GAP + size.y / 2.), size);
+    display(g, glass, p);
+    lit_text(
+        g,
+        glass.shrink2(vec2(16., 14.)),
+        start::INVITATION,
+        15.,
+        AMBER,
+        4,
+    );
+    let key = Rect::from_center_size(
+        pos2(inner.center().x, glass.bottom() + GAP + KEY.y / 2.),
+        KEY,
+    );
+    design::action(ui, key, "Add teammate", "", p, true)
 }

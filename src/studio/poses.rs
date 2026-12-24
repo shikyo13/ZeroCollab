@@ -247,6 +247,17 @@ impl Poses {
     }
     /// Draws a robot. Returns where it stands.
     pub fn draw(&self, g: &Painter, robot: &Robot) -> Option<Rect> {
+        match robot.look.pigment() {
+            Some(finish) => self.paint(g, robot, &[(1, C::WHITE), (2, finish)]),
+            None => self.paint(g, robot, &[(0, C::WHITE)]),
+        }
+    }
+    /// The outline of a robot, filled with one colour.
+    pub fn silhouette(&self, g: &Painter, robot: &Robot, ink: C) -> Option<Rect> {
+        self.paint(g, robot, &[(0, ink)])
+    }
+    /// Draws rows of the robot's sheet over each other, each in its tint.
+    fn paint(&self, g: &Painter, robot: &Robot, layers: &[(usize, C)]) -> Option<Rect> {
         let shell = usize::from(robot.look.shape()).min(2);
         let pose = Pose::ALL.iter().position(|p| *p == robot.pose)?;
         let tex = self.art.get(shell * Pose::ALL.len() + pose)?.as_ref()?;
@@ -276,11 +287,8 @@ impl Poses {
                 }
             }
         };
-        if let Some(finish) = robot.look.pigment() {
-            layer(1, C::WHITE);
-            layer(2, finish);
-        } else {
-            layer(0, C::WHITE);
+        for (row, tint) in layers {
+            layer(*row, *tint);
         }
         Some(at)
     }

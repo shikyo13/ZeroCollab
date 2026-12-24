@@ -113,6 +113,17 @@ pub struct Grid {
     pub shortest: f32,
     pub tallest: f32,
 }
+impl Grid {
+    /// One place as wide as the page.
+    pub const fn whole(shortest: f32, tallest: f32) -> Self {
+        Self {
+            narrowest: f32::INFINITY,
+            gap: 0.,
+            shortest,
+            tallest,
+        }
+    }
+}
 /// Width of the form that sets up an agent.
 const FORM: f32 = 500.;
 /// Most agents side by side.
@@ -247,6 +258,19 @@ impl Studio {
             .id_salt("team")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.nobody() {
+                    add = match p.look.style {
+                        Style::Comic => {
+                            let r = place(ui, &comic::team::INVITING, 1)[0];
+                            comic::team::invite(ui, r, &self.art(), p)
+                        }
+                        Style::Console => {
+                            let r = place(ui, &console::team::INVITING, 1)[0];
+                            console::team::invite(ui, r, p)
+                        }
+                    };
+                    return;
+                }
                 let places = mates.len() + usize::from(self.native);
                 let cells = place(ui, &grid, places);
                 let art = self.art();
@@ -270,8 +294,7 @@ impl Studio {
                 self.contributions(ui, p);
             });
         if add {
-            self.desk.saved("role");
-            self.desk.form = true;
+            self.recruit();
         }
         if let Some((name, act)) = chosen {
             self.team_act(&name, act);
