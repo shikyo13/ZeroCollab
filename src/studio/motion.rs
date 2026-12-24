@@ -105,7 +105,8 @@ pub fn scaled(pivot: Pos2, scale: f32) -> TSTransform {
         * TSTransform::from_scaling(scale)
         * TSTransform::from_translation(-pivot.to_vec2())
 }
-/// Lets everything drawn since `from` pop out of `pivot`.
+/// Lets everything drawn since `from` pop out of `pivot`. What clips `g` stays
+/// where it is, so nothing gets over the edge while it is a little too large.
 pub fn pop(g: &Painter, from: ShapeIdx, pivot: Pos2, since: f32) {
     /// Size it starts at.
     const SMALL: f32 = 0.35;
@@ -113,7 +114,22 @@ pub fn pop(g: &Painter, from: ShapeIdx, pivot: Pos2, since: f32) {
         return;
     }
     let scale = SMALL + (1. - SMALL) * settle(since);
-    shift(g, from, scaled(pivot, scale));
+    let (by, edge) = (scaled(pivot, scale), g.clip_rect());
+    g.ctx().graphics_mut(|l| {
+        let list = l.entry(g.layer_id());
+        for i in from.0..list.next_idx().0 {
+            list.mutate_shape(ShapeIdx(i), |s| {
+                s.shape.transform(by);
+                // A part with an edge of its own, such as a line of text,
+                // takes that along.
+                s.clip_rect = if s.clip_rect.contains_rect(edge) {
+                    edge
+                } else {
+                    by.mul_rect(s.clip_rect).intersect(edge)
+                };
+            });
+        }
+    });
 }
 /// How large a stamp is while it comes down after `word` changed at `id`.
 pub fn slam<T>(ctx: &Context, id: Id, word: T) -> f32

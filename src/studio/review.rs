@@ -627,6 +627,10 @@ impl Studio {
             .id_salt("waiting-list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // A card that jumps in stays off the one beside the list.
+                let clip = ui.clip_rect();
+                let side = ui.max_rect().expand2(vec2(GAP / 2., 0.));
+                ui.set_clip_rect(clip.intersect(across(side, clip)));
                 ui.spacing_mut().item_spacing.y = 8.;
                 let top = ui.cursor().top();
                 let mut card = |ui: &mut Ui, e: &Entry| {
@@ -784,9 +788,11 @@ impl Studio {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // Ends at the line above the keys, not a little below.
+                        // A balloon that jumps out stays inside the frame.
                         let margin = ui.visuals().clip_rect_margin;
                         let clip = ui.clip_rect();
-                        ui.set_clip_rect(clip.with_max_y(clip.bottom() - margin));
+                        let clip = clip.with_max_y(clip.bottom() - margin);
+                        ui.set_clip_rect(clip.intersect(across(area, clip)));
                         match p.look.style {
                             Style::Comic => comic::review::text(ui, s, area.width(), p),
                             Style::Console => console::review::text(ui, s, p),
@@ -1076,6 +1082,10 @@ impl Studio {
         }
         self.reviews.wanted = task;
     }
+}
+/// As wide as `r`, and as high as `clip`.
+fn across(r: Rect, clip: Rect) -> Rect {
+    Rect::from_x_y_ranges(r.x_range(), clip.y_range())
 }
 fn field_id(card: &str) -> Id {
     Id::new(("verdict", card))
