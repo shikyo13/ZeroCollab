@@ -969,6 +969,11 @@ pub fn tick(ui: &mut Ui, p: Paint, on: &mut bool, name: impl Into<String>) -> eg
     }
     res
 }
+/// Lets nothing that scrolls in `ui` leave its scroll area. egui draws a little
+/// past it, which covers the line of a frame that is close around it.
+pub fn end_at_edge(ui: &mut Ui) {
+    ui.visuals_mut().clip_rect_margin = 0.;
+}
 /// A text field as wide as its place, with room for the edge the look draws
 /// around it.
 pub fn wide_field(ui: &mut Ui, field: egui::TextEdit) -> egui::Response {

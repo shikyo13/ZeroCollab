@@ -118,6 +118,16 @@ impl CardText<'_> {
     }
 }
 
+/// Room between a column's edge and its cards. A caption stands on the top line
+/// itself, and without one the cards keep off that line as well.
+pub fn inside(captioned: bool) -> Margin {
+    const SIDE: i8 = 8;
+    const CAPTION: i8 = 3;
+    Margin {
+        top: if captioned { CAPTION } else { SIDE },
+        ..Margin::same(SIDE)
+    }
+}
 pub fn column(g: &Painter, zone: Rect, over: bool, p: Paint) {
     let c = Palette::new(p.look);
     let fill = if over {

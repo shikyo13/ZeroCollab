@@ -283,6 +283,8 @@ fn as_app() -> WgpuTestRenderer {
     WgpuTestRenderer::from_render_state(state)
 }
 
+#[path = "views/board.rs"]
+mod board;
 #[path = "views/review.rs"]
 mod review;
 #[test]

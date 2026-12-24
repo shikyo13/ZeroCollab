@@ -1120,7 +1120,7 @@ impl Studio {
                         console::board::column(g, zone, p.stages[i], over, p);
                     }
                     let inside = if p.comic() {
-                        Margin::symmetric(8, 3)
+                        comic::board::inside(!compact)
                     } else {
                         console::board::INSIDE
                     };
@@ -1183,9 +1183,10 @@ impl Studio {
                                 }
                                 return;
                             }
+                            design::end_at_edge(ui);
                             ScrollArea::vertical()
                                 .id_salt(("lane", i))
-                                .max_height((zone.bottom() - ui.cursor().top() - f32::from(inside.bottom).max(4.)).max(1.))
+                                .max_height((zone.bottom() - ui.cursor().top() - f32::from(inside.bottom)).max(1.))
                                 .auto_shrink([false, false])
                                 .show_viewport(ui, |ui, view| {
                                     let gap = ui.spacing().item_spacing.y;
@@ -1233,7 +1234,7 @@ impl Studio {
                                         }
                                         y += h + gap;
                                     }
-                                    ui.set_min_height(y);
+                                    ui.set_min_height((y - gap).max(0.));
                                 });
                         });
                 }
