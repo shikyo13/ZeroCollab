@@ -38,7 +38,7 @@ fn agrees_with_home(room: &mut Room) -> Result<V> {
     assert_eq!(tile["done"], done);
     assert_eq!(tile["paused"], runtime["paused"]);
     assert_eq!(tile["link"]["connected"], runtime["link"]["connected"]);
-    assert_eq!(tile["approvals"], runtime["approvals"]);
+    assert_eq!(tile["waiting"], runtime["waiting"]);
     let brief = |list: &V| -> Vec<V> {
         let list = list.as_array().into_iter().flatten();
         list.map(|j| json!([j["agent"], j["state"], j["task_id"], j["title"]]))
@@ -276,13 +276,15 @@ fn a_tile_counts_and_waits_like_home() -> Result<()> {
     )?;
     let open = agrees_with_home(&mut room)?;
     assert_eq!((&open["done"], &open["total"]), (&json!(1), &json!(5)));
-    assert_eq!(open["approvals"], json!([cards[3], cards[2]]));
+    let waiting = open["waiting"].as_array().context("No list")?;
+    let waiting: Vec<_> = waiting.iter().map(|w| text(w, "id")).collect();
+    assert_eq!(waiting, [&cards[3], &cards[2]]);
 
     // A closed project says the same, read from its file and left untouched.
     control(&mut room, "project_close", json!({}))?;
     assert!(room.background.is_empty());
     let away = tile(&room, "Studio")?;
-    for fact in ["done", "total", "approvals", "jobs", "paused", "members"] {
+    for fact in ["done", "total", "waiting", "jobs", "paused", "members"] {
         assert_eq!(away[fact], open[fact], "{fact}");
     }
     assert!(away["link"].is_null());

@@ -1254,7 +1254,9 @@ impl Studio {
                 g.rect(r, 8., p.layer(), (1., p.line), egui::StrokeKind::Inside);
                 g.galley(r.min + egui::vec2(12., 6.), galley, p.ink);
             }
-            self.undo_notice(ui, p);
+            let area = ui.max_rect();
+            let at = egui::pos2(area.center().x, area.bottom() - 46.);
+            self.undo_notice(ui, p, egui::Align2::CENTER_BOTTOM, at);
             if create {
                 self.new_task();
             }
@@ -1323,40 +1325,56 @@ impl Studio {
         } else {
             self.control("move_card", "", json!({"task_id":c.id(),"status":LANES[lane]}));
         }
+        let title = field(&c.data, "title");
         self.motion.undo = (lane == DELETE_CARD || self.runtime["goal"]["id"] != c.id()).then(|| {
             super::board_motion::MoveUndo {
                 task: c.id().to_owned(),
-                title: field(&c.data, "title").to_owned(),
-                to: lane,
+                done: if lane == DELETE_CARD {
+                    format!("Deleted “{title}”")
+                } else {
+                    format!("Moved “{title}” to {}", TITLES[lane])
+                },
+                words: String::new(),
+                cheer: match lane {
+                    4 if approves_on_move(c, lane) => "Approved!",
+                    4 => "Done!",
+                    _ => "",
+                },
                 confirmed: false,
                 shown: None,
             }
         });
     }
 
-    fn undo_notice(&mut self, ui: &mut egui::Ui, p: Paint) {
-        const SHOWN: f64 = 6.;
+    /// What was just done to a card and the key that takes it back, for as long
+    /// as the room can. `side` of the notice is put at `at`.
+    pub(super) fn undo_notice(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Paint,
+        side: egui::Align2,
+        at: egui::Pos2,
+    ) {
+        /// Seconds, a little less than the room allows.
+        const SHOWN: f64 = crate::workspace::room::waiting::UNDO as f64 - 1.;
         let now = ui.input(|i| i.time);
         let Some(u) = self.motion.undo.as_mut().filter(|u| u.confirmed) else {
             return;
         };
         let since = *u.shown.get_or_insert(now);
-        if now - since > SHOWN {
+        // Once its agent is at work again the card stays as it is.
+        let card = self.board.all.get(&u.task);
+        let started = card.is_some_and(|c| c.data["job"]["state"] == "running");
+        if now - since > SHOWN || started {
             self.motion.undo = None;
             return;
         }
-        let area = ui.max_rect();
-        let text = if u.to == DELETE_CARD {
-            format!("Deleted “{}”", u.title)
-        } else {
-            format!("Moved “{}” to {}", u.title, TITLES[u.to])
-        };
-        let task = u.task.clone();
+        let text = u.done.clone();
         let mut undo = false;
         let shown = egui::Area::new(egui::Id::new("board-undo"))
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(egui::pos2(area.center().x, area.bottom() - 46.))
+            .pivot(side)
+            .fixed_pos(at)
             .show(ui.ctx(), |ui| {
                 design::boxed(p, 10)
                     .show(ui, |ui| {
@@ -1373,8 +1391,7 @@ impl Studio {
             }
         }
         if undo {
-            self.motion.undo = None;
-            self.control("undo_move", "", json!({"task_id":task}));
+            self.take_back();
         } else {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64((SHOWN - (now - since)).max(0.05)));

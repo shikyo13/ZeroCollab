@@ -1,5 +1,5 @@
 //! Search: jumps to a task, a message, a note, a teammate or a page.
-use super::{board_view::approves_on_move, design::*, rooms::Tab, *};
+use super::{design::*, rooms::Tab, *};
 use crate::board::Card;
 use egui::{FontId, Key, ScrollArea, TextEdit, Ui};
 
@@ -45,12 +45,18 @@ impl Finder {
         self.index = 0;
         self.query.clear();
     }
-    fn update(&mut self, b: &Board, live: &Live, admin: &V, pages: &[(Page, &'static str)]) {
+    fn update(
+        &mut self,
+        b: &Board,
+        live: &Live,
+        (admin, waiting): (&V, &[V]),
+        pages: &[(Page, &'static str)],
+    ) {
         let q = self.query.trim().to_lowercase();
         self.rev = b.revision;
         self.index = 0;
         self.rows = if q.is_empty() {
-            at_hand(b)
+            at_hand(b, waiting)
         } else {
             let mut rows = tasks(b, &q);
             rows.extend(messages(live, &q, self.query.trim()));
@@ -112,14 +118,13 @@ fn owner(c: &Card) -> String {
     }
 }
 /// What needs the owner, then what is being worked on.
-fn at_hand(b: &Board) -> Vec<Row> {
-    let all = |keep: &dyn Fn(&Card) -> bool| {
-        let cards = b.all.values().map(|c| &**c).filter(|c| keep(c));
-        newest(cards.collect(), AT_HAND)
-    };
-    let waiting = all(&|c| approves_on_move(c, 4));
-    let working = all(&|c| c.lane == 1);
-    let waiting = waiting.into_iter().map(|c| task_row(c, "Needs you".into()));
+fn at_hand(b: &Board, waiting: &[V]) -> Vec<Row> {
+    let working = b.all.values().map(|c| &**c).filter(|c| c.lane == 1);
+    let working = newest(working.collect(), AT_HAND);
+    let waiting = waiting
+        .iter()
+        .filter_map(|w| b.all.get(field(w, "id")))
+        .map(|c| task_row(c, "Needs you".into()));
     let working = working
         .into_iter()
         .map(|c| task_row(c, format!("Working, {}", owner(c))));
@@ -258,7 +263,9 @@ impl Studio {
                     query.request_focus();
                 }
                 if f.fresh || query.changed() || f.rev != self.board.revision {
-                    f.update(&self.board, &self.live, &self.admin.value, &pages);
+                    let waiting = projects::waiting(&self.runtime);
+                    let kept = (&self.admin.value, waiting);
+                    f.update(&self.board, &self.live, kept, &pages);
                     f.fresh = false;
                 }
                 let press = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));

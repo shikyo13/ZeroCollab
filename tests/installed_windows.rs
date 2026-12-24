@@ -1580,19 +1580,10 @@ impl Desktop {
                 self.click("Board")?;
                 self.click("List")?;
                 self.click("check work overlap")?;
-                self.click("Peer review")?;
-                self.click("Original brief")?;
-                self.click("Full history")?;
-                self.click("Deliverable")?;
-                self.find("Read the peer review", None)?;
+                self.find("Request changes", None)?;
                 if phase == "cycle" {
-                    self.type_into(
-                        "Review decision",
-                        "confirmed half open coverage twelve overlap three peak three",
-                    )?;
-                    self.click("Accept evidence")?;
-                    self.click("Mark done")?;
-                    self.find("Done", None)?;
+                    self.click("Approve")?;
+                    self.find("Undo", None)?;
                 }
             }
             "persisted" => {

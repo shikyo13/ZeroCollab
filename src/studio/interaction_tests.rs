@@ -133,14 +133,14 @@ fn home_and_project_settings_open_from_the_sidebar() {
 /// How long a room may take to open or save on a busy machine.
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
-fn temporary() -> tempfile::TempDir {
+pub(super) fn temporary() -> tempfile::TempDir {
     match std::env::var_os("ZC_TEST_TEMP").filter(|s| !s.is_empty()) {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
         None => tempfile::tempdir().unwrap(),
     }
 }
 /// A window over a room in `path`, once it shows the project.
-fn open_room(
+pub(super) fn open_room(
     ctx: &egui::Context,
     path: std::path::PathBuf,
     create: bool,
@@ -167,7 +167,7 @@ fn complete(app: &Studio) -> bool {
     parts.iter().all(|part| part["project_id"] == project)
 }
 /// Lets the window run until `reached`.
-fn until(
+pub(super) fn until(
     ctx: &egui::Context,
     app: &mut Studio,
     time: &mut f64,
@@ -183,7 +183,7 @@ fn until(
     }
 }
 /// Presses the control called `label`, once it stands still.
-fn press(ctx: &egui::Context, app: &mut Studio, label: &str, time: &mut f64) {
+pub(super) fn press(ctx: &egui::Context, app: &mut Studio, label: &str, time: &mut f64) {
     let mut out = None;
     for _ in 0..4 {
         *time += 0.02;

@@ -235,6 +235,38 @@ fn goal_tree(db: &Connection, c: &V, root: &str, action: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Everything a move or a decision can change on a card, so that Undo can put
+/// it back exactly.
+pub(super) fn before(db: &Connection, id: &str) -> Result<V> {
+    let card: String = db.query_row(
+        "SELECT json_object('task',w.id,'owner',w.owner,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
+         'archived',EXISTS(SELECT 1 FROM archived_cards a WHERE a.task=w.id),\
+         'handoff',(SELECT recipient FROM handoff h WHERE h.task=w.id),\
+         'job',(SELECT json_object('id',j.id,'phase',j.phase,'actor',j.actor,'state',j.state,'token',j.token,'due',j.due,'info',j.info) FROM jobs j WHERE j.task=w.id)) \
+         FROM work w WHERE w.id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&card)?)
+}
+/// Keeps what Undo needs for the card as it is now. `said` is the entry of the
+/// owner's words, which go with it. What happens to a goal's card reaches its
+/// whole tree and is changed back from the goal bar instead.
+pub(super) fn keep_undo(db: &Connection, c: &mut V, mut undo: V, to: &str, said: Option<i64>) -> Result<()> {
+    if c["goal"]["id"] == undo["task"] {
+        c["undo_move"] = V::Null;
+        return Ok(());
+    }
+    undo["changed"] = json!(db.query_row(
+        "SELECT changed FROM work WHERE id=?1",
+        [text(&undo, "task")],
+        |r| r.get::<_, i64>(0),
+    )?);
+    undo["moved_to"] = json!(to);
+    undo["said"] = json!(said);
+    c["undo_move"] = undo;
+    Ok(())
+}
 pub(super) fn existing_card(db: &Connection, id: &str) -> Result<()> {
     ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM deleted_cards WHERE task=?1)", [id], |r| r.get::<_, bool>(0))?, "Card was deleted");
     Ok(())
@@ -429,23 +461,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         files::load(db, id)?.is_none(),
                         "Use the file review to manage this change"
                     );
-                    // Everything this move can change on the task, so Undo can
-                    // put it back exactly. Goal moves reach the whole goal tree
-                    // and are changed back from the goal bar instead.
-                    let undo = if c["goal"]["id"] == id && op != "delete_card" {
-                        V::Null
-                    } else {
-                        db.query_row(
-                            "SELECT json_object('task',w.id,'owner',w.owner,'status',w.status,'submitted',w.submitted,'reviewer',w.reviewer,'approved',w.approved,\
-                             'archived',EXISTS(SELECT 1 FROM archived_cards a WHERE a.task=w.id),\
-                             'handoff',(SELECT recipient FROM handoff h WHERE h.task=w.id),\
-                             'job',(SELECT json_object('id',j.id,'phase',j.phase,'actor',j.actor,'state',j.state,'token',j.token,'due',j.due,'info',j.info) FROM jobs j WHERE j.task=w.id)) \
-                             FROM work w WHERE w.id=?1",
-                            [id],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .map(|s| serde_json::from_str::<V>(&s))??
-                    };
+                    let undo = before(db, id)?;
                     if op == "delete_card" {
                         return delete_card(db, c, id, undo);
                     }
@@ -465,6 +481,11 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                                 [id],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )?;
+                        let note = if msg.is_empty() {
+                            "Approved by moving to Done"
+                        } else {
+                            msg
+                        };
                         // The owner can approve work addressed to them. A status
                         // move cannot impersonate another reviewer.
                         if let Some(digest) = evidence.as_deref()
@@ -475,7 +496,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                                     db,
                                     revision(db)?,
                                     &json!({"action":"approve","task_id":id,"reviewer":"user",
-                                        "digest":digest,"update":"Approved by moving to Done"}),
+                                        "digest":digest,"update":note}),
                                 )?;
                             }
                             Workspace::apply_in(
@@ -484,7 +505,12 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                                 &json!({"action":"update","task_id":id,"status":"done"}),
                             )?;
                         } else {
-                            db.execute("UPDATE work SET status='done',updated=unixepoch('subsec'),changed=?2 WHERE id=?1",params![id,revision(db)?+1])?;
+                            // Nothing was handed in, so the word of the owner
+                            // is all there is to go by.
+                            if evidence.is_none() || !msg.is_empty() {
+                                activity(db, id, "user", "approve", note)?;
+                            }
+                            db.execute("UPDATE work SET status='done' WHERE id=?1", [id])?;
                         }
                     } else {
                         db.execute("UPDATE work SET status=?2,submitted=NULL,reviewer=NULL,approved=NULL,updated=unixepoch('subsec'),changed=?3 WHERE id=?1",params![id,desired,revision(db)?+1])?;
@@ -515,15 +541,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                     check_scopes(db, id)?;
                     activity(db, id, "user", op, &format!("{current} → {desired}"))?;
                     members::settle_card(db, c, id)?;
-                    if undo.is_object() {
-                        let mut undo = undo;
-                        undo["changed"] = json!(revision(db)?);
-                        undo["moved_to"] = json!(desired);
-                        c["undo_move"] = undo;
-                    } else {
-                        c["undo_move"] = V::Null;
-                    }
-                    return Ok(());
+                    return keep_undo(db, c, undo, desired, None);
                 }
             }
         }
@@ -575,6 +593,10 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
             }
             check_dependencies(db, id)?;
             check_scopes(db, id)?;
+            // Words that were taken back no longer reach anyone.
+            if let Some(said) = u["said"].as_i64() {
+                db.execute("UPDATE history SET kind='withdrawn' WHERE id=?1 AND task=?2", params![said, id])?;
+            }
             let undone = if u["reviewer"] == "user" && u["approved"].is_null() && u["submitted"].is_string() && text(&u, "moved_to") == "done" && status == "review" {
                 format!("Undo: done → {status}, approval withdrawn")
             } else {
@@ -862,7 +884,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 c,
                 &request,
                 who,
-                ("answer", "Assigned request"),
+                ("answer", waiting::REQUEST),
                 0,
                 &json!({"record":key,"channel":channel}),
             )?;

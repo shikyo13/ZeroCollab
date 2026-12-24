@@ -1,5 +1,5 @@
 //! Agents write in Markdown. This lays out the parts they use most:
-//! headings, lists, bold, inline code and code blocks. Copying a message
+//! headings, lists, bold, inline code, code blocks and tables. Copying a message
 //! still gives the original text.
 use super::*;
 use egui::{FontId, TextFormat, text::LayoutJob};
@@ -34,7 +34,9 @@ pub fn layout(text: &str, face: &Face, width: f32) -> LayoutJob {
             job.append("\n", 0., format(&face.body, false));
         }
         first = false;
-        if fenced {
+        // Tables and drawn trees only line up in letters of one width.
+        let columns = trimmed.starts_with('|') || trimmed.contains(['└', '├', '│']);
+        if fenced || columns {
             job.append(line, 0., format(&face.code, true));
             continue;
         }
@@ -109,5 +111,9 @@ mod tests {
             "Result\n  •  Two passes in a.rs\nlet x;"
         );
         assert_eq!(read("2 ** 3 and a ` mark"), "2 ** 3 and a ` mark");
+        let table = layout("| Run | ms |\n| **A** | 268 |\nDone.", &face, 300.);
+        assert_eq!(table.text, "| Run | ms |\n| **A** | 268 |\nDone.");
+        let set: Vec<_> = table.sections.iter().map(|s| s.format.background).collect();
+        assert_eq!(set.iter().filter(|c| **c == C::GRAY).count(), 2);
     }
 }

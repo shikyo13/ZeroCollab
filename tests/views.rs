@@ -171,7 +171,7 @@ fn example() -> Studio {
     ui.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":76,"tasks":tasks}}));
     ui.settings = json!({"project_id":"lab","project_name":"Studio trials","repository":"D:/Dev/Projects/Studio","sessions":[{"id":"team","title":"General"}]});
     ui.runtime = json!({"agents":{"codex":{"state":"working"},"gemini":{"state":"working"},"opus":{"state":"working"}},
-        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"approvals":["0000001d","0000001e"]});
+        "runs":[{"id":"rs","agent":"codex","task_id":"0000001b"},{"id":"ov","agent":"opus","task_id":"0000001a"},{"id":"gm","agent":"gemini","task_id":"00000019"}],"waiting":[{"id":"0000001d","kind":"review","by":"codex","at":now-1920.},{"id":"0000001e","kind":"review","by":"opus","at":now-2160.}],"answered":[]});
     ui.runtime["link"] = json!({"connected":true});
     ui.runtime["jobs"] = json!(
         ui.board.lanes[1]
@@ -283,6 +283,8 @@ fn as_app() -> WgpuTestRenderer {
     WgpuTestRenderer::from_render_state(state)
 }
 
+#[path = "views/review.rs"]
+mod review;
 #[test]
 fn real_views() {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
@@ -739,9 +741,11 @@ fn tasks_and_dialogs(name: &str, look: Appearance) {
             h.get_by_label("Discard").click();
             h.run_steps(4);
         }
-        let back = h.query_by_label("All tasks").is_some();
-        if back {
-            h.get_by_label("All tasks").click();
+        // Cards that wait for the owner open on their own page.
+        let waits = h.state().page == zerocollab::studio::Page::Review;
+        let back = if waits { "Board" } else { "All tasks" };
+        if h.query_by_label(back).is_some() {
+            h.get_by_label(back).click();
             h.run_steps(4);
         }
     }
@@ -1107,7 +1111,7 @@ fn fresh(look: Appearance) -> Studio {
     app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"new","rev":1,"tasks":[]}}));
     app.settings = json!({"project_id":"new","project_name":"Fresh start","repository":"","last_session":"general",
         "sessions":[{"id":"general","title":"General"}]});
-    app.runtime = json!({"project_id":"new","agents":{},"runs":[],"approvals":[],"jobs":[],"paused":true,
+    app.runtime = json!({"project_id":"new","agents":{},"runs":[],"waiting":[],"jobs":[],"paused":true,
         "link":{},"goal":null,"limits":{"ready_task_wakes":1},"exceptions":{},
         "responders":{"lead":null,"configured":{"lead":"","backup":""}}});
     app.apply_preview(json!({"type":"management","data":{"audit":{"project_id":"new"},"usage":[],"records":[],
@@ -1432,9 +1436,9 @@ fn overview(projects: &[Project]) -> Vec<serde_json::Value> {
         if *name == "Clockwork" {
             jobs.push(json!({"agent":"codex","state":"failed","task_id":"t","title":"Wind the spring"}));
         }
-        let waiting: Vec<_> = (0..*reviews).map(|n| format!("review-{n}")).collect();
+        let waiting: Vec<_> = (0..*reviews).map(|n| json!({"id":format!("review-{n}"),"kind":"review"})).collect();
         json!({"id":format!("p{i}"),"name":name,"path":format!("D:/Dev/{name}"),"paused":!runs,
-            "members":crew.len(),"runs":work,"jobs":jobs,"approvals":waiting,"done":done,"total":total,
+            "members":crew.len(),"runs":work,"jobs":jobs,"waiting":waiting,"done":done,"total":total,
             "link":{"connected":runs}})
     }).collect()
 }
@@ -1450,7 +1454,7 @@ fn start_window(projects: &[Project]) -> Studio {
     known.push(json!({"id":"old","name":"Studio","archived":true}));
     for (kind, data) in [
         ("project_state", json!({"stream_id":"none","project_id":"","rev":0,"tasks":[]})),
-        ("runtime_state", json!({"project_id":"","paused":true,"agents":{},"runs":[],"jobs":[],"approvals":[]})),
+        ("runtime_state", json!({"project_id":"","paused":true,"agents":{},"runs":[],"jobs":[],"waiting":[]})),
         ("management", json!({"audit":{"project_id":""},"projects":known})),
         ("overview", json!({"projects":rows})),
     ] {

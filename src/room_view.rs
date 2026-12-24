@@ -220,7 +220,6 @@ impl Room {
         let mut people = vec![];
         let mut links = vec![];
         let mut runs = vec![];
-        let approvals = overview::approvals(db)?;
         for (index, (k, v)) in cfg
             .as_object_mut()
             .context("Bad team")?
@@ -477,7 +476,7 @@ impl Room {
         let release_manager = release::manager(db).unwrap_or_default();
         #[cfg(not(windows))]
         let release_manager = String::new();
-        let runtime = json!({"release_manager":release_manager,"agents":cfg,"looks":c["looks"],"paused":is_paused,"project_id":self.id,"runs":runs,"approvals":approvals,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        let runtime = json!({"release_manager":release_manager,"agents":cfg,"looks":c["looks"],"paused":is_paused,"project_id":self.id,"runs":runs,"waiting":waiting::list(db)?,"answered":waiting::answered(db)?,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
         let folders = rows(
             &self.catalog.db,
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",

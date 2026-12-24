@@ -12,7 +12,7 @@ use design::{alpha, bold, rect};
 const FACE: f32 = 32.;
 const MARGIN: f32 = 20.;
 /// Longest line of print.
-const LINE: f32 = 900.;
+pub const LINE: f32 = 900.;
 
 /// A key that opens a chat, with a short note at its right.
 pub fn room(g: &Painter, r: Rect, press: Press, name: &str, note: &str, p: Paint) {
@@ -62,7 +62,7 @@ pub fn paper(g: &Painter, r: Rect, p: Paint) {
 /// sits in from the slot's ends.
 const PAPER: C = C::from_rgb(0xf7, 0xf4, 0xec);
 const SLOT: f32 = 14.;
-const INSET: f32 = 26.;
+pub const INSET: f32 = 26.;
 /// Where the messages go: on the paper, below the slot.
 pub fn print_area(r: Rect) -> Rect {
     Rect::from_min_max(r.min + vec2(INSET, SLOT), r.max - vec2(INSET, 0.))
@@ -70,14 +70,17 @@ pub fn print_area(r: Rect) -> Rect {
 /// Quiet print that still reads on the paper.
 const FAINT: C = C::from_rgb(0x65, 0x5f, 0x52);
 
-pub fn post(ui: &mut egui::Ui, m: &Post, p: Paint) -> Option<Tap> {
-    let face = Face {
+/// How the words on the paper are set.
+pub fn face() -> Face {
+    Face {
         body: mono(13.5),
         bold: egui::FontId::new(16., design::bold(16.).family),
         code: mono(12.5),
         ink: TAPE_INK,
         shade: alpha(TAPE_INK, 20),
-    };
+    }
+}
+pub fn post(ui: &mut egui::Ui, m: &Post, p: Paint) -> Option<Tap> {
     let start = ui.cursor().min + vec2(MARGIN, 12.);
     let width = ui.available_width() - MARGIN * 2. - 8.;
     let left = start.x + FACE + 12.;
@@ -96,7 +99,7 @@ pub fn post(ui: &mut egui::Ui, m: &Post, p: Paint) -> Option<Tap> {
         });
         let words = ui
             .painter()
-            .layout_job(prose::layout(m.text, &face, column));
+            .layout_job(prose::layout(m.text, &face(), column));
         ui.label(words);
         m.controls(ui, FAINT)
     });

@@ -79,12 +79,7 @@ impl Studio {
             }
         });
         match order {
-            Some((Order::Show, id)) => {
-                self.select(&id);
-                if self.selected == id {
-                    self.page = Page::Board;
-                }
-            }
+            Some((Order::Show, id)) => self.open_task(&id, 6),
             Some((Order::Retry, id)) => self.control("retry", "", json!({"task_id":id})),
             Some((Order::Drop, id)) => self.control("drop_job", "", json!({"task_id":id})),
             None => {}

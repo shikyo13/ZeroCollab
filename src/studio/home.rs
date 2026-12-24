@@ -6,6 +6,7 @@ use super::{
     design::Cast,
     pace::Pace,
     poses::{Life, Pose, Poses, rig::LANDING},
+    review::Kind,
     story::{Event, plain, pose},
     *,
 };
@@ -47,10 +48,12 @@ impl Member {
         }
     }
 }
-/// Finished work that waits for the owner.
+/// A card that waits for the owner.
 pub struct Waiting {
     card: Arc<Card>,
+    pub kind: Kind,
     pub title: String,
+    /// Who finished it, or asks.
     pub who: String,
     pub said: String,
     /// The owner may approve it without opening it first.
@@ -78,7 +81,8 @@ pub struct Home {
     pub total: usize,
     pub working: usize,
     pub queued: usize,
-    pub reviews: usize,
+    /// How many cards wait for the owner.
+    pub waits: usize,
     pub waiting: Option<Waiting>,
     pub crew: Vec<Member>,
     pub next_up: Vec<Upcoming>,
@@ -152,14 +156,16 @@ impl Studio {
     }
     /// The next decision that waits for the owner.
     pub(super) fn waiting(&self) -> Option<Waiting> {
-        let id = self.first_review()?;
-        self.board.all.get(&id).map(Waiting::read)
+        projects::waiting(&self.runtime).iter().find_map(|w| {
+            let card = self.board.all.get(field(w, "id"))?;
+            Some(Waiting::read(w, card))
+        })
     }
     fn home(&self) -> Home {
         let jobs = items(&self.runtime, "jobs");
         let (working, queued) = self.workload();
         let first = |state: &str| jobs.iter().find(|j| j["state"] == state);
-        let stuck = projects::stuck(&self.runtime);
+        let stuck = projects::stuck(&self.runtime).find(|j| !self.waits(field(j, "task_id")));
         let waiting = self.waiting();
         let done = self.board.all.values().filter(|c| c.lane == 4).count();
         let total = self.board.all.len();
@@ -200,7 +206,7 @@ impl Studio {
             total,
             working,
             queued,
-            reviews: self.review_count(),
+            waits: self.waiting_count(),
             waiting,
             crew: self.members(),
             next_up: self.upcoming(),
@@ -427,12 +433,7 @@ impl Studio {
         }
     }
     pub(super) fn look_closer(&mut self, w: &Waiting) {
-        let id = w.card.id().to_owned();
-        if w.card.data["edit"].is_object() && !self.files.dirty() {
-            self.change(json!({"action":"files","op":"review","task_id":id}));
-        } else {
-            self.open_task(&id, 6);
-        }
+        self.open_review(w.card.id());
     }
     fn open_personal(&mut self) {
         if self.preview {
@@ -455,9 +456,10 @@ pub const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 /// Time between updates of a running clock.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 impl Waiting {
-    fn read(card: &Arc<Card>) -> Self {
+    fn read(entry: &V, card: &Arc<Card>) -> Self {
         let t = &card.data;
         let said = [
+            field(entry, "text"),
             field(t, "evidence"),
             field(t, "review_summary"),
             field(t, "next_action"),
@@ -468,7 +470,8 @@ impl Waiting {
         .unwrap_or_else(|| "Ready for your review".into());
         Self {
             title: field(t, "title").into(),
-            who: card.owner().into(),
+            kind: Kind::of(entry),
+            who: field(entry, "by").into(),
             said,
             quick: board_view::approves_on_move(card, 4),
             card: card.clone(),

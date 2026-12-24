@@ -17,10 +17,10 @@ struct Pressed {
 
 impl Studio {
     pub(super) fn monitor(&mut self, ctx: &egui::Context, p: Paint) {
-        let reviews = items(&self.runtime, "approvals");
+        let waiting = projects::waiting(&self.runtime);
         let stopped = self.stopped_jobs();
-        let first = reviews.first().and_then(V::as_str).unwrap_or("");
-        let event = ((stopped + reviews.len()) as i64, first.to_owned());
+        let first = waiting.first().map_or("", |w| field(w, "id"));
+        let event = ((stopped + waiting.len()) as i64, first.to_owned());
         let news = self
             .resources
             .last
@@ -85,19 +85,20 @@ impl Studio {
             self.resources.mini = false;
         }
     }
+    /// Jobs that stopped and are not among what waits for the owner.
     fn stopped_jobs(&self) -> usize {
-        let stopped = |j: &&V| matches!(field(j, "state"), "failed" | "interrupted" | "budget");
-        items(&self.runtime, "jobs").iter().filter(stopped).count()
+        let waits = |j: &&V| !self.waits(field(j, "task_id"));
+        projects::stuck(&self.runtime).filter(waits).count()
     }
     /// Everyone on the team with what they do now.
     fn team_now(&self, ui: &mut Ui, p: Paint, pressed: &mut Pressed) {
-        let reviews = items(&self.runtime, "approvals").len();
+        let waiting = self.waiting_count();
         let paused = self.runtime["paused"] == true;
         let name = field(&self.settings, "project_name");
         section(ui, p, name, if paused { "paused" } else { "" });
         let mut facts = Vec::new();
         for (n, one, many) in [
-            (reviews, "result waits for you", "results wait for you"),
+            (waiting, "card waits for you", "cards wait for you"),
             (self.stopped_jobs(), "job stopped", "jobs stopped"),
         ] {
             if n > 0 {
@@ -108,7 +109,7 @@ impl Studio {
             ui.colored_label(p.stages[2], facts.join(", "));
         }
         ui.horizontal_wrapped(|ui| {
-            pressed.open = if reviews > 0 {
+            pressed.open = if waiting > 0 {
                 ui.add(main_key(p, "Review next")).clicked()
             } else {
                 ui.button("Open queue").clicked()
