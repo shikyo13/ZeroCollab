@@ -79,6 +79,8 @@ fn example() -> Studio {
         create: false,
     });
     ui.preview = true;
+    // Windows may have its animations off, as on the machine that runs the checks.
+    ui.set_motion(true);
     let rows = [
         (
             "open",

@@ -1249,7 +1249,8 @@ impl Studio {
             Page::Rooms => 9,
         }
     }
-    fn set_motion(&mut self, on: bool) {
+    /// Turns motion on or off and remembers it for the next launch.
+    pub fn set_motion(&mut self, on: bool) {
         self.reduced = !on;
         if !self.preview
             && let Err(e) = self.crew.save_motion(on)
