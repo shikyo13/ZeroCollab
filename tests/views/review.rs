@@ -13,6 +13,8 @@ struct Waits {
     result: Option<String>,
     handed_in: bool,
     path: &'static str,
+    /// One teammate asked it of another, so the board does not have it.
+    message: bool,
 }
 fn asks(kind: &'static str, title: &'static str, who: &'static str, text: &str) -> Waits {
     Waits {
@@ -23,6 +25,14 @@ fn asks(kind: &'static str, title: &'static str, who: &'static str, text: &str) 
         result: None,
         handed_in: false,
         path: "",
+        message: false,
+    }
+}
+/// A message from opus to codex.
+fn message(kind: &'static str, title: &'static str, who: &'static str, text: &str) -> Waits {
+    Waits {
+        message: true,
+        ..asks(kind, title, who, text)
     }
 }
 fn result(title: &'static str, who: &'static str, text: &str) -> Waits {
@@ -72,30 +82,49 @@ fn every_kind() -> Vec<Waits> {
         ),
         changed,
         files,
-        result("Check the sum of table two", "gemini", "The sum is right.").between(),
+        message(
+            "question",
+            "followup · Choose the paper size for the poster",
+            "codex",
+            "Do you want A1 or A0? The printer takes both.",
+        ),
+        message(
+            "stuck",
+            "review · Read the second draft of the poster",
+            "opus",
+            "@codex is stopped.",
+        ),
+        message(
+            "answered",
+            "followup · Check the sum of table two",
+            "gemini",
+            "The sum is right.",
+        ),
     ]
 }
 impl Waits {
-    /// An answer to a teammate, which waits for nobody.
-    fn between(self) -> Self {
-        Self {
-            kind: "answered",
-            ..self
-        }
+    /// The message as the room publishes it.
+    fn sent(&self, id: &str, at: f64) -> serde_json::Value {
+        json!({"id":id,"message":true,"kind":self.kind,"by":self.who,"asker":"opus","holder":"codex","at":at,"text":self.text,"changed":1,
+            "card":{"id":id,"title":self.title,"owner":"codex","status":"open","priority":3,"updated":at,"details":ASKED,
+                "updates":[{"id":1,"by":"opus","kind":"create","text":self.title,"time":at}]}})
     }
 }
 fn project(cards: &[Waits]) -> Studio {
     let mut app = example();
     let now = since_epoch();
     let mut tasks = Vec::new();
-    let (mut waiting, mut answered) = (Vec::new(), Vec::new());
+    let (mut waiting, mut closed) = (Vec::new(), Vec::new());
     for (i, w) in cards.iter().enumerate() {
         let id = format!("card-{i}");
         let at = now - 300. * (i as f64 + 1.);
-        if w.kind == "answered" {
-            // The board does not have it, so its entry brings all there is.
-            answered.push(json!({"id":id,"kind":w.kind,"by":w.who,"asker":"opus","at":at,"text":w.result,
-                "card":{"id":id,"title":w.title,"owner":w.who,"status":"done","priority":3,"updated":at,"details":ASKED}}));
+        if w.message && w.kind != "answered" {
+            waiting.push(w.sent(&id, at));
+            continue;
+        }
+        if w.message {
+            // No room answers here, so its words come with the list.
+            closed.push(w.sent(&id, at));
             continue;
         }
         let asked = matches!(w.kind, "question" | "stopped");
@@ -114,7 +143,7 @@ fn project(cards: &[Waits]) -> Studio {
     }
     app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":90,"tasks":tasks}}));
     app.runtime["waiting"] = json!(waiting);
-    app.runtime["answered"] = json!(answered);
+    app.runtime["messages"] = json!({"entries":closed,"total":closed.len()});
     app
 }
 fn pictures() -> Option<std::path::PathBuf> {
@@ -169,6 +198,8 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
         (&["Approve", "Request changes"], "no-file"),
         (&["Approve", "Request changes"], "failed-check"),
         (&["Look at the change"], "files"),
+        (&["Send answer", "Drop it"], "message-question"),
+        (&["Send again", "Drop it"], "message-stuck"),
     ]
     .into_iter()
     .enumerate()
@@ -184,6 +215,8 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
         assert_eq!(note, state == "no-file", "{state}");
         let locked = h.query_by_label_contains("cannot be approved").is_some();
         assert_eq!(locked, state == "failed-check", "{state}");
+        let board = h.query_by_label("On the board").is_some();
+        assert_eq!(board, !cards[i].message, "{state}");
     }
 
     // What teammates asked each other can be read, and nothing is to decide.
@@ -200,7 +233,7 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
     h.get_by_label(between.title).scroll_to_me();
     h.run_steps(20);
     pick(&mut h, between.title, narrow);
-    shot(&mut h, &format!("{name}-7-between"));
+    shot(&mut h, &format!("{name}-9-between"));
     in_view(&h, "Copy text");
     assert!(h.query_by_label("Approve").is_none() && h.query_by_label("On the board").is_none());
     assert!(h.query_by_label_contains(ASKED).is_some());
@@ -234,6 +267,31 @@ fn every_amount(name: &str, look: Appearance, size: Vec2) {
         h.run_steps(4);
     }
     shot(&mut h, &format!("{name}-thirty"));
+}
+/// Messages between teammates are read on this page, so there is a way to it
+/// from every other one, also while nothing waits.
+#[test]
+fn the_page_is_a_press_away_when_nothing_waits() {
+    for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
+        for (size, room) in [(WIDE, "wide"), (MEDIUM, "medium"), (SMALL, "small")] {
+            let mut h = opened(project(&[]), look(style, true, false), size);
+            h.state_mut().page = zerocollab::studio::Page::Board;
+            h.run_steps(8);
+            shot(&mut h, &format!("way-{name}-{room}"));
+            let way = if style == Style::Comic {
+                "Nothing waits for you"
+            } else {
+                "Review"
+            };
+            in_view(&h, way);
+            h.get_by_label(way).click();
+            h.run_steps(8);
+            assert!(
+                h.state().page == zerocollab::studio::Page::Review,
+                "{name} {room}"
+            );
+        }
+    }
 }
 const MANY: [&str; 4] = [
     "Compare memory layouts",

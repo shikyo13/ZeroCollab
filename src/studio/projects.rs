@@ -97,6 +97,10 @@ impl Need {
     fn read(runtime: &V) -> Option<Self> {
         let of = |kind: &str| waiting(runtime).iter().filter(|w| w["kind"] == kind).count();
         let (words, about) = match (of("question"), of("review")) {
+            (0, 0) if of("stuck") > 0 => (
+                "A message is stuck".into(),
+                "A message between teammates has no answer".into(),
+            ),
             (0, 0) => {
                 let job = stuck(runtime).next()?;
                 let about = format!("Needs attention: {}", field(job, "title"));

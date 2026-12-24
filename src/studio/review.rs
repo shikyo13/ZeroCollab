@@ -1,6 +1,8 @@
 //! Everything that waits for the owner on one page: a list of the cards, and
 //! the open one with its whole text, a field for the owner's words and the keys
-//! that decide it. Each look draws the parts; what they do is the same.
+//! that decide it. Messages between teammates are read here too, since the
+//! board does not have them. Each look draws the parts; what they do is the
+//! same.
 use super::{
     board_motion::MoveUndo, board_view::age, crew::Look, dashboard::sentence, design::*, *,
 };
@@ -50,15 +52,24 @@ pub enum Kind {
     Stopped,
     /// A result to decide.
     Review,
-    /// An answer to a teammate, which is only there to be read.
+    /// A message between teammates that nobody answers.
+    Stuck,
+    /// One that has its answer. It is only there to be read, like the next two.
     Answered,
+    /// One that was closed without an answer.
+    Closed,
+    /// One on its way.
+    Sent,
 }
 impl Kind {
     pub fn of(entry: &V) -> Self {
         match field(entry, "kind") {
             "question" => Self::Question,
             "stopped" => Self::Stopped,
+            "stuck" => Self::Stuck,
             "answered" => Self::Answered,
+            "closed" => Self::Closed,
+            "sent" => Self::Sent,
             _ => Self::Review,
         }
     }
@@ -68,8 +79,15 @@ impl Kind {
             Self::Question => "asks",
             Self::Stopped => "stopped",
             Self::Review => "finished",
+            Self::Stuck => "waits for an answer",
             Self::Answered => "answered",
+            Self::Closed => "got no answer",
+            Self::Sent => "asked",
         }
+    }
+    /// Whether nothing is to decide.
+    fn quiet(self) -> bool {
+        matches!(self, Self::Answered | Self::Closed | Self::Sent)
     }
     /// The key that leads to it from elsewhere.
     pub fn key(self) -> &'static str {
@@ -84,7 +102,10 @@ impl Kind {
             Self::Question => "Question",
             Self::Stopped => "Stopped",
             Self::Review => "Finished",
+            Self::Stuck => "Stuck message",
             Self::Answered => "Answered",
+            Self::Closed => "Closed",
+            Self::Sent => "On its way",
         }
     }
 }
@@ -107,8 +128,17 @@ pub struct Reviews {
     /// The field takes the keyboard when it is drawn next. The release of the
     /// mouse on a key would take it away again in the same frame.
     write: bool,
-    /// The answers between teammates are unfolded.
+    /// The messages between teammates are unfolded.
     unfolded: bool,
+    /// Closed messages from before those the room publishes, the latest first.
+    older: Vec<V>,
+    /// The message that was opened last, with all there is to read about it.
+    read: V,
+    /// The message the room was asked for.
+    asked: String,
+    /// A card that was asked for and is not on the board, and where on its page
+    /// to go if it is no message.
+    found: Option<(String, usize)>,
     /// A narrow window shows the list instead of the card.
     listed: bool,
     /// The open card has to come into view in the list.
@@ -117,6 +147,23 @@ pub struct Reviews {
     pub away: bool,
 }
 impl Reviews {
+    /// Keeps the closed messages that newer ones push out of what the room
+    /// publishes, so that none is missing between those and the older ones.
+    pub fn passed(&mut self, before: &V, now: &V) {
+        let now = items(now, "entries");
+        let gone = items(before, "entries")
+            .iter()
+            .filter(|e| !now.iter().any(|n| n["id"] == e["id"]));
+        self.older.splice(0..0, gone.cloned().collect::<Vec<_>>());
+        // One that is not closed yet may have moved on.
+        if !matches!(field(&self.read, "kind"), "answered" | "closed") {
+            self.asked.clear();
+        }
+    }
+    /// More of the closed messages.
+    pub fn more(&mut self, page: &V) {
+        self.older.extend(items(page, "entries").iter().cloned());
+    }
     fn show(&mut self, id: &str) {
         self.open = id.to_owned();
         self.wanted.clear();
@@ -131,8 +178,11 @@ impl Reviews {
     }
     /// Keeps a card on the page. When the open one was decided, the one that
     /// followed it opens.
-    fn follow(&mut self, waiting: Vec<String>, answered: &[Entry]) {
-        let here = |id: &String| waiting.contains(id) || answered.iter().any(|e| e.id == *id);
+    fn follow(&mut self, waiting: Vec<String>, messages: &[Entry]) {
+        let read = field(&self.read, "id").to_owned();
+        let here = |id: &String| {
+            waiting.contains(id) || messages.iter().any(|e| e.id == *id) || !read.is_empty() && *id == read
+        };
         if here(&self.wanted) {
             let id = std::mem::take(&mut self.wanted);
             self.show(&id);
@@ -201,6 +251,8 @@ pub struct Sheet {
     /// What the owner is asked to do.
     pub ask: String,
     pub said: Vec<Said>,
+    /// It is a message between teammates and not on the board.
+    message: bool,
     /// Why there is less to see or to press than usual, and whether that
     /// keeps the card from being approved.
     pub note: Option<(&'static str, bool)>,
@@ -230,6 +282,8 @@ enum Choice {
     Approve,
     Changes,
     Answer,
+    Drop,
+    More,
     Files,
     Board,
     Run,
@@ -253,9 +307,72 @@ impl Studio {
     pub(super) fn waits(&self, id: &str) -> bool {
         self.listed("waiting", id).is_some()
     }
-    /// Whether a card is on this page.
+    /// Whether a card is on this page. A message on its way is only here once
+    /// it was read, see [`look_up`](Self::look_up).
     pub(super) fn asks(&self, id: &str) -> bool {
-        self.waits(id) || self.listed("answered", id).is_some()
+        self.waits(id)
+            || self.between().any(|m| m["id"] == id)
+            || !id.is_empty() && self.reviews.read["id"] == id
+    }
+    /// Closed messages between teammates, the latest first.
+    fn between(&self) -> impl Iterator<Item = &V> {
+        let new = items(&self.runtime["messages"], "entries");
+        let older = self.reviews.older.iter();
+        new.iter()
+            .chain(older.filter(move |o| !new.iter().any(|n| n["id"] == o["id"])))
+    }
+    /// Asks the room for a message with its words. This changes nothing, so
+    /// what else is going on does not wait for it.
+    fn ask_for(&mut self, id: &str) -> bool {
+        self.send(json!({"action":"resource","op":"teammate","body":{"task_id":id},
+            "room":self.board.project,"stream":self.board.stream}))
+    }
+    /// Opens a card that the board does not have, if the room says that it is a
+    /// message. Whether the room was asked.
+    pub(super) fn look_up(&mut self, id: &str, tab: usize) -> bool {
+        let asked = self.native && self.ask_for(id);
+        if asked {
+            self.reviews.found = Some((id.to_owned(), tab));
+        }
+        asked
+    }
+    /// The room answered with a message, or with the word that it is none.
+    pub(super) fn message_read(&mut self, message: V) {
+        let id = field(&message, "id").to_owned();
+        let looked_up = self.reviews.found.take_if(|(card, _)| *card == id);
+        if message["none"] == true {
+            if let Some((id, tab)) = looked_up {
+                self.show_task(&id, tab);
+            }
+            return;
+        }
+        if looked_up.is_some() || self.reviews.open == id {
+            self.reviews.asked = id.clone();
+            self.reviews.read = message;
+        }
+        if looked_up.is_some() {
+            self.open_review(&id);
+        }
+    }
+    /// Drafts for cards that are gone would never be sent or shown again. One
+    /// for a message lives as long as the message waits for the owner.
+    pub(super) fn drop_lost_notes(&mut self) {
+        let lost = |id: &String| !self.board.all.contains_key(id) && !self.waits(id);
+        let gone: Vec<String> = self.notes.keys().filter(|id| lost(id)).cloned().collect();
+        for id in gone {
+            if let Some((note, _)) = self.notes.remove(&id) {
+                self.error = format!(
+                    "What you wrote a draft for no longer waits or is gone. The draft was: {note}"
+                );
+            }
+        }
+    }
+    /// The card of an entry on this page. A message brings its own.
+    pub(super) fn card_of(&self, entry: &V) -> Option<Arc<Card>> {
+        match self.board.all.get(field(entry, "id")) {
+            Some(card) => Some(card.clone()),
+            None => Card::new(entry["card"].clone()).ok().map(Arc::new),
+        }
     }
     pub(super) fn open_review(&mut self, id: &str) {
         self.reviews.show(id);
@@ -272,7 +389,7 @@ impl Studio {
     fn face_of(&self, who: &str) -> Option<Look> {
         (!matches!(who, "" | "team" | "user" | "room")).then(|| self.crew.look(who))
     }
-    fn entries(&self, list: &str) -> Vec<Entry> {
+    fn entries<'a>(&'a self, list: impl Iterator<Item = &'a V>) -> Vec<Entry> {
         let read = |w: &V| {
             let id = field(w, "id");
             // What teammates ask each other is not on the board.
@@ -289,19 +406,36 @@ impl Studio {
                 age: age(w["at"].as_f64().unwrap_or_default()),
             })
         };
-        items(&self.runtime, list).iter().filter_map(read).collect()
+        list.filter_map(read).collect()
     }
     fn open_sheet(&self) -> Option<Sheet> {
         let id = &self.reviews.open;
-        let entry = self.listed("waiting", id);
-        let entry = entry.or_else(|| self.listed("answered", id))?;
-        let card = match self.board.all.get(id) {
-            Some(card) => card.clone(),
-            None => Arc::new(Card::new(entry["card"].clone()).ok()?),
-        };
-        let t = &card.data;
+        if id.is_empty() {
+            return None;
+        }
+        let read = Some(&self.reviews.read).filter(|r| r["id"] == *id);
+        let entry = self.listed("waiting", id).or(read);
+        let entry = entry.or_else(|| self.between().find(|m| m["id"] == *id))?;
+        let mut card = self.card_of(entry)?;
         let kind = Kind::of(entry);
         let who = field(entry, "by").to_owned();
+        let message = entry["message"] == true;
+        let mut asked = String::new();
+        if message {
+            let mut data = card.data.clone();
+            // Its history comes with the whole of it.
+            if let Some(read) = read {
+                data["updates"] = read["card"]["updates"].clone();
+            }
+            // Without an answer the question itself is what there is to read.
+            if matches!(kind, Kind::Stuck | Kind::Closed | Kind::Sent)
+                && let V::String(words) = data["details"].take()
+            {
+                asked = words;
+            }
+            card = Arc::new(Card::new(data).ok()?);
+        }
+        let t = &card.data;
         let deciding = kind == Kind::Review;
         let result = t["evidence"].as_str().filter(|_| deciding);
         let proof = if !deciding || result.is_some() && !t["edit"].is_object() {
@@ -320,7 +454,11 @@ impl Studio {
             text: text.trim().into(),
         };
         let words = result.unwrap_or(field(entry, "text"));
+        let also = field(entry, "also");
         let said = match voices(words) {
+            _ if !asked.is_empty() => vec![say(field(entry, "asker"), "", &asked)],
+            _ if kind == Kind::Closed || kind == Kind::Stuck => Vec::new(),
+            _ if !also.is_empty() => vec![say(&who, "answered", words), say(&who, "added", also)],
             Some([(maker, made), (checker, check)]) => vec![
                 say(maker, "delivered", made),
                 say(checker, "checked it", check),
@@ -334,6 +472,10 @@ impl Studio {
             sentence(&who)
         };
         let ask = match (kind, &proof) {
+            (Kind::Question, _) if message => format!(
+                "{name} needs your answer to go on with what {} asked.",
+                sentence(field(entry, "asker"))
+            ),
             (Kind::Question, _) => format!("{name} asks you something and waits for your answer."),
             (Kind::Stopped, _) => {
                 format!("{name} stopped. Let it go on, or write what to do differently.")
@@ -342,6 +484,20 @@ impl Studio {
                 "{name} answered {}. Nobody waits for you.",
                 sentence(field(entry, "asker"))
             ),
+            (Kind::Closed, _) => format!("{name} got no answer to this. {words}"),
+            (Kind::Stuck | Kind::Sent, _) => {
+                let holder = field(entry, "holder");
+                let holder = if holder.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", sentence(holder))
+                };
+                if kind == Kind::Sent {
+                    format!("{name} asked{holder} this and gets the answer without you.")
+                } else {
+                    format!("{name} asked{holder} this and has no answer. {words}")
+                }
+            }
             (_, Proof::Files(path)) => format!(
                 "{name} changed {path}. Look at the change, then approve it or send it back."
             ),
@@ -373,7 +529,12 @@ impl Studio {
             kind,
             title: field(t, "title").into(),
             look: self.face_of(&who),
-            facts: format!("{}, {waits}", priority::name(card.priority)),
+            facts: if message {
+                waits
+            } else {
+                format!("{}, {waits}", priority::name(card.priority))
+            },
+            message,
             who,
             ask,
             said,
@@ -384,12 +545,19 @@ impl Studio {
     }
 
     pub(super) fn review_page(&mut self, ui: &mut Ui, p: Paint) {
-        let (waiting, answered) = (self.entries("waiting"), self.entries("answered"));
+        let waiting = self.entries(items(&self.runtime, "waiting").iter());
+        let answered = self.entries(self.between());
         let before = self.reviews.open.clone();
         let now = waiting.iter().map(|e| e.id.clone()).collect();
         self.reviews.follow(now, &answered);
         self.left_unsent(&before);
         let sheet = self.open_sheet();
+        // A message on the list is only its title until it is opened.
+        if sheet.as_ref().is_some_and(|s| s.message) && self.reviews.asked != self.reviews.open {
+            let id = self.reviews.open.clone();
+            self.ask_for(&id);
+            self.reviews.asked = id;
+        }
         let area = ui.available_rect_before_wrap();
         let wide = area.width() >= SPLIT;
         let list = !(waiting.is_empty() && answered.is_empty());
@@ -507,13 +675,21 @@ impl Studio {
                 }
                 let unfolded = self.reviews.unfolded;
                 let r = block(ui, 36.);
-                let words = format!("Between teammates: {}", answered.len());
+                let known = answered.len() as u64;
+                let total = self.runtime["messages"]["total"].as_u64().unwrap_or(known);
+                let words = format!("Between teammates: {}", total.max(known));
                 let purpose = if unfolded { Use::On } else { Use::Plain };
                 let fold = button(ui, r.shrink2(vec2(2., 1.)), &words, "", p, purpose);
                 if unfolded {
-                    ui.colored_label(p.quiet, "They answered each other. Nobody waits for you.");
+                    ui.colored_label(p.quiet, "They asked each other. Nobody waits for you.");
                     for e in answered {
                         card(ui, e);
+                    }
+                    if total > known {
+                        let r = block(ui, 36.).shrink2(vec2(2., 1.));
+                        if button(ui, r, "Show older ones", "", p, Use::Plain) {
+                            choice = Some(Choice::More);
+                        }
                     }
                 }
                 if fold {
@@ -585,7 +761,7 @@ impl Studio {
         let foot = if area.height() < LOW { SHORT } else { TALL };
         let files = matches!(s.proof, Proof::Files(_));
         let field = if files { 0. } else { foot.field + foot.between };
-        let deciding = s.kind != Kind::Answered;
+        let deciding = !s.kind.quiet();
         let below = if deciding {
             foot.above + field + foot.key + foot.below
         } else {
@@ -657,7 +833,7 @@ impl Studio {
         if !p.comic() {
             keys.spacing_mut().button_padding.y = 5.;
         }
-        if s.kind != Kind::Answered {
+        if !s.message {
             if keys.button("On the board").clicked() {
                 choice = Some(Choice::Board);
             }
@@ -717,17 +893,25 @@ impl Studio {
                 choice = Some(Choice::Changes);
             }
         } else {
-            let words = if s.kind == Kind::Question {
-                "Send answer"
-            } else {
-                "Go on"
+            let words = match s.kind {
+                Kind::Question => "Send answer",
+                Kind::Stuck => "Send again",
+                _ => "Go on",
             };
-            let mut go = press(keys(y, 1).next()?, words, Sign::Go, true);
+            // The board has no message, so it is put away here.
+            let mut at = keys(y, if s.message { 2 } else { 1 });
+            let mut go = press(at.next()?, words, Sign::Go, true);
             if paused {
                 go = go.on_hover_text("This also starts the team again.");
             }
             if go.clicked() {
                 choice = Some(Choice::Answer);
+            }
+            if let Some(r) = at.next() {
+                let hint = "Whoever asked hears that nobody answers.";
+                if press(r, "Drop it", Sign::No, true).on_hover_text(hint).clicked() {
+                    choice = Some(Choice::Drop);
+                }
             }
         }
         self.words(ui, r.with_max_y(r.top() + foot.field), s, p);
@@ -739,6 +923,7 @@ impl Studio {
         let (caption, missing) = match s.kind {
             Kind::Question => ("Your answer", "Write your answer first"),
             Kind::Stopped => ("What to do differently, if anything", ""),
+            Kind::Stuck => ("What to add, if anything", ""),
             _ => ("What should change", "Write what should change first"),
         };
         if std::mem::take(&mut self.reviews.write) {
@@ -782,6 +967,10 @@ impl Studio {
         match (choice, sheet) {
             (Choice::Open(id), _) => self.reviews.show(&id),
             (Choice::Fold, _) => self.reviews.unfolded ^= true,
+            (Choice::More, _) => {
+                let last = self.between().last().map(|m| m["changed"].clone());
+                self.resource("teammates", json!({"before":last}));
+            }
             (Choice::List, _) => {
                 self.reviews.listed = true;
                 self.reviews.reveal = true;
@@ -805,6 +994,12 @@ impl Studio {
             (Choice::Approve, Some(s)) => self.send_verdict(s, "approve", ctx),
             (Choice::Changes, Some(s)) => self.send_verdict(s, "changes", ctx),
             (Choice::Answer, Some(s)) => self.send_verdict(s, "", ctx),
+            (Choice::Drop, Some(s)) => {
+                self.control("drop_job", "", json!({"task_id":s.card.id()}));
+                if self.pending {
+                    self.reviews.sent = id;
+                }
+            }
         }
     }
     /// Sends the owner's decision, or the answer when there is no `verdict`.
@@ -828,6 +1023,7 @@ impl Studio {
             ("approve", _) => ("decide", format!("Approved “{title}”"), "Approved!"),
             ("changes", _) => ("decide", format!("Sent back “{title}”{later}"), ""),
             (_, Kind::Question) => ("answer", format!("Answered “{title}”"), ""),
+            (_, Kind::Stuck) => ("answer", format!("Sent “{title}” again"), ""),
             _ => ("answer", format!("“{title}” goes on"), ""),
         };
         let body = if op == "decide" {
@@ -935,9 +1131,9 @@ impl Sheet {
     /// How the comic's robot stands beside its card.
     pub fn pose(&self) -> poses::Pose {
         match self.kind {
-            Kind::Question | Kind::Stopped => poses::Pose::Puzzled,
+            Kind::Question | Kind::Stopped | Kind::Stuck => poses::Pose::Puzzled,
             Kind::Review => poses::Pose::Check,
-            Kind::Answered => poses::Pose::Read,
+            Kind::Answered | Kind::Closed | Kind::Sent => poses::Pose::Read,
         }
     }
     /// Changes with the card, for what is drawn anew with each one.

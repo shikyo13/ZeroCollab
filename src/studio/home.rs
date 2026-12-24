@@ -156,10 +156,9 @@ impl Studio {
     }
     /// The next decision that waits for the owner.
     pub(super) fn waiting(&self) -> Option<Waiting> {
-        projects::waiting(&self.runtime).iter().find_map(|w| {
-            let card = self.board.all.get(field(w, "id"))?;
-            Some(Waiting::read(w, card))
-        })
+        projects::waiting(&self.runtime)
+            .iter()
+            .find_map(|w| Some(Waiting::read(w, &self.card_of(w)?)))
     }
     fn home(&self) -> Home {
         let jobs = items(&self.runtime, "jobs");

@@ -77,6 +77,20 @@ pub(crate) fn with_question(root: PathBuf, title: &str, question: &str) -> Resul
     activity(db, &id, "helper", "question", question)?;
     Ok(())
 }
+/// The same with a message from opus to the helper, which waits for its turn.
+pub(crate) fn with_message(root: PathBuf, words: &str) -> Result<String> {
+    with_question(root.clone(), "Choose a layout", "Which one?")?;
+    let mut room = Room::open(root, false)?;
+    let about = send(
+        &mut room,
+        json!({"action":"create","owner":"opus","title":"Draw the poster"}),
+    )?;
+    let c = config(&room.data.db)?;
+    let db = &room.data.db;
+    let request = ops::ticket(db, "followup", words, "opus", "helper", "", &about)?;
+    messages::ask(db, &c, request, (&about, &about), "helper", "general")?;
+    Ok(db.query_row("SELECT task FROM messages", [], |r| r.get(0))?)
+}
 pub(super) fn home() -> (tempfile::TempDir, Room) {
     let t = temporary_room().unwrap();
     let room = with_studio(t.path().join("Studio")).unwrap();

@@ -122,6 +122,44 @@ fn a_question_is_answered_where_it_is_read() {
     assert_eq!(w.words(&id), None);
 }
 
+/// A message can be read from the queue, and is put away there or here.
+#[test]
+fn a_message_opens_from_the_queue_with_its_words() {
+    let dir = temporary();
+    let path = dir.path().join("Studio");
+    let asked = "Which paper does the printer take?";
+    let id = crate::workspace::room::tests::with_message(path.clone(), asked).unwrap();
+    let mut w = Window::open(path, false, Style::Comic, false);
+    assert!(!w.app.board.all.contains_key(&id) && !w.app.waits(&id));
+    w.app.open_queue();
+    w.press("View message");
+    w.until("message", |app| app.reviews.read["id"] == id);
+    assert!(w.app.page == Page::Review && w.app.reviews.open == id);
+    assert!(w.shows(asked) && !w.shows("Approve") && !w.shows("On the board"));
+
+    // Its teammate is stopped, so it needs the owner. What is written for it
+    // stays while the room goes on.
+    w.app.control("stop", "helper", json!({}));
+    w.until("stuck message", |app| app.waits(&id));
+    w.app
+        .notes
+        .insert(id.clone(), ("Ask the printer".into(), String::new()));
+    let card = json!({"action":"create","owner":"opus","title":"Another card"});
+    w.app.change(card);
+    w.until("card", |app| app.board.all.len() == 3);
+    w.app.open_review(&id);
+    assert_eq!(w.words(&id), Some("Ask the printer"));
+    assert!(w.shows("Send again"));
+    w.press("Drop it");
+    w.until("closed message", |app| !app.waits(&id));
+    assert_eq!(w.words(&id), None);
+    assert!(w.app.error.is_empty(), "{}", w.app.error);
+    // It can still be read, and says what became of it.
+    w.app.open_task(&id, 0);
+    w.until("its end", |app| app.reviews.read["kind"] == "closed");
+    assert!(w.shows(asked));
+}
+
 #[test]
 fn a_checked_result_has_two_voices() {
     let result = "Delivered by @opus\n\nDone.\n\nReviewed by @gemini\n\nIt holds.";

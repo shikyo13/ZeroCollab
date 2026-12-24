@@ -139,6 +139,7 @@ impl Studio {
                 .filter_map(|id| self.board.all.get(id))
                 .filter(|c| c.lane != 4)
                 .map(|c| field(&c.data, "title"))
+                .chain(items(t, "after_messages").iter().map(|m| field(m, "title")))
                 .collect(),
         }
     }
@@ -832,10 +833,16 @@ impl Studio {
         if !items(t, "depends_on").is_empty() {
             subhead(ui, "Prerequisites");
             for id in items(t, "depends_on").iter().filter_map(V::as_str) {
-                let known = self.board.all.get(id);
-                let name = known.map_or(id, |it| field(&it.data, "title"));
+                let known = self.board.all.get(id).map(|it| &it.data);
+                // An answer the card waits for is not on the board.
+                let message = items(t, "after_messages").iter().find(|m| m["id"] == id);
+                let name = known.or(message).map_or(id, |it| field(it, "title"));
                 if ui.link(name).clicked() {
-                    self.select(id);
+                    if message.is_some() {
+                        self.open_task(id, 0);
+                    } else {
+                        self.select(id);
+                    }
                 }
             }
         }

@@ -38,6 +38,8 @@ const GHOST_ROUND: f32 = 8.;
 /// Height of the card with the next decision, and of its lettered key.
 const DECISION: f32 = 252.;
 const DECISION_KEY: f32 = 54.;
+/// Height of the place for the way to all that waits, where that card is not.
+const WAITS: f32 = 48.;
 /// Height of the look keys at the foot, and of the keys in the top bar.
 const FOOT: f32 = 34.;
 const BAR: f32 = 36.;
@@ -148,11 +150,16 @@ impl Studio {
         let foot = self.comic_foot(ui, r, c, size);
         let entries = self.destinations().len().max(1) as f32;
         // The page of all that waits shows the same with more room.
-        let shown = size == Room::Wide && self.page != Page::Review;
+        let shown =
+            size == Room::Wide && self.page != Page::Review && self.native && !self.closed();
         let waiting = shown.then(|| self.waiting()).flatten();
         let room = foot - top;
         let card = waiting.filter(|_| room - DECISION >= ROW_LEAST * entries);
-        let taken = if card.is_some() { DECISION } else { 0. };
+        let taken = match &card {
+            Some(_) => DECISION,
+            None if shown => WAITS,
+            None => 0.,
+        };
         let step = ((room - taken) / entries).clamp(ROW_TIGHT, ROW);
         self.comic_pages(ui, r.with_min_y(top), step, c, size);
         if let Some(w) = card {
@@ -161,6 +168,30 @@ impl Studio {
                 pos2(r.right() - PAD - 1., foot - 10.),
             );
             self.comic_decision(ui, at, &w, c);
+        } else if shown {
+            let at = rect(
+                r.left() + PAD,
+                foot - WAITS + 2.,
+                r.width() - PAD * 2. - 1.,
+                BAR,
+            );
+            let words = self.waiting_words();
+            let face = self.waiting_face(&words, c);
+            if ghost(ui, at, &words, &face, c)
+                .on_hover_text(WAITING)
+                .clicked()
+            {
+                self.open_reviews();
+            }
+        }
+    }
+    /// The quiet key that leads to all that waits.
+    fn waiting_face<'a>(&self, words: &'a str, c: &Palette) -> Ghost<'a> {
+        let calls = self.waiting_count() > 0;
+        Ghost {
+            words,
+            symbol: "",
+            lamp: Some(if calls { c.red } else { c.chrome_quiet }),
         }
     }
     /// The tile with the Z, and the project beside it. Returns where the
@@ -455,18 +486,20 @@ impl Studio {
                     return;
                 }
                 self.comic_team(ui, None, status, paused, c);
+                let words = match (size, self.waiting_count()) {
+                    (Room::Compact, n) => n.to_string(),
+                    (_, 0) => "Review".into(),
+                    (_, n) => format!("Review  {n}"),
+                };
+                let face = self.waiting_face(&words, c);
+                let name = self.waiting_words();
+                if ghost_key(ui, &name, &face, c)
+                    .on_hover_text(WAITING)
+                    .clicked()
+                {
+                    self.open_reviews();
+                }
                 if size == Room::Medium {
-                    if self.waiting_count() > 0 {
-                        let words = format!("Review  {}", self.waiting_count());
-                        let face = Ghost {
-                            words: &words,
-                            symbol: "",
-                            lamp: Some(c.red),
-                        };
-                        if ghost_key(ui, &words, &face, c).clicked() {
-                            self.open_reviews();
-                        }
-                    }
                     if ui.available_width() > 300. {
                         self.roster_faces(ui, p, 5);
                     }
@@ -559,6 +592,8 @@ impl Studio {
         }
     }
 }
+/// What the way to all that waits leads to.
+const WAITING: &str = "What waits for you, and what teammates asked each other";
 /// Tilt of the decision card's heading.
 const HEADING_TILT: f32 = -0.035;
 /// The lamp of a team at work.
