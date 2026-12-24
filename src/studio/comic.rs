@@ -452,20 +452,23 @@ pub fn card_key(g: &Painter, r: Rect, press: Press, p: &Palette) -> Rect {
     body
 }
 /// A box around `at`, inked, with a hard shadow. `shape` is its corner radius
-/// and tilt.
-fn tilted_box(g: &Painter, at: Pos2, half: Vec2, shape: (f32, f32), fill: C, ink: C) {
+/// and tilt. Returns the upright bounds of all of it.
+fn tilted_box(g: &Painter, at: Pos2, half: Vec2, shape: (f32, f32), fill: C, ink: C) -> Rect {
     /// Border of a tilted box, and its shadow's offset.
     const INK: f32 = 2.5;
     const DROP: f32 = 3.;
     let (round, tilt) = shape;
     let inner = ((round - INK).max(0.), tilt);
+    let mut bounds = Rect::NOTHING;
     for (points, c) in [
         (turned(at + Vec2::splat(DROP), half, shape), ink),
         (turned(at, half, shape), ink),
         (turned(at, half - Vec2::splat(INK), inner), fill),
     ] {
+        bounds |= Rect::from_points(&points);
         g.add(Shape::convex_polygon(points, c, Stroke::NONE));
     }
+    bounds
 }
 /// How far something that asks for attention is into its nudge: mostly at
 /// rest, with a short swing now and then. Schedules the frames it needs.

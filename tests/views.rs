@@ -289,6 +289,8 @@ mod board;
 mod review;
 #[path = "views/task.rs"]
 mod task;
+#[path = "views/team.rs"]
+mod team;
 #[test]
 fn real_views() {
     let save = std::env::var_os("ZC_NATIVE_PICTURES").map(std::path::PathBuf::from);
