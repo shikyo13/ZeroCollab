@@ -615,3 +615,49 @@ fn a_field_shows_its_cursor_and_a_key_its_outline() {
         );
     }
 }
+
+#[test]
+fn a_key_keeps_its_outline_where_a_field_stood() {
+    let ctx = egui::Context::default();
+    let paint = Appearance::from_code(0).paint();
+    let mut text = String::new();
+    let mut time = 0.;
+    // The first widget of the page, and whether it has an outline.
+    let mut show = |field: bool, reach: bool| {
+        time += 0.02;
+        let input = RawInput {
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        };
+        let mut id = egui::Id::NULL;
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let first = if field {
+                    ui.text_edit_singleline(&mut text)
+                } else {
+                    ui.button("Key")
+                };
+                if reach {
+                    first.request_focus();
+                }
+                id = first.id;
+            });
+            looks::show_focus(ctx, paint);
+        });
+        let outlined = shapes_near(&out, Rect::EVERYTHING)
+            .iter()
+            .any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == paint.focus));
+        (id, outlined)
+    };
+    show(true, false);
+    let (field, at_once) = show(true, true);
+    assert!(!at_once, "the outline flashes around a field reached after it was drawn");
+    assert!(!show(true, false).1, "the field has an outline");
+
+    // Another page, with a key in the place of the field.
+    ctx.memory_mut(|m| m.surrender_focus(field));
+    let (key, _) = show(false, true);
+    assert_eq!(key, field, "the key has an id of its own, so this proves nothing");
+    assert!(show(false, false).1, "the key has no outline");
+}

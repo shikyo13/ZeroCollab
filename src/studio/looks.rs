@@ -242,10 +242,20 @@ pub fn dress(ctx: &egui::Context, shapes: &mut [egui::epaint::ClippedShape]) {
 /// sign enough.
 pub fn show_focus(ctx: &egui::Context, p: Paint) {
     let focus = ctx.memory(|m| m.focused());
-    let field = focus.filter(|id| egui::TextEdit::load_state(ctx, *id).is_some());
-    light_cursor(ctx, field);
-    if field.is_none()
-        && let Some(response) = focus.and_then(|id| ctx.read_response(id))
+    light_cursor(ctx, focus);
+    // egui asks for typed text in every frame that draws a field with the
+    // cursor. The id alone cannot tell: a key often has the one that a field
+    // had on the page before.
+    let Some(id) = focus.filter(|_| ctx.output(|o| o.ime.is_none())) else {
+        return;
+    };
+    // A field can also be given the cursor after it was drawn, so whatever was
+    // just reached shows what it is in the next frame.
+    if !ctx.memory(|m| m.had_focus_last_frame(id)) {
+        ctx.request_repaint();
+        return;
+    }
+    if let Some(response) = ctx.read_response(id)
         && response.has_focus()
         && response.interact_rect.is_positive()
     {
@@ -259,17 +269,17 @@ pub fn show_focus(ctx: &egui::Context, p: Paint) {
 }
 /// Keeps the cursor lit for a moment in a field that was just reached. egui
 /// lets it blink on from the last key pressed there, which can be in the dark.
-fn light_cursor(ctx: &egui::Context, field: Option<egui::Id>) {
-    let kept = egui::Id::new("field with the cursor");
+fn light_cursor(ctx: &egui::Context, focus: Option<egui::Id>) {
+    let kept = egui::Id::new("last reached");
     let now = ctx.input(|i| i.time);
     let (last, mut since) = ctx.data(|d| d.get_temp(kept)).unwrap_or((None, now));
-    if field != last {
+    if focus != last {
         since = now;
-        ctx.data_mut(|d| d.insert_temp(kept, (field, since)));
+        ctx.data_mut(|d| d.insert_temp(kept, (focus, since)));
     }
     let cursor = ctx.style().visuals.text_cursor.clone();
     let left = f64::from(cursor.on_duration) - (now - since);
-    let blink = field.is_none() || left <= 0.;
+    let blink = focus.is_none() || left <= 0.;
     if blink != cursor.blink {
         ctx.style_mut(|s| s.visuals.text_cursor.blink = blink);
         ctx.request_repaint();
