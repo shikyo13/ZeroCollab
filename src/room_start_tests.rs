@@ -162,7 +162,24 @@ fn a_team_of_one_provider_hears_beforehand_what_a_goal_needs() -> Result<()> {
         let sql = "SELECT state||' '||json_extract(info,'$.reason') FROM jobs";
         let held: String = room.data.db.query_row(sql, [], |r| r.get(0))?;
         assert_eq!(held, format!("failed {}", Missing::Checker.words()));
+        assert!(start::asleep(&config(&room.data.db)?["agents"]));
     }
+    Ok(())
+}
+
+/// Agents write a teammate's name with or without the sign in front.
+#[test]
+fn an_agent_marks_a_card_ready_for_a_mentioned_teammate() -> Result<()> {
+    let (_dir, mut room, folder) = new_one(true)?;
+    join(&mut room, "zoe", "opus")?;
+    join(&mut room, "ada", "opus")?;
+    goal(&mut room, "zoe", json!({"folder":folder}))?;
+    let turn = scheduler::claim_for(&mut room.data.db, 0, Some(&folder))?.unwrap();
+    let path = PathBuf::from(room.data.db.path().unwrap());
+    let card = json!({"action":"create","title":"Read the logs","owner":"@ada","next_action_state":"ready"});
+    agent::call(&path, text(&turn, "key"), "room_task", &card)?;
+    let sql = "SELECT count(*) FROM work JOIN jobs ON task=work.id WHERE owner='ada' AND actor='ada' AND state='queued'";
+    assert_eq!(room.data.db.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1);
     Ok(())
 }
 

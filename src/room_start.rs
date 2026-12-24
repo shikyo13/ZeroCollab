@@ -28,10 +28,10 @@ impl Missing {
             Self::Teammate => "Nobody is on the team yet. Add a teammate first.",
             Self::Awake => "Everyone on the team is stopped. Resume a teammate first.",
             Self::Checker => {
-                "Without a project folder, a teammate from another provider has to check the work, and none is available. Use a linked folder, or add a teammate from another provider."
+                "Without a project folder, a teammate from another provider has to check the work, and none is available. Use a linked folder, or add or resume a teammate from another provider."
             }
             Self::Reviewer => {
-                "Peer review needs a teammate from another provider, and none is available. Add one, or start without peer review."
+                "Peer review needs a teammate from another provider, and none is available. Add or resume one, or start without peer review."
             }
         }
     }
@@ -73,6 +73,12 @@ pub(crate) fn alone(agents: &V, who: &str) -> bool {
     let mut team = agents.as_object().into_iter().flat_map(|a| a.values());
     !team.any(|m| m["paused"] != true && m["engine"] != *provider)
 }
+/// Whether resuming someone brings back a provider that nobody else works with.
+pub(crate) fn asleep(agents: &V) -> bool {
+    let team = || agents.as_object().into_iter().flat_map(|a| a.values());
+    let awake = |provider: &V| team().any(|m| m["paused"] != true && m["engine"] == *provider);
+    team().any(|m| m["paused"] == true && !awake(&m["engine"]))
+}
 
 pub(super) fn check(missing: Option<Missing>) -> Result<()> {
     match missing {
@@ -103,7 +109,10 @@ pub(super) fn work_alone(db: &Connection, c: &V, cmd: &mut V, folder: &str) -> R
     }
     let owner = match cmd["owner"].as_str() {
         Some(owner) => owner.to_owned(),
-        None => db.query_row("SELECT owner FROM work WHERE id=?1", [id], |r| r.get(0))?,
+        None => db
+            .query_row("SELECT owner FROM work WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default(),
     };
     if members::member(c, &owner) && alone(&c["agents"], &owner) {
         cmd["folder"] = json!(folder);

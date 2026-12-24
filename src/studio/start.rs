@@ -26,11 +26,13 @@ impl Studio {
         self.desk.saved("role");
         self.desk.form = true;
     }
-    /// Takes a refusal away once something is being done about it.
+    /// Takes a refusal away once something is being done about it, and the
+    /// form it came from, which would cover the page that fixes it.
     fn settle(&mut self) {
         if Missing::said(&self.error).is_some() {
             self.error.clear();
         }
+        self.put_form_away();
     }
     pub(super) fn open_projects(&mut self) {
         self.settle();
@@ -68,20 +70,18 @@ impl Studio {
     }
     /// Keys that fix what is missing.
     fn fixes(&mut self, ui: &mut egui::Ui, missing: Missing) {
-        if missing == Missing::Awake {
-            if ui.button("Open Team").clicked() {
-                self.settle();
-                self.go(Page::Crew, "Team");
-            }
-            return;
-        }
         if missing == Missing::Checker
             && field(&self.settings, "repository").is_empty()
             && ui.button("Link folder").clicked()
         {
             self.open_projects();
         }
-        if ui.button("Add teammate").clicked() {
+        let stopped = missing == Missing::Awake || start::asleep(&self.runtime["agents"]);
+        if stopped && ui.button("Open Team").clicked() {
+            self.settle();
+            self.go(Page::Crew, "Team");
+        }
+        if missing != Missing::Awake && ui.button("Add teammate").clicked() {
             self.recruit();
         }
     }

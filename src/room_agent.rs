@@ -374,6 +374,9 @@ fn invoke(
                     cmd[k] = args[k].clone();
                 }
             }
+            if let Some(owner) = args["owner"].as_str().filter(|o| !o.is_empty()) {
+                cmd["owner"] = json!(owner.trim_start_matches('@'));
+            }
             match action {
                 "create" => {
                     cmd["task_id"] = V::Null;
@@ -454,12 +457,10 @@ fn invoke(
                 id.to_owned()
             } else if matches!(action, "offer" | "accept") {
                 files::guard(tx, &cmd)?;
-                let recipient = text(&cmd, "owner").trim_start_matches('@').to_owned();
                 ensure!(
-                    members::member(&c, &recipient),
+                    members::member(&c, text(&cmd, "owner")),
                     "Choose a teammate for the transfer"
                 );
-                cmd["owner"] = json!(recipient);
                 if action == "offer" {
                     cmd["action"] = json!("delegate");
                     ensure!(
