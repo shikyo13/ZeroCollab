@@ -4,6 +4,9 @@ use super::{super::board_view::CardFace, *};
 use design::{alpha, rect};
 use std::sync::Arc;
 
+/// Margins of a column: at its sides and its foot, and over a heading.
+const SIDE: i8 = 8;
+const CAPTIONED: i8 = 3;
 /// Lettering of a column's heading.
 const HEADING: f32 = 20.;
 /// Strength of the owner's colour in a card, by day and by night.
@@ -121,10 +124,8 @@ impl CardText<'_> {
 /// Room between a column's edge and its cards. A caption stands on the top line
 /// itself, and without one the cards keep off that line as well.
 pub fn inside(captioned: bool) -> Margin {
-    const SIDE: i8 = 8;
-    const CAPTION: i8 = 3;
     Margin {
-        top: if captioned { CAPTION } else { SIDE },
+        top: if captioned { CAPTIONED } else { SIDE },
         ..Margin::same(SIDE)
     }
 }
@@ -140,7 +141,9 @@ pub fn column(g: &Painter, zone: Rect, over: bool, p: Paint) {
 /// Column title as a caption box with its count.
 pub fn heading(g: &Painter, r: Rect, name: &str, n: usize, roll: (f32, f32), p: Paint) {
     let c = Palette::new(p.look);
-    let band = Rect::from_min_max(r.min + vec2(-8., -3.), r.max + vec2(8., -1.));
+    // It fills the column's margin up to the line around it.
+    let (side, top) = (f32::from(SIDE), f32::from(CAPTIONED));
+    let band = Rect::from_min_max(r.min - vec2(side, top), r.max + vec2(side, -1.));
     g.rect(band, 0., c.caption, (LINE_INK, c.ink), StrokeKind::Inside);
     let y = band.center().y;
     design::label(g, band.left() + 13., y, name, lettering(HEADING), c.ink);

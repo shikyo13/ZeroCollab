@@ -149,3 +149,31 @@ fn columns_in_the_usual_window() {
 fn a_column_in_the_smallest_window() {
     at_scales("small", SMALL, &[1.]);
 }
+
+/// The wheel stops at the last card of a full column, and moves nothing in a
+/// column whose cards all fit.
+#[test]
+fn a_column_ends_with_its_last_card() {
+    const SHORT: usize = 1;
+    let window = vec2(1400., 900.);
+    let mut h = ready(columns(look(Style::Comic, false, false)), false, window);
+    h.state_mut().detach();
+    h.run_steps(8);
+    for (lane, to_end) in [(SHORT, 0.), (SCROLLED, 1e5)] {
+        let at = pos2(first(&h, lane).unwrap().center().x, window.y / 2.);
+        let last = |h: &Harness<'_, Studio>| {
+            let bottom = |n| {
+                let named = title(lane, n);
+                let cards = h.query_all_by_label(&named);
+                cards.map(|card| card.rect().bottom()).reduce(f32::max)
+            };
+            (0..CARDS[lane].1).filter_map(bottom).reduce(f32::max)
+        };
+        wheel(&mut h, at, to_end);
+        let end = last(&h);
+        for _ in 0..3 {
+            wheel(&mut h, at, 100.);
+            assert_eq!(last(&h), end, "{} moves on", CARDS[lane].0);
+        }
+    }
+}

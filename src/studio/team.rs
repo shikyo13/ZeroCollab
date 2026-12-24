@@ -1,7 +1,7 @@
 //! The Team page: how each agent is set up, and what its controls change.
 //! Each look draws an agent and answers with the control that was used.
 use super::{crew::Look, dashboard::sentence, *};
-use egui::{Rect, Ui, vec2};
+use egui::{Rect, Ui, Vec2, vec2};
 
 /// Providers by the name the room keeps, and the name people know.
 pub const ENGINES: [(&str, &str); 4] = [
@@ -129,10 +129,93 @@ impl Grid {
             tallest,
         }
     }
+    /// Columns on a page of this width, at most `most`.
+    fn columns(&self, width: f32, most: usize) -> usize {
+        let fit = (width + self.gap) / (self.narrowest + self.gap);
+        (fit as usize).clamp(1, most)
+    }
+    /// The first `n` cells of this height on `page`, left to right and down.
+    fn cells(&self, page: Rect, columns: usize, height: f32, n: usize) -> Vec<Rect> {
+        let gaps = self.gap * (columns - 1) as f32;
+        let size = vec2((page.width() - gaps) / columns as f32, height);
+        let step = size + Vec2::splat(self.gap);
+        (0..n)
+            .map(|i| {
+                let at = step * vec2((i % columns) as f32, (i / columns) as f32);
+                Rect::from_min_size(page.min + at, size)
+            })
+            .collect()
+    }
+    /// Places for `n` teammates on `page`, and after them the one where the
+    /// team grows. One more column than usual is better than scrolling.
+    fn team(&self, page: Rect, n: usize, opening: Option<&Opening>) -> Places {
+        let places = |most| self.abreast(self.columns(page.width(), most), page, n, opening);
+        let usual = places(COLUMNS);
+        if usual.fits {
+            return usual;
+        }
+        Some(places(COLUMNS + 1))
+            .filter(|p| p.fits)
+            .unwrap_or(usual)
+    }
+    /// The same with this many columns. Teammates give up height so that all
+    /// of it is in sight. Where that is not enough the page scrolls, and they
+    /// are as tall as it allows.
+    fn abreast(&self, columns: usize, page: Rect, n: usize, opening: Option<&Opening>) -> Places {
+        let rows = n.div_ceil(columns);
+        // After a full row the opening has one of its own.
+        let own = n.is_multiple_of(columns);
+        let low = own && opening.is_some_and(|o| page.width() >= o.line);
+        let tall = opening.map_or(0., |o| if low { o.low } else { o.stacked });
+        let mut taken = self.gap * rows.saturating_sub(1) as f32;
+        if own && opening.is_some() {
+            taken += self.gap + tall;
+        }
+        let share = (page.height() - taken) / rows.max(1) as f32;
+        let fits = share >= self.shortest;
+        let height = if fits { share } else { page.height() };
+        let height = height.clamp(self.shortest, self.tallest);
+        let mut mates = self.cells(page, columns, height, n + 1);
+        let next = mates.pop().filter(|_| opening.is_some());
+        let opening = next.map(|cell| {
+            let width = if low { page.width() } else { cell.width() };
+            Rect::from_min_size(cell.min, vec2(width, tall))
+        });
+        Places {
+            mates,
+            opening,
+            low,
+            fits,
+        }
+    }
+}
+/// The place where a team grows. It is only as tall as what is in it.
+pub struct Opening {
+    /// Height with everything under each other, as it is beside a teammate.
+    pub stacked: f32,
+    /// Height with everything in one line, for a row of its own.
+    pub low: f32,
+    /// Width of that line. A narrower row gets the other one.
+    pub line: f32,
+}
+/// Where everything on the page of a team goes.
+struct Places {
+    mates: Vec<Rect>,
+    opening: Option<Rect>,
+    /// Whether the opening has everything in one line.
+    low: bool,
+    /// Whether the page shows all of it without scrolling.
+    fits: bool,
+}
+impl Places {
+    fn bottom(&self) -> Option<f32> {
+        let all = self.mates.last().into_iter().chain(&self.opening);
+        all.map(|r| r.bottom()).reduce(f32::max)
+    }
 }
 /// Width of the form that sets up an agent.
 const FORM: f32 = 500.;
-/// Most agents side by side.
+/// Most agents side by side, unless one more spares the scrolling.
 const COLUMNS: usize = 4;
 /// Teams larger than this get a field to search them.
 const SEARCHED: usize = 6;
@@ -235,11 +318,20 @@ impl Studio {
             Style::Console => console::team::GRID,
         };
         let titled = p.comic() || searched || !self.native;
-        // The key for presets stands over the team unless that would push the
-        // team out of a low window. Then it is in the last place.
-        let over = self.native
-            && !self.nobody()
-            && (titled || ui.available_height() >= grid.shortest + TOP);
+        let opening = |over: bool| {
+            self.native.then(|| match p.look.style {
+                Style::Comic => comic::team::OPENING,
+                Style::Console => console::team::opening(!over),
+            })
+        };
+        // The key for presets stands over the team unless that would push
+        // something out of a low window. Then it is in the last place.
+        let page = sheet(ui);
+        let lower = page.with_min_y(page.top() + TOP);
+        let fits = |page, over| grid.team(page, roster.len(), opening(over).as_ref()).fits;
+        let scrolls = !fits(page, false) && lower.height() >= grid.shortest;
+        let over = self.native && !self.nobody() && (titled || fits(lower, true) || scrolls);
+        let opening = opening(over);
         let mut grow = None;
         if titled || over {
             ui.horizontal(|ui| {
@@ -294,10 +386,13 @@ impl Studio {
                     };
                     return;
                 }
-                let places = mates.len() + usize::from(self.native);
-                let cells = place(ui, &grid, places);
+                let page = sheet(ui);
+                let places = grid.team(page, mates.len(), opening.as_ref());
+                if let Some(bottom) = places.bottom() {
+                    fill(ui, page, bottom);
+                }
                 let art = self.art();
-                for (i, (mate, r)) in mates.iter().zip(&cells).enumerate() {
+                for (i, (mate, r)) in mates.iter().zip(&places.mates).enumerate() {
                     if !ui.is_rect_visible(*r) {
                         continue;
                     }
@@ -308,10 +403,11 @@ impl Studio {
                     };
                     chosen = chosen.take().or(act.map(|a| (mate.name.clone(), a)));
                 }
-                if let Some(r) = cells.get(mates.len()) {
+                if let Some(r) = places.opening {
+                    let low = places.low;
                     let pressed = match p.look.style {
-                        Style::Comic => comic::team::recruit(ui, *r, p),
-                        Style::Console => console::team::slot(ui, *r, !over, p),
+                        Style::Comic => comic::team::recruit(ui, r, low, p),
+                        Style::Console => console::team::slot(ui, r, low, !over, p),
                     };
                     grow = pressed.or(grow.take());
                 }
@@ -382,25 +478,23 @@ fn tailored(info: &V) -> bool {
         || !field(info, "effort").trim().is_empty()
         || info["env_account"] == true
 }
+/// The part of a page that cards can fill.
+fn sheet(ui: &Ui) -> Rect {
+    // Shadows reach a little past the last column and row.
+    let size = ui.available_size() - vec2(8., 12.);
+    Rect::from_min_size(ui.cursor().min + vec2(1., 1.), size)
+}
+/// Goes on under cards that fill `page` down to `bottom`.
+fn fill(ui: &mut Ui, page: Rect, bottom: f32) {
+    ui.advance_cursor_after_rect(page.with_max_y(bottom + 8.));
+}
 /// A place for each of `n` cards, left to right and down.
 pub fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
-    // Shadows reach a little past the last column.
-    let width = ui.available_width() - 8.;
-    let fit = ((width + grid.gap) / (grid.narrowest + grid.gap)) as usize;
-    let columns = fit.clamp(1, COLUMNS);
-    let w = (width - grid.gap * (columns - 1) as f32) / columns as f32;
-    let h = (ui.available_height() - 12.).clamp(grid.shortest, grid.tallest);
-    let start = ui.cursor().min + vec2(1., 1.);
-    let cells: Vec<Rect> = (0..n)
-        .map(|i| {
-            let (row, column) = (i / columns, i % columns);
-            let at = vec2(column as f32 * (w + grid.gap), row as f32 * (h + grid.gap));
-            Rect::from_min_size(start + at, vec2(w, h))
-        })
-        .collect();
+    let page = sheet(ui);
+    let height = page.height().clamp(grid.shortest, grid.tallest);
+    let cells = grid.cells(page, grid.columns(page.width(), COLUMNS), height, n);
     if let Some(last) = cells.last() {
-        let end = egui::pos2(start.x + width, last.bottom() + 8.);
-        ui.advance_cursor_after_rect(Rect::from_min_max(start, end));
+        fill(ui, page, last.bottom());
     }
     cells
 }
@@ -408,6 +502,41 @@ pub fn place(ui: &mut Ui, grid: &Grid, n: usize) -> Vec<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Whatever the window and the team, nothing lies on something else, and a
+    /// page that can show all of it does.
+    #[test]
+    fn the_place_to_grow_is_as_tall_as_its_words_and_in_sight() {
+        let looks = [
+            (comic::team::GRID, comic::team::OPENING),
+            (console::team::GRID, console::team::opening(false)),
+            (console::team::GRID, console::team::opening(true)),
+        ];
+        for (grid, opening) in looks {
+            for (width, height) in [(240., 380.), (520., 380.), (1150., 760.), (2540., 1280.)] {
+                let page = Rect::from_min_size(egui::pos2(7., 9.), vec2(width, height));
+                for n in 0..=9 {
+                    let at = format!("{n} on {page}");
+                    let places = grid.team(page, n, Some(&opening));
+                    let last = places.opening.unwrap();
+                    assert_eq!(places.mates.len(), n, "{at}");
+                    assert!(last.height() <= opening.stacked.max(opening.low), "{at}");
+                    assert!(page.x_range().contains(last.right() - 0.1), "{at}");
+                    for r in &places.mates {
+                        assert!(r.width() >= grid.narrowest.min(width), "{at}");
+                        assert!(!r.expand(1.).intersects(last), "{at}");
+                        assert!((grid.shortest..=grid.tallest).contains(&r.height()), "{at}");
+                    }
+                    if places.fits {
+                        assert!(places.bottom().unwrap() <= page.bottom() + 0.1, "{at}");
+                    }
+                }
+                // On the largest page, two rows and the place after them.
+                if width > 2000. {
+                    assert!((0..=9).all(|n| grid.team(page, n, Some(&opening)).fits));
+                }
+            }
+        }
+    }
     #[test]
     fn another_provider_asks_before_it_drops_a_choice() {
         let mut app = Studio::new(Source::Room {

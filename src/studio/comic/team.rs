@@ -5,7 +5,7 @@ use super::{
         home::Art,
         poses::{Pose, Robot},
         presets, start,
-        team::{Act, Grid, Grow, Mate, Setup, effort_name},
+        team::{Act, Grid, Grow, Mate, Opening, Setup, effort_name},
         turning::turned,
     },
     *,
@@ -18,6 +18,12 @@ pub const GRID: Grid = Grid {
     gap: 18.,
     shortest: 604.,
     tallest: 700.,
+};
+/// The empty place at the end of the team.
+pub const OPENING: Opening = Opening {
+    stacked: 216.,
+    low: 88.,
+    line: 470.,
 };
 /// The page of a team that has nobody yet.
 pub const INVITING: Grid = Grid::whole(440., 620.);
@@ -46,8 +52,9 @@ const AFTER: f32 = 5.;
 const GROUP: f32 = 21.;
 const OPTION: f32 = 16.;
 const OPTION_HEIGHT: f32 = 31.;
-/// Room beside the words.
+/// Room beside the words, and between the name and the first of them.
 const PAD: f32 = 13.;
+const UNDER_NAME: f32 = 4.;
 
 /// Position of a turn at `t` from 0 to 1, swinging past the end and back.
 fn swing(t: f32) -> f32 {
@@ -134,7 +141,7 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
     }
     g.hline(picture.x_range(), picture.bottom(), (3., c.ink));
     g.rect_stroke(frame, FRAME_ROUND, (3., c.ink), StrokeKind::Inside);
-    nameplate(
+    let plate = nameplate(
         g,
         pos2(frame.center().x, picture.bottom()),
         frame.width(),
@@ -143,7 +150,7 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
     );
 
     let area = Rect::from_min_max(
-        pos2(frame.left() + PAD, picture.bottom() + 28.),
+        pos2(frame.left() + PAD, plate.bottom() + UNDER_NAME),
         frame.max - Vec2::splat(10.),
     );
     // Every row has a line. Long values take a second one while the card has
@@ -181,11 +188,12 @@ fn front(ui: &Ui, r: Rect, mate: &Mate, art: &Art, p: Paint, c: &Palette) -> Opt
     }
     turn_key(ui, frame, "Turn over", mate, c).then_some(Act::Turn)
 }
-/// The tilted yellow plate with the agent's name.
-fn nameplate(g: &Painter, at: Pos2, width: f32, name: &str, c: &Palette) {
+/// The tilted yellow plate with the agent's name. The wider it is, the lower
+/// its left end hangs. Returns its upright bounds.
+fn nameplate(g: &Painter, at: Pos2, width: f32, name: &str, c: &Palette) -> Rect {
     const TILT: f32 = -0.035;
     let half = vec2(width / 2. - 12., 19.);
-    tilted_box(g, at, half, (0., TILT), c.yellow, c.ink);
+    let plate = tilted_box(g, at, half, (0., TILT), c.yellow, c.ink);
     let mut size = NAME;
     let mut words = g.layout_job(lettered(name, size, c.ink, 0.06));
     if words.size().x > half.x * 2. - 16. {
@@ -194,6 +202,7 @@ fn nameplate(g: &Painter, at: Pos2, width: f32, name: &str, c: &Palette) {
     }
     let origin = at - words.size() / 2.;
     g.add(TextShape::new(origin, words, c.ink).with_angle_and_anchor(TILT, Align2::CENTER_CENTER));
+    plate
 }
 /// A lettered label with its value written after it. Returns its height.
 #[allow(clippy::too_many_arguments)]
@@ -451,8 +460,14 @@ fn keys(ui: &Ui, frame: Rect, mate: &Mate, c: &Palette) -> Option<Act> {
     key(left.translate(vec2(half + 7., 0.)), word, kind).then_some(Act::Halt)
 }
 
-/// The empty place at the end of the team.
-pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> Option<Grow> {
+/// The empty place at the end of the team: the shout over its key, or beside
+/// it in a `low` one.
+pub fn recruit(ui: &mut Ui, r: Rect, low: bool, p: Paint) -> Option<Grow> {
+    const SHOUT: f32 = 44.;
+    const KEY: Vec2 = vec2(188., 48.);
+    /// Tilt of the shout in a low place, and the room between it and the key.
+    const TILT: f32 = -0.06;
+    const BESIDE: f32 = 30.;
     let c = Palette::new(p.look);
     let r = Rect::from_min_max(r.min, r.max - Vec2::splat(SHADOW)).shrink(2.);
     let edge = Stroke::new(4_f32, alpha(c.words, if c.day() { 90 } else { 64 }));
@@ -467,20 +482,23 @@ pub fn recruit(ui: &mut Ui, r: Rect, p: Paint) -> Option<Grow> {
         .extend(Shape::dashed_line(&corners, edge, 13., 8.));
     let middle = r.center();
     let g = ui.painter();
-    sound_effect(g, middle - vec2(0., 74.), "New", 44., c.yellow, &c);
-    sound_effect(g, middle - vec2(0., 28.), "recruit?", 44., c.yellow, &c);
-    let body = Rect::from_center_size(middle + vec2(0., 48.), vec2(r.width().min(212.) - 24., 48.));
-    pow_at(
-        ui,
-        body,
-        "Add teammate",
-        "Add teammate",
-        Pow::Yellow,
-        22.,
-        &c,
-    )
-    .clicked()
-    .then_some(Grow::Add)
+    let key = if low {
+        const WORDS: &str = "New recruit?";
+        let words = g.layout_job(lettered(WORDS, SHOUT, c.yellow, 0.03)).size();
+        let left = middle.x - (words.x + BESIDE + KEY.x) / 2.;
+        let at = pos2(left + words.x / 2., middle.y);
+        effect(g, at, WORDS, SHOUT, c.yellow, TILT, &c);
+        pos2(left + words.x + BESIDE + KEY.x / 2., middle.y - 2.)
+    } else {
+        sound_effect(g, middle - vec2(0., 63.), "New", SHOUT, c.yellow, &c);
+        sound_effect(g, middle - vec2(0., 17.), "recruit?", SHOUT, c.yellow, &c);
+        middle + vec2(0., 58.)
+    };
+    let body = Rect::from_center_size(key, KEY.min(r.size() - vec2(24., 0.)));
+    let name = "Add teammate";
+    pow_at(ui, body, name, name, Pow::Yellow, 22., &c)
+        .clicked()
+        .then_some(Grow::Add)
 }
 
 /// The whole page of a team that has nobody yet. With `known` teams kept as

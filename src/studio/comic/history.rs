@@ -6,6 +6,7 @@ use super::{
         home::Art,
         story::Event,
     },
+    speech::Teller,
     *,
 };
 use design::{alpha, hit, rect};
@@ -43,9 +44,8 @@ pub fn draw(
         return act;
     }
     act = strip(ui, past, p, &c).or(act);
-    let r = design::block(ui, PANEL + spare * 0.4);
     if let Some(e) = past.event() {
-        act = moment(ui, r.with_max_x(r.right() - 4.), e, past, art, &c).or(act);
+        act = moment(ui, PANEL + spare * 0.4, e, past, art, &c).or(act);
     }
     act
 }
@@ -203,8 +203,9 @@ fn who(g: &Painter, at: Pos2, size: f32, e: &Event, past: &Past, p: Paint, c: &P
     }
 }
 
-/// The chosen event, told by whoever did it.
-fn moment(ui: &mut Ui, r: Rect, e: &Event, past: &Past, art: &Art, c: &Palette) -> Option<Act> {
+/// The chosen event, told by whoever did it, in a panel as high as `usual` or
+/// as its words need.
+fn moment(ui: &mut Ui, usual: f32, e: &Event, past: &Past, art: &Art, c: &Palette) -> Option<Act> {
     const KEYS: f32 = 38.;
     let mut said = e.says();
     if !e.title.is_empty() && !said.contains(&e.title) {
@@ -214,12 +215,18 @@ fn moment(ui: &mut Ui, r: Rect, e: &Event, past: &Past, art: &Art, c: &Palette) 
         who: &e.who,
         look: (e.who != "user").then(|| past.crew.look(&e.who)),
         pose: e.beat.pose(),
-        caption: &format!("{}, {}, {}", past.when(e), people(e), e.beat.name()),
-        said: &said,
+        caption: format!("{}, {}, {}", past.when(e), people(e), e.beat.name()),
+        said,
+        id: egui::Id::new(("moment", e.id)),
+        usual,
         keys_beside: 0.,
         keys_below: KEYS + 24.,
     };
-    let mut x = told(ui, r, &teller, art, c);
+    let width = ui.available_width() - 4.;
+    let high = teller.height(ui.painter(), width, c).max(usual);
+    let r = design::block(ui, high);
+    let r = r.with_max_x(r.left() + width);
+    let mut x = teller.tell(ui, r, art, c);
 
     let mut act = None;
     let mut key = |name: &str, kind: Pow, wide: f32, act_now: Act, free: bool| {
