@@ -2,6 +2,7 @@
 //! a saved copy, and the burst after an approval while motion is off.
 use super::*;
 use eframe::egui::{Vec2, vec2};
+use zerocollab::studio::Page;
 
 /// The path of a saved copy, as long as they get.
 const PATH: &str = "C:/Users/You/AppData/Local/ZeroCollab/Exports/3f9a1c07be-cold-start-trace-of-the-second-round.txt";
@@ -71,6 +72,18 @@ fn moves(name: &str, look: Appearance) {
     h.run_steps(60);
     shot(&mut h, &format!("{name}-still-after"));
 }
+/// The last card is approved: the burst has the page to itself, and only then
+/// is it said that nothing waits any more.
+fn last_approval(name: &str, look: Appearance) {
+    for (moving, kind) in [(true, "last"), (false, "last-still")] {
+        let mut h = window(look, WIDE, moving);
+        h.state_mut().page = Page::Review;
+        h.state_mut().congratulate();
+        h.state_mut().runtime["waiting"] = json!([]);
+        film(&mut h, &format!("{name}-{kind}"), 90, 5);
+        h.get_by_label("Open the board");
+    }
+}
 #[test]
 fn comic_confirmations() {
     everywhere("comic", look(Style::Comic, true, false));
@@ -90,6 +103,14 @@ fn console_black_confirmations() {
 #[test]
 fn comic_confirmation_moves() {
     moves("comic", look(Style::Comic, true, false));
+}
+#[test]
+fn comic_last_approval() {
+    last_approval("comic", look(Style::Comic, true, false));
+}
+#[test]
+fn console_last_approval() {
+    last_approval("console", look(Style::Console, false, false));
 }
 #[test]
 fn console_confirmation_moves() {

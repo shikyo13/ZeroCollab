@@ -2,11 +2,14 @@
 //! thirty of them, short and very long texts, in both looks and all sizes.
 use super::*;
 use eframe::egui::{Vec2, vec2};
+use zerocollab::studio::Page;
 
 /// A card as the room publishes it, with its entry on the list of what waits.
 struct Waits {
     title: &'static str,
     who: &'static str,
+    /// Somebody else who asked or wrote on the card.
+    other: &'static str,
     kind: &'static str,
     /// What the agent wrote, unless a result was handed in.
     text: String,
@@ -20,6 +23,7 @@ fn asks(kind: &'static str, title: &'static str, who: &'static str, text: &str) 
     Waits {
         title,
         who,
+        other: "",
         kind,
         text: text.into(),
         result: None,
@@ -60,6 +64,10 @@ fn every_kind() -> Vec<Waits> {
     changed.handed_in = true;
     let mut files = result("Read the index once", "codex", "The index is read once.");
     files.path = "src/index/read.rs";
+    let by_other = |card: Waits| Waits {
+        other: "codex",
+        ..card
+    };
     vec![
         asks(
             "question",
@@ -94,6 +102,21 @@ fn every_kind() -> Vec<Waits> {
             "opus",
             "@codex is stopped.",
         ),
+        by_other(asks(
+            "question",
+            "Name the export",
+            "opus",
+            "Should the file carry the date or the number of the run?",
+        )),
+        by_other(asks("question", "Sort the archive", "gemini", "")),
+        by_other(asks(
+            "review",
+            "Clear the old index",
+            "opus",
+            "The old index is gone. I kept a copy until Friday.",
+        )),
+        // It stands still for a teammate, so nobody waits for the owner.
+        asks("held", "Order the archive boxes", "gemini", ""),
         message(
             "answered",
             "followup · Check the sum of table two",
@@ -127,7 +150,7 @@ fn project(cards: &[Waits]) -> Studio {
             closed.push(w.sent(&id, at));
             continue;
         }
-        let asked = matches!(w.kind, "question" | "stopped");
+        let asked = matches!(w.kind, "question" | "stopped" | "held");
         tasks.push(json!({"id":id,"title":w.title,"owner":w.who,"priority":i%5+1,"updated":at,
             "status":if asked{"blocked"}else{"review"},
             "details":"Use the same inputs for both runs and compare each one with its paired control.",
@@ -137,8 +160,19 @@ fn project(cards: &[Waits]) -> Studio {
             "submitted":w.handed_in.then_some("5f1c"),"evidence":w.result,"reviewer":w.handed_in.then_some("user"),
             "updates":[{"id":2,"by":w.who,"kind":"update","text":"The first runs are through.","time":at-600.},
                 {"id":1,"by":"user","kind":"create","text":w.title,"time":at-1800.}]}));
+        if w.kind == "held" {
+            continue;
+        }
         let text = (!w.text.is_empty()).then_some(&w.text);
-        let entry = json!({"id":id,"kind":w.kind,"by":w.who,"at":at,"text":text});
+        let mut entry = json!({"id":id,"kind":w.kind,"by":w.who,"at":at,"text":text});
+        match w.kind {
+            _ if w.other.is_empty() => {}
+            "question" => {
+                entry["by"] = json!(w.other);
+                entry["goes_on"] = json!(w.who);
+            }
+            _ => entry["wrote"] = json!(w.other),
+        }
         waiting.push(entry);
     }
     app.apply_preview(json!({"type":"project_state","data":{"stream_id":"preview","project_id":"lab","rev":90,"tasks":tasks}}));
@@ -155,7 +189,7 @@ fn opened(app: Studio, look: Appearance, size: Vec2) -> Harness<'static, Studio>
     app.set_appearance(look);
     let mut h = ready(app, pictures().is_some(), size);
     h.state_mut().detach();
-    h.state_mut().page = zerocollab::studio::Page::Review;
+    h.state_mut().page = Page::Review;
     h.run_steps(8);
     h
 }
@@ -191,15 +225,50 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
     let cards = every_kind();
     let mut h = opened(project(&cards), look, size);
     let narrow = h.query_by_label("All waiting").is_some();
-    for (i, (keys, state)) in [
-        (&["Send answer"][..], "question"),
-        (&["Go on"], "stopped"),
-        (&["Approve", "Request changes"], "checked"),
-        (&["Approve", "Request changes"], "no-file"),
-        (&["Approve", "Request changes"], "failed-check"),
-        (&["Look at the change"], "files"),
-        (&["Send answer", "Drop it"], "message-question"),
-        (&["Send again", "Drop it"], "message-stuck"),
+    for (i, (keys, state, says)) in [
+        (&["Send answer"][..], "question", "waits for your answer"),
+        (&["Go on"], "stopped", "Codex stopped"),
+        (&["Approve", "Request changes"], "checked", "Opus is done"),
+        (
+            &["Approve", "Request changes"],
+            "no-file",
+            "You can still decide",
+        ),
+        (
+            &["Approve", "Request changes"],
+            "failed-check",
+            "Codex says it is done",
+        ),
+        (
+            &["Look at the change"],
+            "files",
+            "Codex changed src/index/read.rs",
+        ),
+        (
+            &["Send answer", "Drop it"],
+            "message-question",
+            "to go on with what Opus asked",
+        ),
+        (
+            &["Send again", "Drop it"],
+            "message-stuck",
+            "has no answer",
+        ),
+        (
+            &["Send answer"],
+            "asked-by-another",
+            "Codex asks you something. Opus goes on with your answer.",
+        ),
+        (
+            &["Send answer"],
+            "nothing-written",
+            "Nothing was written with it.",
+        ),
+        (
+            &["Approve", "Request changes"],
+            "written-by-another",
+            "No file was attached",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -211,12 +280,30 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
         for key in keys {
             in_view(&h, key);
         }
-        let note = h.query_by_label_contains("No file was attached").is_some();
-        assert_eq!(note, state == "no-file", "{state}");
+        let found = |words: &str| h.query_by_label_contains(words).is_some();
+        // The console types it out, so it may take a moment.
+        assert!(found(says) || look.style == Style::Console, "{state}");
+        let note = found("No file was attached");
+        assert_eq!(
+            note,
+            matches!(state, "no-file" | "written-by-another"),
+            "{state}"
+        );
         let locked = h.query_by_label_contains("cannot be approved").is_some();
         assert_eq!(locked, state == "failed-check", "{state}");
         let board = h.query_by_label("On the board").is_some();
         assert_eq!(board, !cards[i].message, "{state}");
+    }
+
+    // A press without words says what is missing, where it is missing.
+    for (i, key, state) in [
+        (0, "Send answer", "answer"),
+        (2, "Request changes", "changes"),
+    ] {
+        pick(&mut h, cards[i].title, narrow);
+        h.get_by_label(key).click();
+        shot(&mut h, &format!("{name}-missing-{state}"));
+        in_view(&h, key);
     }
 
     // What teammates asked each other can be read, and nothing is to decide.
@@ -233,10 +320,18 @@ fn every_card(name: &str, look: Appearance, size: Vec2) {
     h.get_by_label(between.title).scroll_to_me();
     h.run_steps(20);
     pick(&mut h, between.title, narrow);
-    shot(&mut h, &format!("{name}-9-between"));
+    shot(&mut h, &format!("{name}-12-between"));
     in_view(&h, "Copy text");
     assert!(h.query_by_label("Approve").is_none() && h.query_by_label("On the board").is_none());
     assert!(h.query_by_label_contains(ASKED).is_some());
+}
+/// The same cards on the board and at home: only those that wait say so.
+fn elsewhere(name: &str, look: Appearance, size: Vec2) {
+    let mut h = opened(project(&every_kind()), look, size);
+    for (page, place) in [(Page::Board, "board"), (Page::Overview, "home")] {
+        h.state_mut().page = page;
+        shot(&mut h, &format!("{name}-{place}"));
+    }
 }
 /// None, one and thirty cards, and a text far longer than the window.
 fn every_amount(name: &str, look: Appearance, size: Vec2) {
@@ -275,7 +370,7 @@ fn the_page_is_a_press_away_when_nothing_waits() {
     for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
         for (size, room) in [(WIDE, "wide"), (MEDIUM, "medium"), (SMALL, "small")] {
             let mut h = opened(project(&[]), look(style, true, false), size);
-            h.state_mut().page = zerocollab::studio::Page::Board;
+            h.state_mut().page = Page::Board;
             h.run_steps(8);
             shot(&mut h, &format!("way-{name}-{room}"));
             let way = if style == Style::Comic {
@@ -286,10 +381,7 @@ fn the_page_is_a_press_away_when_nothing_waits() {
             in_view(&h, way);
             h.get_by_label(way).click();
             h.run_steps(8);
-            assert!(
-                h.state().page == zerocollab::studio::Page::Review,
-                "{name} {room}"
-            );
+            assert!(h.state().page == Page::Review, "{name} {room}");
         }
     }
 }
@@ -306,24 +398,28 @@ const HUGE: Vec2 = vec2(3440., 1376.);
 fn comic_review() {
     let look = look(Style::Comic, false, false);
     every_card("review-comic", look, WIDE);
+    elsewhere("review-comic", look, WIDE);
     every_amount("review-comic", look, WIDE);
 }
 #[test]
 fn comic_night_review() {
     let look = look(Style::Comic, true, true);
     every_card("review-comic-night", look, MEDIUM);
+    elsewhere("review-comic-night", look, MEDIUM);
     every_amount("review-comic-night", look, HUGE);
 }
 #[test]
 fn console_review() {
     let look = look(Style::Console, true, false);
     every_card("review-console", look, WIDE);
+    elsewhere("review-console", look, WIDE);
     every_amount("review-console", look, WIDE);
 }
 #[test]
 fn console_black_review() {
     let look = look(Style::Console, false, false);
     every_card("review-console-black", look, MEDIUM);
+    elsewhere("review-console-black", look, MEDIUM);
     every_amount("review-console-black", look, HUGE);
 }
 #[test]
@@ -331,6 +427,7 @@ fn small_review() {
     for (name, style) in [("comic", Style::Comic), ("console", Style::Console)] {
         let look = look(style, true, false);
         every_card(&format!("review-{name}-small"), look, SMALL);
+        elsewhere(&format!("review-{name}-small"), look, SMALL);
         every_amount(&format!("review-{name}-small"), look, SMALL);
     }
 }
