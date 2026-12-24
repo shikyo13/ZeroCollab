@@ -377,3 +377,123 @@ fn queues_from_version_1_1_1_go_on() -> Result<()> {
     assert_eq!(goal.next()?.unwrap()["provider"], "codex");
     Ok(())
 }
+
+#[test]
+fn results_wake_the_lead_before_its_own_wait_is_over() -> Result<()> {
+    // The teammate may finish after the lead's turn or while it still runs.
+    for during in [false, true] {
+        let mut goal = Goal::start("Compare both runs")?;
+        let lead = goal.next()?.unwrap();
+        goal.hand_out(&lead, json!([{"to":"gemini","title":"First run"}]))?;
+        let worker = goal.next()?.unwrap();
+        if during {
+            goal.end(&worker, "finish")?;
+        }
+        let wait = json!({"action":"continue","wait_seconds":1800});
+        goal.tool(&lead, "room_turn", wait.clone())?;
+        goal.reply(&lead)?;
+        if !during {
+            assert!(goal.next()?.is_none());
+            goal.end(&worker, "finish")?;
+        }
+        let lead = goal.next()?.context("The result wakes the lead")?;
+        assert_eq!(lead["provider"], "codex");
+        // Once it knows every result, its own wait counts again.
+        goal.tool(&lead, "room_turn", wait)?;
+        goal.reply(&lead)?;
+        assert!(goal.next()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lead_cannot_block_the_goal_while_assignments_are_at_work() -> Result<()> {
+    let mut goal = Goal::start("Compare both runs")?;
+    let lead = goal.next()?.unwrap();
+    // This choice is older than the hand-out and still must not count.
+    goal.tool(
+        &lead,
+        "room_turn",
+        json!({"action":"block","text":"Waiting for gemini"}),
+    )?;
+    for title in ["First run", "Second run"] {
+        goal.tool(
+            &lead,
+            "room_task",
+            json!({"action":"delegate","owner":"gemini","title":title}),
+        )?;
+    }
+    goal.reply(&lead)?;
+    let first = goal.next()?.unwrap();
+    goal.steer("Report the median")?;
+    let lead = goal.next()?.context("The direction reaches the lead")?;
+    assert_eq!(lead["provider"], "codex");
+    refused(
+        goal.tool(&lead, "room_turn", json!({"action":"block"})),
+        "still at work",
+    );
+    goal.reply(&lead)?;
+    assert_eq!(config(&goal.room.data.db)?["goal"]["status"], "active");
+    goal.end(&first, "finish")?;
+    // The first run goes on with the direction, then the second one starts.
+    for _ in 0..2 {
+        let turn = goal.next()?.context("The assignments go on")?;
+        assert_eq!(turn["provider"], "gemini");
+        goal.end(&turn, "finish")?;
+    }
+    assert_eq!(goal.next()?.unwrap()["provider"], "codex");
+    Ok(())
+}
+
+#[test]
+fn a_planning_turn_gives_its_card_away_and_starts_nothing_else() -> Result<()> {
+    let mut goal = Goal::start("Finish the open cards")?;
+    let card = goal.card(json!({"title":"Read the logs","owner":"opus"}))?;
+    send(
+        &mut goal.room,
+        json!({"action":"update","task_id":card,"next_action_state":"ready"}),
+    )?;
+    let plan = goal.everyone()?.remove("opus").unwrap();
+    let cards = goal.count("work");
+    goal.tool(
+        &plan,
+        "room_turn",
+        json!({"action":"delegate","to":"gemini","tasks":[{"to":"gemini","title":"Read the logs of May"}]}),
+    )?;
+    goal.reply(&plan)?;
+    assert_eq!(goal.count("work"), cards);
+    assert_eq!(goal.next()?.unwrap()["provider"], "gemini");
+    assert_eq!(goal.look(&card)["state"], "running");
+    Ok(())
+}
+
+#[test]
+fn a_card_handed_out_from_a_request_stays_with_its_lead() -> Result<()> {
+    let mut goal = Goal::start("Finish the open cards")?;
+    let lead = goal.next()?.unwrap();
+    let card = goal.hand_out(&lead, json!([{"to":"opus","title":"Third run"}]))?;
+    let card = text(&card["assignments"][0], "task_id").to_owned();
+    let worker = goal.next()?.unwrap();
+    goal.end(&worker, "block")?;
+    goal.tool(
+        &lead,
+        "room_followup",
+        json!({"action":"create","assigned_to":"gemini","text":"Can you get the third run going?"}),
+    )?;
+    let helper = goal.next()?.unwrap();
+    assert_eq!(helper["provider"], "gemini");
+    goal.tool(
+        &helper,
+        "room_task",
+        json!({"action":"delegate","task_id":card,"owner":"opus"}),
+    )?;
+    assert_eq!(goal.look(&card)["parent"], goal.id);
+    goal.reply(&helper)?;
+    goal.end(&lead, "continue")?;
+    let worker = goal.next()?.unwrap();
+    assert_eq!(worker["provider"], "opus");
+    assert!(goal.next()?.is_none(), "The lead waits for the card");
+    goal.end(&worker, "finish")?;
+    assert_eq!(goal.next()?.unwrap()["provider"], "codex");
+    Ok(())
+}

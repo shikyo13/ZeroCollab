@@ -29,7 +29,7 @@ fn turn_tool() -> V {
             "properties":{
                 "action":{"type":"string","enum":["handoff","delegate","continue","finish","block","panel","deliver","approve","revise","vote"]},
                 "to":{"type":"string","description":"Team handle for a handoff, delegation or reviewer"},
-                "wait_seconds":{"type":"integer"},
+                "wait_seconds":{"type":"integer","description":"When to wake you again after continue or handoff. While assignments are open their results wake you instead."},
                 "tasks":{"type":"array","description":"Assignments for delegate. Name a card that is already on the board with task_id: it gets its owner and its turn, and keeps its title, text, labels, priority and history. What you add in details is kept as the assignment. Without task_id a new card is made from title and details.","items":{"type":"object","properties":{
                     "to":{"type":"string","description":"Team handle"},
                     "task_id":{"type":"string","description":"A card on the board. Never describe an existing card as a new one."},

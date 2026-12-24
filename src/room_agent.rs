@@ -232,7 +232,7 @@ fn choose_turn(lead: &handout::Lead, args: &V) -> Result<V> {
                 );
             }
         }
-        "finish" if phase == "project" => {
+        "finish" | "block" if phase == "project" => {
             let open = handout::open_work(tx, lead.task)?;
             ensure!(
                 open.is_empty(),

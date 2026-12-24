@@ -229,7 +229,7 @@ impl Lead<'_> {
             "“{title}” has a result that waits for review. Set it to open first if it needs more work."
         );
         ensure!(
-            !self.above(card)?,
+            !self.above(self.task, card)?,
             "“{title}” is the card this work belongs to."
         );
         ensure!(
@@ -272,25 +272,26 @@ impl Lead<'_> {
         ))
     }
 
-    /// Whether a card is the lead's own or stands above it.
-    fn above(&self, card: &str) -> Result<bool> {
+    /// Whether a card is this one or stands above it.
+    fn above(&self, below: &str, card: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "WITH RECURSIVE above(id) AS (VALUES(?1) UNION SELECT s.parent FROM subtasks s JOIN above a ON s.child=a.id)
              SELECT EXISTS(SELECT 1 FROM above WHERE id=?2)",
-            [self.task, card],
+            [below, card],
             |r| r.get(0),
         )?)
     }
 
     /// Puts a card under the lead's own, so that its result comes back there. A
-    /// question from chat is no card, so nothing on the board moves under it.
+    /// question from chat or a request from a teammate only gets an answer, so a
+    /// card on the board stays where it is.
     fn place(&self, card: &str, on_board: bool) -> Result<Option<String>> {
         let from_chat = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_dispatch WHERE task=?1)",
             [self.task],
             |r| r.get::<_, bool>(0),
         )?;
-        if on_board && from_chat {
+        if on_board && (from_chat || !self.info["record"].is_null()) {
             return self.stay(card);
         }
         self.db.execute(
@@ -329,7 +330,7 @@ impl Lead<'_> {
         }
     }
 
-    /// The lead waits for its assignments, so none of them may wait for the lead.
+    /// The cards above wait for this one, so it may not wait for any of them.
     fn can_end(&self, card: &str) -> Result<()> {
         let mut q = self.db.prepare_cached(
             "SELECT d.id,d.title FROM edge e JOIN work d ON d.id=e.dependency WHERE e.task=?1 AND d.status!='done'",
@@ -339,7 +340,7 @@ impl Lead<'_> {
             .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
         for (id, first) in open {
             ensure!(
-                !self.above(&id)?,
+                !self.above(card, &id)?,
                 "“{}” waits for “{first}”, which waits for this work.",
                 title(self.db, card)?
             );
@@ -439,6 +440,17 @@ fn under_way(db: &Connection, card: &str) -> Result<bool> {
             |r| r.get(0),
         )?,
     })
+}
+
+/// Whether an assignment ended since the turn began, so that its lead has not
+/// read the result.
+pub(super) fn unseen_result(db: &Connection, task: &str, began: &V) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history h JOIN subtasks s ON s.child=h.task
+         WHERE s.parent=?1 AND h.id>?2 AND (h.actor='room' OR h.kind IN ('submit',?3)))",
+        params![task, began.as_i64().unwrap_or(i64::MAX), members::LEFT],
+        |r| r.get(0),
+    )?)
 }
 
 /// The assignments of a card that are not finished yet, by title and teammate.
