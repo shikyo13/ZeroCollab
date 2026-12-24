@@ -150,12 +150,19 @@ impl Studio {
                 None => duty(field(job, "phase")).into(),
             },
         };
-        let chat = if job["chat"] == 1 { ", from Chat" } else { "" };
+        let from = if job["chat"] == 1 {
+            ", from Chat".into()
+        } else {
+            match job["asker"].as_str() {
+                Some(asker) => format!(", for {}", sentence(asker)),
+                None => String::new(),
+            }
+        };
         // A goal nobody is left to lead waits without a name.
         if who.is_empty() {
             return doing;
         }
-        format!("{}: {doing}{chat}", sentence(who))
+        format!("{}: {doing}{from}", sentence(who))
     }
     /// How the queue is run: by this computer, a paired one or over the network.
     fn team_session(&mut self, ui: &mut Ui, p: Paint) {
@@ -249,11 +256,20 @@ impl Studio {
 }
 fn job_keys(ui: &mut Ui, job: &V, group: Group) -> Option<Order> {
     let mut order = None;
-    if job["chat"] != 1 && ui.button("View task").clicked() {
+    // One teammate asked another, so it is no task.
+    let message = job["asker"].is_string();
+    let show = if message { "View message" } else { "View task" };
+    if job["chat"] != 1 && ui.button(show).clicked() {
         order = Some(Order::Show);
     }
-    if group != Group::Working && ui.button("Remove from queue").clicked() {
-        order = Some(Order::Drop);
+    if group != Group::Working {
+        let mut remove = ui.button("Remove from queue");
+        if message {
+            remove = remove.on_hover_text("Whoever asked hears that nobody answers.");
+        }
+        if remove.clicked() {
+            order = Some(Order::Drop);
+        }
     }
     if group == Group::Stopped {
         let again = if job["state"] == "budget" {

@@ -45,8 +45,8 @@ pub fn entry(g: &Painter, r: Rect, press: Press, e: &Entry, p: Paint) {
     let mut right = body.right() - 10.;
     let sign = match e.kind {
         Kind::Question => "?",
-        Kind::Stopped => "!",
-        Kind::Review | Kind::Answered => "",
+        Kind::Stopped | Kind::Stuck => "!",
+        Kind::Review | Kind::Answered | Kind::Closed | Kind::Sent => "",
     };
     if !sign.is_empty() {
         /// Size of the red dot on a card that asks something.

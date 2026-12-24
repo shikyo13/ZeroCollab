@@ -690,19 +690,7 @@ impl Studio {
                                     "Task no longer available. Copy the pending note.".into();
                             }
                         }
-                        let gone: Vec<String> = self
-                            .notes
-                            .keys()
-                            .filter(|id| !self.board.all.contains_key(*id))
-                            .cloned()
-                            .collect();
-                        for id in gone {
-                            if let Some((note, _)) = self.notes.remove(&id) {
-                                self.error = format!(
-                                    "A task you had a draft note on is no longer available. The note was: {note}"
-                                );
-                            }
-                        }
+                        self.drop_lost_notes();
                         self.trail();
                     }
                     Err(e) => {
@@ -735,6 +723,8 @@ impl Studio {
                 }
                 let before = std::mem::replace(&mut self.runtime, data);
                 self.crew.follow(&self.runtime["looks"]);
+                self.reviews.passed(&before["messages"], &self.runtime["messages"]);
+                self.drop_lost_notes();
                 self.forget_absent(&before);
             }
             "settings" => {
@@ -853,6 +843,12 @@ impl Studio {
                     self.browser_reply(data);
                 }
             }
+            // Reading a message is no change that anything waits for.
+            "resource" if v["op"] == "teammate" => {
+                if v["stream"] == self.board.stream {
+                    self.message_read(data);
+                }
+            }
             "resource" => {
                 self.pending = false;
                 if v["stream"] == self.board.stream && v["op"] == "message" {
@@ -894,6 +890,8 @@ impl Studio {
                     }
                 } else if v["stream"] == self.board.stream && v["op"] == "member" {
                     self.leave_facts(data);
+                } else if v["stream"] == self.board.stream && v["op"] == "teammates" {
+                    self.reviews.more(&data);
                 } else if v["stream"] == self.board.stream && v["op"] == "members" {
                     self.presets.receive(data);
                 } else if v["stream"] == self.board.stream && v["op"] == "journal" {
@@ -944,6 +942,7 @@ impl Studio {
                         }
                         self.decided();
                     }
+                    "drop_job" => self.decided(),
                     "undo_move" => {
                         self.confirm.say("Undone");
                         self.taken_back();

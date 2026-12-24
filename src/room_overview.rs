@@ -10,20 +10,31 @@ pub(super) fn turn<'a>(jobs: &'a [V], who: &str) -> Option<&'a V> {
 }
 
 /// The condition for work `w` that is on the board: neither put away nor a
-/// question from the chat. An older project may lack one of these lists.
+/// message, be it from the chat or between teammates. An older project may lack
+/// one of these lists.
 pub(super) fn on_board(db: &Connection) -> Result<String> {
     let mut sql = String::from("1");
-    for list in ["chat_dispatch", "deleted_cards", "archived_cards"] {
-        let known: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-            [list],
-            |r| r.get(0),
-        )?;
-        if known {
+    for list in [
+        "chat_dispatch",
+        "between_teammates",
+        "deleted_cards",
+        "archived_cards",
+    ] {
+        if known(db, list)? {
             sql += &format!(" AND NOT EXISTS(SELECT 1 FROM {list} l WHERE l.task=w.id)");
         }
     }
     Ok(sql)
+}
+
+/// Whether a project has this list, in its file or recalled for this connection.
+pub(super) fn known(db: &Connection, list: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM (SELECT type,name FROM main.sqlite_schema UNION ALL SELECT type,name FROM temp.sqlite_schema)
+         WHERE type IN ('table','view') AND name=?1)",
+        [list],
+        |r| r.get(0),
+    )?)
 }
 
 /// The part of a project's running state that its tile needs.
@@ -62,6 +73,7 @@ fn closed(root: &Path, id: &str) -> Result<V> {
     )?;
     db.busy_timeout(Duration::from_millis(200))?;
     db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    waiting::recall(&db)?;
     facts(&db)
 }
 

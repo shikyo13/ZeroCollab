@@ -271,6 +271,12 @@ fn the_tile_of_the_open_project_says_what_home_says() {
     assert_eq!(tile.need.as_ref().unwrap().words, "Needs attention");
     app.runtime["jobs"][0]["state"] = json!("queued");
     assert!(app.tiles()[0].need.is_none());
+    // A message that nobody answers calls the owner like a question.
+    app.runtime["waiting"] = json!([{"id":"m","kind":"stuck"}]);
+    let words = |app: &Studio| app.tiles()[0].need.as_ref().unwrap().words.clone();
+    assert_eq!(words(&app), "1 stuck message");
+    app.runtime["waiting"] = json!([{"id":"m","kind":"stuck"},{"id":"q","kind":"question"}]);
+    assert_eq!(words(&app), "2 for you");
 }
 
 #[test]

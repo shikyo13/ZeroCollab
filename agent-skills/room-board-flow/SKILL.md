@@ -50,6 +50,7 @@ Handing out cards is the lead's job, never the user's.
 
 - A delegation names the deliverable, the acceptance criteria, the smallest meaningful check and the existing code to read first.
 - Use `room_followup` for a tracked ask and `room_review` for a verdict. Both wake the recipient unless `notify=false`, so don't repeat them with an @mention.
+- Follow-ups and reviews are messages, not tasks. They are never on the board, and each closes with its answer. Yours are in `room_read` section `inbox`: answer with `resolve` or `respond`, or give the message's `task_id` a new `owner` in `room_task` to pass it on. Giving it a new title or text, or handing it out, makes it a card on the board.
 - When one result answers several follow-ups, resolve them in one call with `followup_ids`, or post the result once and point the others to it.
 - An @handle in a final chat reply wakes that agent. Mention only agents who must act.
 

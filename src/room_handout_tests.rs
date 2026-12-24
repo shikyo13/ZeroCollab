@@ -2,15 +2,15 @@
 use super::*;
 
 /// A project goal led by codex, with gemini and opus on the team.
-struct Goal {
-    dir: tempfile::TempDir,
-    room: Room,
-    folder: String,
-    id: String,
-    turns: u64,
+pub(super) struct Goal {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) room: Room,
+    pub(super) folder: String,
+    pub(super) id: String,
+    pub(super) turns: u64,
 }
 impl Goal {
-    fn start(brief: &str) -> Result<Self> {
+    pub(super) fn start(brief: &str) -> Result<Self> {
         let (dir, mut room) = home();
         let folder = dir.path().to_str().unwrap().to_owned();
         let id = start_project(&mut room, &folder, brief, 0)?;
@@ -22,28 +22,28 @@ impl Goal {
             turns: 0,
         })
     }
-    fn card(&mut self, mut card: V) -> Result<String> {
+    pub(super) fn card(&mut self, mut card: V) -> Result<String> {
         card["action"] = json!("create");
         send(&mut self.room, card)
     }
     /// The next turn that can start right now.
-    fn next(&mut self) -> Result<Option<V>> {
+    pub(super) fn next(&mut self) -> Result<Option<V>> {
         self.turns += 1;
         scheduler::claim_for(&mut self.room.data.db, self.turns, Some(&self.folder))
     }
     /// Everyone who can start right now, by provider.
-    fn everyone(&mut self) -> Result<std::collections::BTreeMap<String, V>> {
+    pub(super) fn everyone(&mut self) -> Result<std::collections::BTreeMap<String, V>> {
         let mut team = std::collections::BTreeMap::new();
         while let Some(turn) = self.next()? {
             team.insert(text(&turn, "provider").to_owned(), turn);
         }
         Ok(team)
     }
-    fn tool(&self, turn: &V, name: &str, args: V) -> Result<V> {
+    pub(super) fn tool(&self, turn: &V, name: &str, args: V) -> Result<V> {
         let path = PathBuf::from(self.room.data.db.path().unwrap());
         agent::call(&path, text(turn, "key"), name, &args)
     }
-    fn hand_out(&self, turn: &V, tasks: V) -> Result<V> {
+    pub(super) fn hand_out(&self, turn: &V, tasks: V) -> Result<V> {
         self.tool(
             turn,
             "room_turn",
@@ -51,21 +51,21 @@ impl Goal {
         )
     }
     /// Ends a turn with the choice it has already made.
-    fn reply(&mut self, turn: &V) -> Result<()> {
+    pub(super) fn reply(&mut self, turn: &V) -> Result<()> {
         deliver(&mut self.room, turn, "note", "")
     }
-    fn end(&mut self, turn: &V, choice: &str) -> Result<()> {
+    pub(super) fn end(&mut self, turn: &V, choice: &str) -> Result<()> {
         deliver(&mut self.room, turn, choice, "")
     }
-    fn steer(&mut self, words: &str) -> Result<()> {
+    pub(super) fn steer(&mut self, words: &str) -> Result<()> {
         let body = json!({"action":"steer","goal_id":self.id,"evidence":words});
         control(&mut self.room, "goal", body).map(|_| ())
     }
-    fn count(&self, table: &str) -> i64 {
+    pub(super) fn count(&self, table: &str) -> i64 {
         let sql = format!("SELECT count(*) FROM {table}");
         self.room.data.db.query_row(&sql, [], |r| r.get(0)).unwrap()
     }
-    fn look(&self, id: &str) -> V {
+    pub(super) fn look(&self, id: &str) -> V {
         let found: String = self
             .room
             .data

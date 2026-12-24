@@ -172,6 +172,8 @@ pub(super) fn message(db: &Connection, c: &V, cmd: &V) -> Result<()> {
     }
     Ok(())
 }
+/// What whoever asked hears when the user removes their message.
+const DROPPED: &str = "The user removed this message.";
 // Called inside the room command transaction. A transfer offer belongs to
 // the discarded run. Paused or interrupted runs keep it for explicit retry.
 fn cancel_pending(db: &Connection, id: &str) -> Result<bool> {
@@ -213,7 +215,7 @@ fn goal_tree(db: &Connection, c: &V, root: &str, action: &str) -> Result<()> {
         }
         if stopping {
             cancel_pending(db, &task)?;
-            if task != root {
+            if task != root && !messages::withdraw(db, &task, "withdraw", "The user closed the goal it belongs to.")? {
                 db.execute(
                     "UPDATE work SET status='open' WHERE id=?1 AND status IN ('working','blocked')",
                     [&task],
@@ -347,6 +349,10 @@ pub(super) fn task(db: &Connection, c: &V, cmd: &V) -> Result<String> {
         {
             cancel_pending(db, id)?;
         }
+        // Who gets a message that stood still can start on it.
+        if is_owner && op["status"].is_null() && messages::is_message(db, id)? {
+            op["status"] = json!("open");
+        }
     }
     let id = Workspace::apply_in(db, revision(db)?, &op)?;
     if a == "revise"
@@ -427,6 +433,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 db.execute("UPDATE jobs SET due=unixepoch() WHERE task=?1", [id])? == 1,
                 "Turn already finished"
             );
+            waiting::takes_over(db, id)?;
             scheduler::redirect(db, id)?;
             decisions::revisit(db, c, id)?;
         }
@@ -461,6 +468,14 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                         files::load(db, id)?.is_none(),
                         "Use the file review to manage this change"
                     );
+                    if messages::is_message(db, id)? {
+                        ensure!(
+                            op == "delete_card" || desired == "done",
+                            "This is a message between teammates and has no place on the board"
+                        );
+                        messages::withdraw(db, id, op, DROPPED)?;
+                        return Ok(());
+                    }
                     let undo = before(db, id)?;
                     if op == "delete_card" {
                         return delete_card(db, c, id, undo);
@@ -884,7 +899,7 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 c,
                 &request,
                 who,
-                ("answer", waiting::REQUEST),
+                ("answer", messages::REQUEST),
                 0,
                 &json!({"record":key,"channel":channel}),
             )?;
@@ -896,6 +911,9 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running'",
                 [b["id"].as_i64()],
             )?;
+            if let Some(record) = b["id"].as_i64() {
+                messages::heard(db, record, ("user", "resolve", msg))?;
+            }
         }
         "goal" => {
             let action = text(b, "action");
@@ -1020,7 +1038,18 @@ pub(super) fn control(db: &Connection, c: &mut V, op: &str, agent: &str, b: &V) 
                 )?,
                 "End the discussion from Chat to preserve missing opinions"
             );
-            ensure!(cancel_pending(db, id)?, "Stop the running turn first");
+            // A message may stand still without a turn, and the one who asked
+            // must not wait for it.
+            let removed = cancel_pending(db, id)?;
+            if messages::is_message(db, id)? {
+                ensure!(
+                    !db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE task=?1)", [id], |r| r.get::<_, bool>(0))?,
+                    "Stop the running turn first"
+                );
+                messages::withdraw(db, id, op, DROPPED)?;
+                return Ok(());
+            }
+            ensure!(removed, "Stop the running turn first");
             if c["goal"]["id"] == id {
                 goal_tree(db, c, id, "withdrawn")?;
                 c["goal"]["status"] = json!("withdrawn");

@@ -2,11 +2,11 @@ use super::{projects::Entry, *};
 use egui::vec2;
 impl Studio {
     /// Opens a card where the owner can act on it: on the page of all that
-    /// waits, or on the board.
+    /// waits, or on the board. A message between teammates is read there too.
     pub(super) fn open_task(&mut self, key: &str, tab: usize) {
         if self.asks(key) {
             self.open_review(key);
-        } else {
+        } else if self.board.all.contains_key(key) || !self.look_up(key, tab) {
             self.show_task(key, tab);
         }
     }
@@ -81,6 +81,15 @@ impl Studio {
     /// How many cards wait for the owner.
     pub(super) fn waiting_count(&self) -> usize {
         projects::waiting(&self.runtime).len()
+    }
+    /// The same in words, on the way to their page. It is there when nothing
+    /// waits too, because messages between teammates are read on that page.
+    pub(super) fn waiting_words(&self) -> String {
+        match self.waiting_count() {
+            0 => "Nothing waits for you".into(),
+            1 => "1 waits for you".into(),
+            n => format!("{n} wait for you"),
+        }
     }
     /// Where the logo leads, in words.
     pub(super) fn logo_name(&self) -> &'static str {

@@ -31,9 +31,9 @@ const WINDOW: f32 = 46.;
 fn hue(kind: Kind) -> C {
     match kind {
         Kind::Question => ORANGE,
-        Kind::Stopped => RED,
+        Kind::Stopped | Kind::Stuck => RED,
         Kind::Review => GREEN,
-        Kind::Answered => AMBER,
+        Kind::Answered | Kind::Closed | Kind::Sent => AMBER,
     }
 }
 pub fn entry(g: &Painter, r: Rect, press: Press, e: &Entry, p: Paint) {

@@ -131,14 +131,15 @@ macro_rules! request {
     };
 }
 /// Cards on the board that a teammate still has to finish. Questions from chat
-/// and positions in a decision keep their name, and the card of a request ends
-/// with it.
+/// and positions in a decision keep their name, and the card of a request or a
+/// message ends with it.
 const OPEN_CARDS: &str = concat!(
     "FROM work w WHERE w.owner=?1 AND w.status!='done'
     AND NOT EXISTS(SELECT 1 FROM jobs WHERE task=w.id AND ",
     request!(),
     " IS NOT NULL)
     AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id)
+    AND NOT EXISTS(SELECT 1 FROM between_teammates m WHERE m.task=w.id)
     AND NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id)
     AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=w.id)"
 );
@@ -574,6 +575,9 @@ fn close_requests(db: &Connection, who: &str) -> Result<()> {
             _ => "request",
         };
         let answer = format!("@{who} was removed from the team before answering this {asked}.");
+        if messages::withdraw_request(db, id, LEFT, &answer)? {
+            continue;
+        }
         db.execute(
             "UPDATE records SET state='cancelled',result=?2 WHERE id=?1",
             params![id, answer],

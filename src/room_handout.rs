@@ -44,6 +44,8 @@ impl Turn {
     }
 }
 
+/// Why a turn runs that a teammate handed out.
+pub(super) const ASSIGNED: &str = "Agent assignment";
 const AGAIN: &str = "Already under way.";
 const UNSAID: &str =
     "Already under way, so your new text was not added. Send it with room_followup.";
@@ -144,7 +146,7 @@ impl Lead<'_> {
                 } else {
                     "answer"
                 },
-                "Agent assignment",
+                ASSIGNED,
             ),
             0,
             &json!({"parent":parent,"folder":folder,"channel":self.info["channel"],"recovery":recovery,
@@ -442,12 +444,15 @@ fn under_way(db: &Connection, card: &str) -> Result<bool> {
     })
 }
 
-/// Whether an assignment ended since the turn began, so that its lead has not
-/// read the result.
+/// Whether an assignment ended or a message was answered since the turn began,
+/// so that whoever gave it has not read the result.
 pub(super) fn unseen_result(db: &Connection, task: &str, began: &V) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM history h JOIN subtasks s ON s.child=h.task
-         WHERE s.parent=?1 AND h.id>?2 AND (h.actor='room' OR h.kind IN ('submit',?3)))",
+            WHERE s.parent=?1 AND h.id>?2 AND (h.actor='room' OR h.kind IN ('submit',?3))
+            AND NOT EXISTS(SELECT 1 FROM between_teammates m WHERE m.task=h.task))
+         OR EXISTS(SELECT 1 FROM between_teammates m JOIN work w ON w.id=m.task
+            WHERE (m.asked_on=?1 OR m.task IN (SELECT child FROM subtasks WHERE parent=?1)) AND w.status='done' AND w.changed>?2)",
         params![task, began.as_i64().unwrap_or(i64::MAX), members::LEFT],
         |r| r.get(0),
     )?)

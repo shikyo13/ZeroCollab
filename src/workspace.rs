@@ -467,7 +467,7 @@ impl Workspace {
             let mut st = tx.prepare_cached(if target.is_some() {
                 task_query!(" WHERE w.id=?1")
             } else if managed {
-                task_query!(" WHERE NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id) AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id) ORDER BY priority,changed DESC")
+                task_query!(" WHERE NOT EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=w.id) AND NOT EXISTS(SELECT 1 FROM between_teammates m WHERE m.task=w.id) AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id) ORDER BY priority,changed DESC")
             } else {
                 task_query!(" ORDER BY priority,changed DESC")
             })?;
@@ -517,7 +517,12 @@ impl Workspace {
                 let mut rows = st.query([])?;
                 while let Some(r) = rows.next()? {
                     let task: String = r.get(0)?;
-                    let i = index.get(&task).context("Orphaned link")?;
+                    // Messages between teammates can have links too, but no
+                    // place on the board.
+                    let Some(i) = index.get(&task) else {
+                        ensure!(managed, "Orphaned link");
+                        continue;
+                    };
                     tasks[*i][key]
                         .as_array_mut()
                         .unwrap()

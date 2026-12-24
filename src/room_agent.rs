@@ -312,7 +312,7 @@ fn invoke(
         info,
     };
     let mut standing = V::Null;
-    let result = match name {
+    let mut result = match name {
         _ if sealed && external => {
             let context = json!({"channel":channel,"folder":info["folder"],"review_root":info["review_root"]});
             tx.execute(
@@ -572,34 +572,31 @@ fn invoke(
                         who == "user" || members::member(&c, who),
                         "Unknown reviewer"
                     );
-                    // A fresh revision replaces the pending request, without losing its history.
+                    // A fresh revision replaces the pending request, without losing
+                    // its history. Its message closes unless it is being answered.
                     tx.execute("UPDATE records SET state='superseded' WHERE kind='review' AND task=?1 AND actor=?2 AND recipient=?3 AND state IN ('approved','open','answered')",params![target,actor,who])?;
                 }
+                ensure!(
+                    matches!(who, "" | "user") || members::member(&c, who),
+                    "@{who} is not on the team"
+                );
                 let id = ops::ticket(tx, kind, body, actor, who, reference, target)?;
                 if review {
                     capture(tx, id, info, args)?;
                 }
-                if args["notify"] != false && enabled(&c, who) {
-                    let brief = format!(
-                        "Original task {target}. {kind} #{id}. Revision {reference}\n{body}"
-                    );
-                    let child = ops::create(tx, &format!("{kind} · {body}"), &brief, who)?;
-                    tx.execute(
-                        "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
-                        params![target, child],
-                    )?;
-                    scheduler::enqueue(
-                        tx,
-                        &c,
-                        &child,
-                        who,
-                        ("answer", waiting::REQUEST),
-                        0,
-                        &json!({"record":id,"channel":channel,"scope_warning":providers::scope_warning(body)}),
-                    )?;
+                // One to the user is theirs to read, and a quiet one waits in
+                // the teammate's inbox.
+                let mut receipt = json!({"id":id,"assigned_to":who});
+                if args["notify"] != false && members::member(&c, who) {
+                    messages::ask(tx, &c, id, (target, task), who, channel)?;
+                    if !enabled(&c, who) {
+                        receipt["note"] = json!(format!(
+                            "@{who} is stopped and gets this once the user resumes them. The user sees that it waits."
+                        ));
+                    }
                 }
                 activity(tx, target, &actor, kind, body)?;
-                json!({"id":id,"assigned_to":who})
+                receipt
             } else {
                 ensure!(
                     matches!(action, "respond" | "resolve" | "cancel"),
@@ -641,11 +638,19 @@ fn invoke(
                     "resolved"
                 };
                 ensure!(tx.execute("UPDATE records SET state=?1,result=?2 WHERE id=?3 AND kind=?4 AND state='open' AND (recipient=?5 OR (actor=?5 AND ?1='cancelled'))",params![state,args.to_string(),id,kind,actor])?==1,"No open request");
+                // The turn for it is not needed any more, unless it is this one.
                 tx.execute(
                     "DELETE FROM jobs WHERE json_extract(info,'$.record')=?1 AND state!='running'",
                     [id],
                 )?;
-                activity(tx, &linked, actor, kind, body)?;
+                let (kind, words) = if action == "cancel" {
+                    let why = if body.is_empty() { "No reason given." } else { body };
+                    ("cancelled", format!("#{id} was cancelled by @{actor}. {why}"))
+                } else {
+                    (kind, body.to_owned())
+                };
+                activity(tx, &linked, actor, kind, &words)?;
+                messages::heard(tx, id, (actor, kind, &words))?;
                 json!({"id":id,"state":state})
             }
         }
@@ -802,6 +807,13 @@ fn invoke(
         "room_repository" | "room_team_builder" => requests::tool(tx, &c, task, actor, name, args)?,
                 _ => bail!("No connected handler for {name}"),
     };
+    messages::settle(tx, &c)?;
+    if name == "room_task"
+        && let Some(card) = result["task_id"].as_str()
+        && let Some(hint) = messages::hint(tx, card, actor)?
+    {
+        result["note"] = json!(hint);
+    }
     // Workspace operations are also used from the owner UI. Preserve the
     // actual agent's attribution in this transaction.
     tx.execute(
@@ -889,7 +901,7 @@ fn attachment_id(source: &str) -> Result<i64> {
 pub fn journal_sql(kind: &str) -> Result<&'static str> {
     Ok(match kind {
         "tasks" => {
-            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)"
+            "SELECT json_object('id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'parent',s.parent) AS doc FROM work w LEFT JOIN subtasks s ON w.id=s.child WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards UNION ALL SELECT task FROM between_teammates)"
         }
         "history" => {
             "SELECT json_object('id',id,'task',task,'by',actor,'kind',kind,'body',body,'at',created) AS doc FROM history WHERE task NOT IN (SELECT task FROM panel_turns WHERE visible=0) ORDER BY id"
@@ -934,7 +946,7 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             }
             "tasks" => view::rows(
                 db,
-                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)",
+                "SELECT json_object('id',w.id,'task_id',w.id,'title',w.title,'owner',w.owner,'pending',(SELECT recipient FROM handoff WHERE task=w.id),'status',w.status,'details',w.details,'next',w.next,'execution_state',j.state,'parent',s.parent,'history',json((SELECT json_group_array(json_object('id',id,'by',actor,'kind',kind,'body',body,'at',created) ORDER BY id) FROM history WHERE task=w.id)),'depends_on',json((SELECT json_group_array(dependency) FROM edge WHERE task=w.id)),'message',json((SELECT json_object('id',r.id,'kind',r.kind,'by',r.actor,'state',r.state) FROM between_teammates m JOIN records r ON r.id=m.record WHERE m.task=w.id))) FROM work w LEFT JOIN jobs j ON j.task=w.id LEFT JOIN subtasks s ON s.child=w.id WHERE w.id NOT IN (SELECT task FROM chat_dispatch UNION ALL SELECT task FROM deleted_cards)",
             )?,
             "messages" | "posts" => view::rows(
                 db,
@@ -974,6 +986,8 @@ fn read(db: &Connection, c: &V, actor: &str, args: &V) -> Result<V> {
             "inbox" => v["status"] == "open" && v["owner"] == actor,
             "reviews" => v["kind"] == "review",
             "followups" => v["kind"] == "followup",
+            // A message is no task. Who has its card's id can still read it.
+            "tasks" => v["message"].is_null() || !text(args, "task_id").is_empty(),
             "memory" | "spec" | "decision" | "reference" => v["kind"] == section,
             _ => true,
         };

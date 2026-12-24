@@ -360,11 +360,10 @@ impl Studio {
             design::caption(12.5),
             p.quiet,
         );
-        if n > 0 {
-            let key = rect(inner.right() - 92., y - 15., 92., 28.);
-            if action(ui, key, "Review", "", p, true) {
-                self.open_reviews();
-            }
+        // Messages between teammates are read there too, so it stays.
+        let key = rect(inner.right() - 92., y - 15., 92., 28.);
+        if action(ui, key, "Review", "", p, n > 0) {
+            self.open_reviews();
         }
     }
     /// Whether a blinking lamp is in its dark half.
@@ -390,8 +389,8 @@ impl Studio {
         let wide = size == Room::Wide;
         let tools = match size {
             Room::Wide => TOOLS,
-            Room::Medium => TOOLS_SMALL,
-            Room::Compact => TOOLS_SMALL - TOOL,
+            Room::Medium => TOOLS_SMALL + TOOL,
+            Room::Compact => TOOLS_SMALL,
         };
         let entries = self.destinations();
         let w = (inner.width() - tools - 12.) / entries.len() as f32;
@@ -438,6 +437,13 @@ impl Studio {
         }
         let mut x = inner.right() - tools;
         let y = inner.center().y - 18.;
+        // The wide panel counts what waits, with a key of its own.
+        if !wide {
+            if action(ui, rect(x, y, 34., 32.), "Review", "Review", p, false) {
+                self.open_reviews();
+            }
+            x += TOOL;
+        }
         if !compact {
             if action(ui, rect(x, y, 34., 32.), "Search", "Search", p, false) {
                 self.finder.start();

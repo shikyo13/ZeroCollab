@@ -96,7 +96,8 @@ pub struct Need {
 impl Need {
     fn read(runtime: &V) -> Option<Self> {
         let of = |kind: &str| waiting(runtime).iter().filter(|w| w["kind"] == kind).count();
-        let (words, about) = match (of("question"), of("review")) {
+        let stuck_messages = of("stuck");
+        let (words, about) = match (of("question") + stuck_messages, of("review")) {
             (0, 0) => {
                 let job = stuck(runtime).next()?;
                 let about = format!("Needs attention: {}", field(job, "title"));
@@ -106,6 +107,14 @@ impl Need {
             (0, n) => (
                 format!("{n} to review"),
                 format!("{n} finished tasks wait for you"),
+            ),
+            (1, 0) if stuck_messages == 1 => (
+                "1 stuck message".into(),
+                "One of your agents gets no answer from another".into(),
+            ),
+            (n, 0) if stuck_messages > 0 => (
+                format!("{n} for you"),
+                format!("{n} questions and stuck messages wait for you"),
             ),
             (1, 0) => ("1 question".into(), "An agent waits for your answer".into()),
             (n, 0) => (

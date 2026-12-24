@@ -71,7 +71,7 @@ pub fn project_tools() -> V {
         let name = item["name"].as_str().unwrap_or_default();
         let description = match name {
             "room_read" => {
-                "Search by query, task_id, status or owner. Sections: overview, spec, tasks, messages, memory, participants, patches, review_artifact, inbox, reviews, followups, reference, decision, records, history, turns, tools and prompts."
+                "Search by query, task_id, status or owner. Reviews and follow-ups to you are in inbox. They are no tasks, so tasks has only the cards on the board. Sections: overview, spec, tasks, messages, memory, participants, patches, review_artifact, inbox, reviews, followups, reference, decision, records, history, turns, tools and prompts."
             }
             "room_update" => {
                 "Save progress, memory, reference, decision, spec, blocker or handoff in this project. During a private panel round your update is sealed with your position."
@@ -80,10 +80,10 @@ pub fn project_tools() -> V {
                 "Get, create, claim, update, delegate, offer, accept or release a task. Delegate puts a teammate (owner) to work at once while your turn goes on: with task_id on that card of the board, which keeps its title, text, labels, priority and history, or without task_id on a new card from title and details. The answer says where it stands, and repeating it starts nothing twice. An owner or the status working alone starts nobody. Set next_action_state to ready to schedule a card's own owner. Offer proposes one of your cards to a teammate, who has to accept it. During an independent round, changes are held for reveal."
             }
             "room_review" => {
-                "Request independent review with reviewer, text, task_id, revision and optionally files in your project. Inspect captured copies using room_read section review_artifact and query <id>:<path>. Respond with review_id, exact revision, text and verdict, or cancel. Requests during private rounds wait for reveal."
+                "Request independent review with reviewer, text, task_id, revision and optionally files in your project. Inspect captured copies using room_read section review_artifact and query <id>:<path>. Respond with review_id, exact revision, text and verdict, or cancel. Requests during private rounds wait for reveal. A request is a message to one teammate and never a card on the board. The reviewer gets a turn for it, and the answer comes back to your card."
             }
             "room_followup" => {
-                "Create a follow-up using assigned_to and text. Use resolve or cancel with followup_id, or resolve a group atomically with followup_ids. Set notify for a new turn. Private rounds deliver requests after reveal."
+                "Create a follow-up using assigned_to and text. Use resolve or cancel with followup_id, or resolve a group atomically with followup_ids. Set notify for a new turn. Private rounds deliver requests after reveal. A follow-up is a message to one teammate and never a card on the board. Work for the board is handed out with room_task instead."
             }
             "room_decision" => {
                 "Open a panel with a question, criteria and inputs, get panel status, or submit evidence to your current panel. Give your conclusion in your final reply to finish your turn."
