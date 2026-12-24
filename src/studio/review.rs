@@ -22,11 +22,20 @@ const GAP: f32 = 12.;
 const LEAST: f32 = 470.;
 /// Below this height the keys and the field take less room.
 const LOW: f32 = 430.;
-/// The two sizes of a key that decides, and of the field above it.
-const KEY: (f32, f32) = (58., 42.);
-const FIELD: (f32, f32) = (62., 32.);
-/// Room above the field, between it and the keys, and below them.
-const FOOT: (f32, f32, f32) = (14., 12., 17.);
+const TALL: Foot = Foot {
+    above: 14.,
+    field: 62.,
+    between: 12.,
+    key: 58.,
+    below: 17.,
+};
+const SHORT: Foot = Foot {
+    above: 8.,
+    field: 38.,
+    between: 8.,
+    key: 42.,
+    below: 10.,
+};
 /// Seconds the other cards take to move up when one leaves the list.
 const GLIDE: f32 = 0.25;
 /// Entries of a card's history on this page.
@@ -196,6 +205,14 @@ pub struct Sheet {
     /// keeps the card from being approved.
     pub note: Option<(&'static str, bool)>,
     proof: Proof,
+}
+/// Heights of the field and the keys that decide, and the room around them.
+struct Foot {
+    above: f32,
+    field: f32,
+    between: f32,
+    key: f32,
+    below: f32,
 }
 /// The sign on a key that decides.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -556,18 +573,17 @@ impl Studio {
         brief: bool,
         p: Paint,
     ) -> Option<Choice> {
-        let low = area.height() < LOW;
-        let size = |(tall, small): (f32, f32)| if low { small } else { tall };
+        let foot = if area.height() < LOW { SHORT } else { TALL };
         let files = matches!(s.proof, Proof::Files(_));
-        let field = if files { 0. } else { size(FIELD) + FOOT.1 };
-        let foot = FOOT.0 + field + size(KEY) + FOOT.2;
+        let field = if files { 0. } else { foot.field + foot.between };
+        let below = foot.above + field + foot.key + foot.below;
         let art = self.art();
         let under = ui.painter().add(Shape::Noop);
         let column = match p.look.style {
             Style::Comic => comic::review::column(area),
             Style::Console => console::review::column(area),
         };
-        let most = (area.bottom() - foot - column.top()).max(40.);
+        let most = (area.bottom() - below - column.top()).max(40.);
         let shown = ui.scope_builder(
             egui::UiBuilder::new().max_rect(column.with_max_y(column.top() + most)),
             |ui| {
@@ -595,9 +611,9 @@ impl Studio {
                     });
             },
         );
-        let edge = shown.response.rect.bottom().max(area.top() + LEAST - foot);
-        let edge = edge.min(area.bottom() - foot);
-        let r = area.with_max_y(edge + foot);
+        let edge = shown.response.rect.bottom().max(area.top() + LEAST - below);
+        let edge = edge.min(area.bottom() - below);
+        let r = area.with_max_y(edge + below);
         let mut parts = Vec::new();
         let keys = match p.look.style {
             Style::Comic => {
@@ -611,10 +627,8 @@ impl Studio {
         };
         ui.painter().set(under, Shape::Vec(parts));
         let choice = self.card_keys(ui, keys, s, p);
-        let below = Rect::from_min_max(pos2(r.left(), edge), r.max).shrink2(vec2(20., 0.));
-        let below = below.with_min_y(edge + FOOT.0);
-        self.deciding_keys(ui, below, (size(FIELD), size(KEY)), s, p)
-            .or(choice)
+        let place = r.shrink2(vec2(20., 0.)).with_min_y(edge + foot.above);
+        self.deciding_keys(ui, place, &foot, s, p).or(choice)
     }
     /// What else can be done with the card, beside its heading.
     fn card_keys(&self, ui: &mut Ui, r: Rect, s: &Sheet, p: Paint) -> Option<Choice> {
@@ -646,14 +660,14 @@ impl Studio {
         &mut self,
         ui: &mut Ui,
         r: Rect,
-        (field, key): (f32, f32),
+        foot: &Foot,
         s: &Sheet,
         p: Paint,
     ) -> Option<Choice> {
         let paused = self.runtime["paused"] == true;
         let keys = |y: f32, n: usize| {
             let width = (r.width() - GAP * (n - 1) as f32) / n as f32;
-            (0..n).map(move |i| rect(r.left() + i as f32 * (width + GAP), y, width, key))
+            (0..n).map(move |i| rect(r.left() + i as f32 * (width + GAP), y, width, foot.key))
         };
         let press = |r: Rect, words: &str, sign, free: bool| match p.look.style {
             Style::Comic => comic::review::decide(ui, r, words, sign, free, p),
@@ -665,7 +679,7 @@ impl Studio {
             return look.clicked().then_some(Choice::Files);
         }
         let deciding = matches!(s.kind, Kind::Review | Kind::Answered);
-        let y = r.top() + field + FOOT.1;
+        let y = r.top() + foot.field + foot.between;
         let mut choice = None;
         if deciding {
             let locked = s.proof == Proof::Changed;
@@ -697,7 +711,7 @@ impl Studio {
                 choice = Some(Choice::Answer);
             }
         }
-        self.words(ui, r.with_max_y(r.top() + field), s, p);
+        self.words(ui, r.with_max_y(r.top() + foot.field), s, p);
         choice
     }
     /// The field. Its words are the card's draft, here and on the board.

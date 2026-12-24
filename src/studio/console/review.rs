@@ -97,21 +97,24 @@ pub fn text(ui: &mut Ui, s: &Sheet, p: Paint) {
     }
 }
 fn asked(ui: &mut Ui, s: &Sheet, p: Paint) {
-    /// Room the agent's face takes at the right.
-    const FACE: f32 = 52.;
-    let pad = vec2(16., 13.);
+    /// Where there is less room than this, the display leaves more to the text.
+    const TIGHT: f32 = 150.;
+    let tight = ui.clip_rect().height() < TIGHT;
+    // The agent's face at the right, and the room above and below the words.
+    let (size, above) = if tight { (40., 7.) } else { (52., 13.) };
+    let pad = vec2(16., above);
     let g = ui.painter().clone();
-    let room = ui.available_width() - pad.x * 2. - FACE - 12.;
+    let room = ui.available_width() - pad.x * 2. - size - 12.;
     let title = g.layout(s.title.clone(), design::lit(TITLE), DISPLAY_INK, room);
     // The place is as high as all of the words, also while they are typed.
     let whole = g.layout(s.ask.clone(), mono(ASK), AMBER, room);
-    let height = (title.size().y + 8. + whole.size().y).max(FACE);
+    let height = (title.size().y + 8. + whole.size().y).max(size);
     let r = design::block(ui, height + pad.y * 2.);
     display(&g, r, p);
     let inner = r.shrink2(pad);
     if let Some(look) = s.look {
-        let at = inner.right_top() + vec2(-FACE / 2., FACE / 2.);
-        look.draw(&g, p.face, at, FACE);
+        let at = inner.right_top() + vec2(-size / 2., size / 2.);
+        look.draw(&g, p.face, at, size);
     }
     let below = title.size().y + 8.;
     glowing(&g, inner.min, title, DISPLAY_INK);
