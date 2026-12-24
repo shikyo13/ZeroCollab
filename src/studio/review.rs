@@ -123,8 +123,9 @@ pub struct Reviews {
     sent: String,
     /// The card and words of a decision that is being taken back.
     back: Option<(String, String)>,
-    /// The pressed key needs words first.
-    lacks: bool,
+    /// How often a key was pressed that needs words first, since there were
+    /// any.
+    lacks: u32,
     /// The field takes the keyboard when it is drawn next. The release of the
     /// mouse on a key would take it away again in the same frame.
     write: bool,
@@ -167,7 +168,7 @@ impl Reviews {
     fn show(&mut self, id: &str) {
         self.open = id.to_owned();
         self.wanted.clear();
-        self.lacks = false;
+        self.lacks = 0;
         self.listed = false;
         self.reveal = true;
     }
@@ -958,9 +959,9 @@ impl Studio {
             ui.memory_mut(|m| m.request_focus(field_id(id)));
         }
         let mut words = self.notes.get(id).map(|n| n.0.clone()).unwrap_or_default();
-        let lacks = self.reviews.lacks && words.trim().is_empty();
+        let lacks = self.reviews.lacks > 0 && words.trim().is_empty();
         let hint = if lacks {
-            T::new(missing).color(p.stages[2])
+            T::new(missing).color(p.reminder())
         } else {
             T::new(caption)
         };
@@ -970,6 +971,7 @@ impl Studio {
             .desired_rows(1)
             .min_size(vec2(0., r.height() - 12.))
             .interactive(self.reviews.sent != id);
+        let from = motion::mark(ui.painter());
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(r));
         let entry = ScrollArea::vertical()
             .id_salt(("words", id))
@@ -977,10 +979,18 @@ impl Studio {
             .auto_shrink([false, false])
             .show(&mut inside, |ui| wide_field(ui, edit))
             .inner;
+        // Each press without words shakes the field, not only the first one.
+        let pressed = motion::changed(ui.ctx(), field_id(id).with("lacks"), self.reviews.lacks);
+        if lacks {
+            looks::ring(ui.painter(), entry.rect, p);
+            if let Some((_, since)) = pressed {
+                motion::shake(ui.painter(), from, since);
+            }
+        }
         let (kind, free) = (egui::WidgetType::TextEdit, entry.enabled());
         entry.widget_info(|| egui::WidgetInfo::labeled(kind, free, caption));
         if entry.changed() {
-            self.reviews.lacks = false;
+            self.reviews.lacks = 0;
             if words.trim().is_empty() {
                 self.notes.remove(id);
             } else {
@@ -1036,7 +1046,7 @@ impl Studio {
         let words = self.notes.get(id).map_or("", |n| n.0.trim()).to_owned();
         let needed = verdict == "changes" || s.kind == Kind::Question;
         if needed && words.is_empty() {
-            self.reviews.lacks = true;
+            self.reviews.lacks += 1;
             self.reviews.write = true;
             ctx.request_repaint();
             return;

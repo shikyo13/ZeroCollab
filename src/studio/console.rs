@@ -328,11 +328,13 @@ fn pressed(
     res.clicked()
 }
 
+/// Corners of a text field.
+pub const WELL_ROUND: f32 = 6.;
 /// A recessed display or text field.
 pub fn well(parts: &mut Vec<Shape>, r: Rect, p: Paint) {
     parts.push(match p.kit {
         Some(kit) => kit.stretch(&sheet::DISPLAY, r),
-        None => Shape::rect_filled(r, 6., DISPLAY),
+        None => Shape::rect_filled(r, WELL_ROUND, DISPLAY),
     });
 }
 pub fn display(g: &Painter, r: Rect, p: Paint) {

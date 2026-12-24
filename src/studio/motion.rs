@@ -1,7 +1,8 @@
 //! Small movements shared by both looks: something that just changed, just
 //! arrived or just appeared, and the springs that show it. Nothing moves
 //! while the style's animation time is zero, which is how motion is off.
-use eframe::egui::{Context, Id, Painter, Pos2, emath::TSTransform, layers::ShapeIdx};
+use eframe::egui::{Context, Id, Painter, Pos2, emath::TSTransform, layers::ShapeIdx, vec2};
+use std::f32::consts::TAU;
 
 /// Seconds a spring takes to settle.
 pub const SETTLE: f32 = 0.5;
@@ -94,7 +95,7 @@ pub fn lower(g: &Painter, from: ShapeIdx, by: f32) {
         let list = l.entry(g.layer_id());
         for i in from.0..list.next_idx().0 {
             list.mutate_shape(ShapeIdx(i), |s| {
-                s.shape.translate(eframe::egui::vec2(0., by));
+                s.shape.translate(vec2(0., by));
             });
         }
     });
@@ -130,6 +131,19 @@ pub fn pop(g: &Painter, from: ShapeIdx, pivot: Pos2, since: f32) {
             });
         }
     });
+}
+/// Shakes everything drawn since `from` from side to side, as a no.
+pub fn shake(g: &Painter, from: ShapeIdx, since: f32) {
+    /// Seconds it lasts, its swings, and how far the first one goes.
+    const LASTS: f32 = 0.4;
+    const SWINGS: f32 = 3.;
+    const FAR: f32 = 8.;
+    if !on(g.ctx()) || !runs(g.ctx(), since, LASTS) {
+        return;
+    }
+    let x = since / LASTS;
+    let by = (x * TAU * SWINGS).sin() * (1. - x) * FAR;
+    shift(g, from, TSTransform::from_translation(vec2(by, 0.)));
 }
 /// How large a stamp is while it comes down after `word` changed at `id`.
 pub fn slam<T>(ctx: &Context, id: Id, word: T) -> f32

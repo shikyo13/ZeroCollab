@@ -66,9 +66,11 @@ fn decides(style: Style, moving: bool) {
 
     // Nothing is sent until there are words, and the field is ready for them.
     w.press("Request changes");
-    assert!(w.app.reviews.lacks && w.app.available());
+    assert!(w.app.reviews.lacks == 1 && w.app.available());
+    w.press("Request changes");
+    assert_eq!(w.app.reviews.lacks, 2);
     w.write("Keep the checksums");
-    assert!(!w.app.reviews.lacks);
+    assert_eq!(w.app.reviews.lacks, 0);
     w.press("Request changes");
     w.until("card sent back", |app| !app.waits(&first));
     assert_eq!(w.app.reviews.open, last);
@@ -112,7 +114,7 @@ fn a_question_is_answered_where_it_is_read() {
     assert!(w.shows("Send answer") && w.shows(question));
 
     w.press("Send answer");
-    assert!(w.app.reviews.lacks && w.app.waits(&id));
+    assert!(w.app.reviews.lacks > 0 && w.app.waits(&id));
     w.write("The second one");
     w.press("Send answer");
     w.until("answer", |app| !app.waits(&id));

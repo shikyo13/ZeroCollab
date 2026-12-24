@@ -163,6 +163,15 @@ impl Paint {
     pub fn high(self) -> C {
         self.stages[4]
     }
+    /// A reminder in a text field, which is a dark display on the console in
+    /// either finish.
+    pub fn reminder(self) -> C {
+        match (self.look.style, self.look.night) {
+            (Style::Comic, false) => rgb(0xd0142c),
+            (Style::Comic, true) => rgb(0xff7482),
+            (Style::Console, _) => console::RED,
+        }
+    }
     /// Text on top of `accent`.
     pub fn on_accent(self) -> C {
         // The comic's main keys are yellow, and its lettering is ink.
@@ -238,6 +247,17 @@ pub fn dress(ctx: &egui::Context, shapes: &mut [egui::epaint::ClippedShape]) {
     ctx.with_plugin(|skin: &mut Skin| skin.dress_all(shapes));
 }
 
+/// Rings a text field that has to be filled first, over the edge that the look
+/// draws around it.
+pub fn ring(g: &egui::Painter, field: Rect, p: Paint) {
+    let r = field.expand2(FIELD_PAD);
+    let round = match p.look.style {
+        Style::Comic if r.height() >= TALL_FIELD => f32::from(TALL_ROUND),
+        Style::Comic => f32::from(Skin::new(p).round),
+        Style::Console => console::WELL_ROUND,
+    };
+    g.rect_stroke(r, round, (3., p.reminder()), StrokeKind::Inside);
+}
 /// Outlines what the keyboard has reached, except a text field: its cursor is
 /// sign enough.
 pub fn show_focus(ctx: &egui::Context, p: Paint) {
@@ -410,6 +430,15 @@ impl Skin {
         .into_iter()
         .find_map(|(fill, press)| Some((press, faded(r.fill, fill)?)))
     }
+    /// The colour of a field's hint, or none for any other text. The theme sets
+    /// every text in ink, so a usual hint only keeps its colour as the one to
+    /// fall back on. A reminder brings its own.
+    fn hint_ink(&self, t: &egui::epaint::TextShape, usual: C) -> Option<C> {
+        faded(t.fallback_color, self.hint)?;
+        let own = self.paint.reminder();
+        let reminds = t.galley.job.sections.iter().any(|s| s.format.color == own);
+        Some(if reminds { own } else { usual })
+    }
     fn dress_all(&self, shapes: &mut [egui::epaint::ClippedShape]) {
         let mut seen = Seen {
             field: Rect::NOTHING,
@@ -486,26 +515,20 @@ impl Skin {
                 }
                 *shape = Shape::Vec(parts);
             }
-            // The theme sets every text in ink, so a hint only keeps its own
-            // colour as the one to fall back on.
             Shape::Text(t) if self.paint.comic() => {
                 let words = t.galley.rect.translate(t.pos.to_vec2());
                 if seen.bright.is_positive() && seen.bright.contains_rect(words) {
                     t.override_text_color = Some(ON_BRIGHT);
-                } else if faded(t.fallback_color, self.hint).is_some() {
-                    t.override_text_color = Some(self.paint.quiet);
+                } else if let Some(ink) = self.hint_ink(t, self.paint.quiet) {
+                    t.override_text_color = Some(ink);
                 }
             }
             Shape::Text(t) if seen.field.is_positive() => {
                 let words = t.galley.rect.translate(t.pos.to_vec2());
                 let field = seen.field;
                 if field.expand(1.).contains(words.left_top()) && words.top() < field.bottom() {
-                    let hint = faded(t.fallback_color, self.hint).is_some();
-                    t.override_text_color = Some(if hint {
-                        console::DISPLAY_DIM
-                    } else {
-                        console::DISPLAY_INK
-                    });
+                    let hint = self.hint_ink(t, console::DISPLAY_DIM);
+                    t.override_text_color = Some(hint.unwrap_or(console::DISPLAY_INK));
                 }
             }
             _ => {}
@@ -553,6 +576,36 @@ mod tests {
             assert_eq!(Appearance::from_code(code).code(), code);
         }
         assert_eq!(Appearance::from_code(0), Appearance::default());
+    }
+    /// The colour in which an empty field ends up printing its hint.
+    fn printed(look: Appearance, hint: T) -> C {
+        let ctx = egui::Context::default();
+        design::fonts(&ctx, look.style);
+        theme(&ctx, look.paint());
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut text = String::new();
+                ui.add(egui::TextEdit::multiline(&mut text).hint_text(hint.clone()));
+            });
+        });
+        let ink = |s: &egui::epaint::ClippedShape| match &s.shape {
+            Shape::Text(t) if t.galley.text() == hint.text() => t.override_text_color,
+            _ => None,
+        };
+        out.shapes.iter().find_map(ink).expect("No hint")
+    }
+    #[test]
+    fn a_reminder_in_a_field_stands_out_from_its_hint() {
+        for code in 0..8 {
+            let look = Appearance::from_code(code);
+            let p = look.paint();
+            let usual = printed(look, T::new("Your answer"));
+            let reminder = printed(look, T::new("Write first").color(p.reminder()));
+            assert_eq!(reminder, p.reminder(), "{code}");
+            assert_ne!(reminder, usual, "{code}");
+            let contrast = design::contrast(reminder, Skin::new(p).well);
+            assert!(contrast >= 4.5, "{code}: {contrast}");
+        }
     }
     #[test]
     fn text_is_readable_in_every_look() {
