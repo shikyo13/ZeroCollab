@@ -33,23 +33,22 @@ fn executable() -> Result<PathBuf> {
 struct Process {
     child: Child,
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    job: std::os::windows::io::OwnedHandle,
     profile: tempfile::TempDir,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(job) = self.job.as_ref() {
+        {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
             // SAFETY: this job owns only this temporary profile's browser.
-            if unsafe { TerminateJobObject(job.as_raw_handle(), 0) } != 0 {
+            if unsafe { TerminateJobObject(self.job.as_raw_handle(), 0) } != 0 {
                 while self.running().unwrap_or(false) {
                     thread::park_timeout(STARTUP_POLL);
                 }
             }
-            drop(self.job.take());
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -71,15 +70,14 @@ impl Drop for Process {
 impl Process {
     // Edge can hand off to a child and exit successfully before the browser is ready.
     #[cfg(windows)]
-    fn running(&self) -> Result<bool> {
+    fn running(&mut self) -> Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
-        let job = self.job.as_ref().context("Browser job unavailable")?;
         let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: the job is owned here and the output size matches the structure.
         if unsafe {
             QueryInformationJobObject(
-                job.as_raw_handle(),
+                self.job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&raw mut counts).cast(),
                 std::mem::size_of_val(&counts) as u32,
@@ -115,16 +113,16 @@ impl Process {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+        #[cfg(windows)]
+        let (child, job) = crate::runner::platform::launch(&mut cmd)?;
+        #[cfg(not(windows))]
+        let child = cmd.spawn()?;
         let mut process = Self {
-            child: cmd.spawn()?,
+            child,
             #[cfg(windows)]
-            job: None,
+            job,
             profile,
         };
-        #[cfg(windows)]
-        {
-            process.job = Some(crate::runner::platform::job(&process.child)?);
-        }
         let marker = process.profile.path().join("DevToolsActivePort");
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "Browser stopped");

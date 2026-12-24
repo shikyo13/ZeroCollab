@@ -2,7 +2,7 @@
 use super::{
     super::{
         files::Access,
-        preferences::{Prefs, Set, USUAL_TEAM},
+        preferences::{Prefs, Processor, Set, USUAL_TEAM},
         rooms::Tab,
     },
     *,
@@ -24,8 +24,10 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let columns = ((width + GAP) / (MODULE + GAP)).floor().clamp(1., 4.);
     let columns = if columns == 3. { 2. } else { columns };
     let w = (width - GAP * (columns - 1.)) / columns;
-    let rows = 4. / columns;
-    let area = design::block(ui, rows * (TALL + GAP));
+    let modules = 4. / columns * (TALL + GAP);
+    // One area for all of it, because every key drawn moves egui's own place on.
+    let under = prefs.processor.as_ref().map_or(0., |_| under(width));
+    let area = design::block(ui, modules + under);
     let mut set = None;
     for i in 0..4 {
         let (column, row) = (i as f32 % columns, (i as f32 / columns).floor());
@@ -50,7 +52,80 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
         };
         set = answer.or(set);
     }
+    if let Some(now) = &prefs.processor {
+        let r = area.with_min_y(area.top() + modules);
+        set = processor(ui, r, now, p).or(set);
+    }
     set
+}
+/// Least width of the module under the others with its lights beside its keys.
+const WIDE: f32 = 640.;
+/// Height of that module on a page of this width.
+fn under(width: f32) -> f32 {
+    if width >= WIDE { 140. } else { 268. }
+}
+/// The module under the others: a display and keys, a row of lights and what
+/// they mean.
+fn processor(ui: &mut Ui, r: Rect, now: &Processor, p: Paint) -> Option<Set> {
+    const LEFT: f32 = 330.;
+    const GLASS: Vec2 = vec2(136., 62.);
+    const DIGITS: f32 = 38.;
+    const BAR: f32 = 26.;
+    let wide = r.width() >= WIDE;
+    module(ui.painter(), r, p);
+    screws(ui.painter(), r, p);
+    let mut stack = Stack {
+        room: r.shrink2(PAD),
+        p,
+        free: true,
+    };
+    stack.title(ui, Processor::NAME);
+    stack.take(8.);
+    let room = stack.room;
+    let left = if wide {
+        room.with_max_x(room.left() + LEFT)
+    } else {
+        room
+    };
+    let glass = Rect::from_min_size(left.min, GLASS);
+    let g = ui.painter().clone();
+    display(&g, glass, p);
+    let share = now.share.to_string();
+    let at = pos2(glass.left() + 14., glass.center().y - DIGITS / 2.);
+    digits(&g, at, DIGITS, &share, DISPLAY_INK);
+    let at = glass.right_center() - vec2(12., 0.);
+    lit(&g, at, egui::Align2::RIGHT_CENTER, "%", 22., AMBER);
+    let mut set = None;
+    let keys = left.with_min_x(glass.right() + 12.);
+    let w = (keys.width() - 8.) / 2.;
+    for (i, (name, up)) in [("Lower", false), ("Raise", true)].into_iter().enumerate() {
+        let x = keys.left() + i as f32 * (w + 8.);
+        let b = rect(x, glass.center().y - KEY / 2., w, KEY);
+        let step = now.stepped(up);
+        ui.add_enabled_ui(step.is_some(), |ui| {
+            if design::button(ui, b, name, "", p, Use::Plain) {
+                set = step;
+            }
+        });
+    }
+    let rest = if wide {
+        room.with_min_x(left.right() + 22.)
+    } else {
+        room.with_min_y(glass.bottom() + 12.)
+    };
+    let bar = rest.with_max_y(rest.top() + BAR);
+    let (level, res, picked) = now.slide(ui, bar);
+    display(&g, bar, p);
+    let on = level.round() as usize;
+    let inner = bar.shrink2(vec2(6., 6.));
+    lights(&g, inner, on, Processor::STEPS.into(), AMBER);
+    if res.has_focus() {
+        g.rect_stroke(bar, 5., (2., p.focus), StrokeKind::Outside);
+    }
+    let under = rest.with_min_y(bar.bottom() + 9.);
+    let words = g.layout(now.meaning(), design::plain(13.5), p.quiet, under.width());
+    g.galley(under.min, words, p.quiet);
+    picked.or(set)
 }
 /// A module filled from the top.
 struct Stack {

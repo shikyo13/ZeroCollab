@@ -12,9 +12,70 @@ use std::{
 #[cfg(windows)]
 pub(crate) mod platform {
     use super::*;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::*;
-    pub fn job(child: &std::process::Child) -> Result<OwnedHandle> {
+    use std::{
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        process::Child,
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+    };
+
+    /// Starts a program for an agent, without a window: under the limit for all
+    /// agents, and in a job of its own that ends it with everything it started.
+    /// It stands still until both hold it, so nothing gets past them.
+    pub fn launch(cmd: &mut Command) -> Result<(Child, OwnedHandle)> {
+        let mut child = cmd
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
+        crate::limit::hold(&child);
+        match job(&child).and_then(|job| resume(&child).map(|()| job)) {
+            Ok(job) => Ok((child, job)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e.context("Cannot supervise the started program"))
+            }
+        }
+    }
+    /// Lets a program run that was started standing still.
+    fn resume(child: &Child) -> Result<()> {
+        // SAFETY: both handles are checked and closed once, and the entry
+        // carries its own size as the calls expect.
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let list = OwnedHandle::from_raw_handle(list);
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut found = false;
+            let mut more = Thread32First(list.as_raw_handle(), &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == child.id() {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    let thread = OwnedHandle::from_raw_handle(thread);
+                    if ResumeThread(thread.as_raw_handle()) == u32::MAX {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    found = true;
+                }
+                more = Thread32Next(list.as_raw_handle(), &mut entry);
+            }
+            ensure!(found, "The started program has no thread");
+        }
+        Ok(())
+    }
+    fn job(child: &Child) -> Result<OwnedHandle> {
         // SAFETY: no name or security attributes. A non-null newly-created
         // handle belongs exclusively to this guard and is closed once.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -99,6 +160,7 @@ pub(crate) mod platform {
     pub fn release(job: &OwnedHandle) -> Result<()> {
         // The provider and its stdio have completed. A detached process may
         // still be serving a preview, compiling code or running an experiment.
+        crate::limit::stay_with(job);
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: the handle and correctly sized, initialized value live
         // until SetInformationJobObject has copied the structure.
@@ -177,23 +239,11 @@ pub(crate) fn stream_until<T: Send>(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    const FAILED: &str = "Could not launch the signed-in provider CLI";
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd
-        .spawn()
-        .context("Could not launch the signed-in provider CLI")?;
-    #[cfg(windows)]
-    let guard = match platform::job(&child) {
-        Ok(g) => g,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e.context("Cannot supervise the provider process"));
-        }
-    };
+    let (mut child, guard) = platform::launch(&mut cmd).context(FAILED)?;
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn().context(FAILED)?;
     let mut input = child.stdin.take().context("Missing input pipe")?;
     let out = child.stdout.take().context("Missing output pipe")?;
     let err = child.stderr.take().context("Missing diagnostic pipe")?;

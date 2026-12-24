@@ -242,6 +242,8 @@ pub struct Studio {
     modal_project: String,
     scroll_to_end: bool,
     pub preview: bool,
+    /// Share of the processor the agents have in a preview.
+    example_share: u8,
     quitting: bool,
 }
 impl Studio {
@@ -347,6 +349,7 @@ impl Studio {
             modal_project: String::new(),
             scroll_to_end: true,
             preview: false,
+            example_share: crate::limit::USUAL,
             quitting: false,
         }
     }
@@ -1309,6 +1312,9 @@ impl Studio {
             if i == 63 {
                 ctx.request_repaint();
             }
+        }
+        if let Some(why) = crate::limit::trouble() {
+            self.error = why.into();
         }
         if self.closed() {
             self.page = Page::Projects;

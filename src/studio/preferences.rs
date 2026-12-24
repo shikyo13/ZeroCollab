@@ -1,7 +1,8 @@
 //! The first page of Settings: the choices people change most, each a panel.
 //! Everything else keeps a page of its own beside it.
 use super::{files::Access, rooms::Tab, *};
-use egui::Ui;
+use crate::limit;
+use egui::{Response, Ui};
 
 /// Teammates the control shows room for before it grows.
 pub const USUAL_TEAM: u64 = 8;
@@ -21,6 +22,60 @@ pub struct Prefs {
     pub paused: bool,
     pub look: Appearance,
     pub motion: bool,
+    /// None where the system cannot limit it.
+    pub processor: Option<Processor>,
+}
+/// What the agents of all projects may use of this PC's processor.
+#[derive(Clone, Copy)]
+pub struct Processor {
+    /// In percent. 100 is no limit.
+    pub share: u8,
+    pub threads: u32,
+}
+impl Processor {
+    pub const NAME: &str = "Processor for agents";
+    /// Steps from nothing to the whole processor.
+    pub const STEPS: u8 = 100 / limit::STEP;
+    pub fn meaning(&self) -> String {
+        let all = self.threads;
+        if self.share == 100 {
+            return format!("No limit: agents may use all {all} threads of this PC.");
+        }
+        let part = f64::from(u32::from(self.share) * all) / 100.;
+        // Whole numbers stay whole, and others show one decimal.
+        let part = (part * 10.).round() / 10.;
+        format!(
+            "{}% of this PC's {all} threads are {part}. All agents share them, in every project, with each build and test they start.",
+            self.share
+        )
+    }
+    /// The bar that shows the share, pressed or dragged to another one.
+    /// `level` is how many steps are filled while it moves there.
+    pub fn slide(&self, ui: &Ui, bar: egui::Rect) -> (f32, Response, Option<Set>) {
+        let id = ui.id().with(Self::NAME);
+        let res = ui.interact(bar, id, egui::Sense::click_and_drag());
+        let name = format!("{}: {} percent", Self::NAME, self.share);
+        let kind = egui::WidgetType::Slider;
+        res.widget_info(|| egui::WidgetInfo::labeled(kind, true, &name));
+        let time = ui.style().animation_time;
+        let filled = f32::from(self.share / limit::STEP);
+        let level = ui.ctx().animate_value_with_time(id, filled, time);
+        let picked = res
+            .interact_pointer_pos()
+            .filter(|_| res.clicked() || res.dragged())
+            .map(|at| {
+                let part = (at.x - bar.left()) / bar.width();
+                let step = (part * f32::from(Self::STEPS)).floor() + 1.;
+                step.clamp(1., Self::STEPS.into()) as u8 * limit::STEP
+            })
+            .filter(|share| *share != self.share);
+        (level, res, picked.map(Set::Share))
+    }
+    /// The share one press further, unless it ends there.
+    pub fn stepped(&self, up: bool) -> Option<Set> {
+        let next = limit::stepped(self.share, up);
+        (next != self.share).then_some(Set::Share(next))
+    }
 }
 pub enum Set {
     /// None takes the limit away.
@@ -31,6 +86,8 @@ pub enum Set {
     Access(Access),
     Look(Appearance),
     Motion(bool),
+    /// Percent of the processor.
+    Share(u8),
     /// Open another page of Settings.
     More(Tab),
 }
@@ -63,6 +120,33 @@ impl Studio {
             paused: self.runtime["paused"] == true,
             look: self.appearance,
             motion: !self.reduced,
+            processor: self.processor(),
+        }
+    }
+    fn processor(&self) -> Option<Processor> {
+        /// Threads of the PC in the example.
+        const EXAMPLE: u32 = 16;
+        if self.preview {
+            return Some(Processor {
+                share: self.example_share,
+                threads: EXAMPLE,
+            });
+        }
+        cfg!(windows).then(|| Processor {
+            share: limit::share(),
+            threads: limit::threads(),
+        })
+    }
+    /// Keeps the share for the next start and lets it count at once.
+    fn set_share(&mut self, share: u8) {
+        if self.preview {
+            self.example_share = share;
+        } else if let Err(e) = self
+            .crew
+            .save_share(share)
+            .and_then(|()| limit::choose(share))
+        {
+            self.error = format!("Unable to change the processor limit: {e:#}");
         }
     }
     pub(super) fn preferences(&mut self, ui: &mut Ui, p: Paint) {
@@ -93,6 +177,7 @@ impl Studio {
             Set::Access(a) => self.control("access", "", json!({"mode":a.mode()})),
             Set::Look(look) => self.set_appearance(look),
             Set::Motion(on) => self.set_motion(on),
+            Set::Share(share) => self.set_share(share),
             Set::More(tab) => self.admin.tab = tab as u8,
         }
     }

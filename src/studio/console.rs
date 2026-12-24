@@ -490,6 +490,21 @@ pub fn digits(g: &Painter, at: Pos2, height: f32, text: &str, c: C) -> f32 {
     x * k
 }
 
+/// A row of `of` lights that fills `r`, the first `on` of them lit.
+pub fn lights(g: &Painter, r: Rect, on: usize, of: usize, c: C) {
+    let step = r.width() / of as f32;
+    if on > 0 {
+        let lit = r.with_max_x(r.left() + on as f32 * step);
+        let halo = RectShape::filled(lit.expand(1.), 2., design::alpha(c, 90));
+        g.add(halo.with_blur_width(6.));
+    }
+    for i in 0..of {
+        let x = r.left() + i as f32 * step + 1.;
+        let part = design::rect(x, r.top(), step - 2., r.height());
+        g.rect_filled(part, 1.5, if i < on { c } else { UNLIT });
+    }
+}
+
 /// Turn of a knob from its lowest to its highest setting, radians.
 const KNOB_SWEEP: f32 = 1.5 * PI;
 /// A knob showing `value` from 0 to 1, with `stops` marks around it.

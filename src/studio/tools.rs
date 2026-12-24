@@ -144,20 +144,9 @@ fn call(
         .stderr(Stdio::piped());
     crate::providers::inherit_tools(&mut cmd);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let (mut child, guard) = crate::runner::platform::launch(&mut cmd)?;
+    #[cfg(not(windows))]
     let mut child = cmd.spawn()?;
-    #[cfg(windows)]
-    let guard = match crate::runner::platform::job(&child) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-    };
     let input = child.stdin.take().context("Missing tool input")?;
     let output = child.stdout.take().context("Missing tool output")?;
     let errors = child.stderr.take().context("Missing diagnostic pipe")?;

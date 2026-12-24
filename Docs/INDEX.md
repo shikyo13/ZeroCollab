@@ -13,5 +13,5 @@
 | Artwork | [Pose cut-outs](../art/poses.py), [their eyes](../art/eyes.py), [head cut-outs](../art/heads.py), [3D heads](../art/crew.py), [console materials](../art/materials.py), [jog wheel](../art/console.py) |
 | Durable work | [Rooms](../src/room.rs), [queue](../src/room_scheduler.rs), [handing out work](../src/room_handout.rs), [changes](../src/room_ops.rs), [joining, leading and leaving the team](../src/room_members.rs), [team presets](../src/room_presets.rs), [what a team needs to start](../src/room_start.rs), [what waits for the owner](../src/room_waiting.rs) |
 | Research record | [Decisions](../src/room_decisions.rs), [material](../src/room_materials.rs), [backups](../src/room_backup.rs) |
-| Tools | [Providers](../src/providers.rs), [workers](../src/bin/), [agent skills](../agent-skills/) |
+| Tools | [Providers](../src/providers.rs), [starting their programs](../src/runner.rs), [the share of the processor they may use](../src/limit.rs), [workers](../src/bin/), [agent skills](../agent-skills/) |
 | Verification and distribution | [Tests](../tests/), [room tests](../src/room_tests.rs), [Windows installer](../installer.wxs) |

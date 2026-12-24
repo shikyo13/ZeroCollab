@@ -118,20 +118,16 @@ impl Crew {
     pub fn save_motion(&self, on: bool) -> Result<()> {
         self.save_preference("motion", i64::from(on))
     }
+    /// Percent of the processor the agents may use together.
+    pub fn save_share(&self, share: u8) -> Result<()> {
+        self.save_preference(crate::limit::KEPT_AS, share.into())
+    }
     /// Opens the store and returns how the app was last drawn.
     pub fn load(&mut self) -> Result<Appearance> {
-        let path = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|s| std::path::PathBuf::from(s).join(".local/share"))
-            })
-            .context("No local data directory")?;
-        let path = crate::data_root(path);
-        std::fs::create_dir_all(&path)?;
+        std::fs::create_dir_all(crate::local_data()?)?;
         use rusqlite::OpenFlags as F;
         let db = Connection::open_with_flags(
-            path.join("portraits.sqlite"),
+            crate::display_store()?,
             F::SQLITE_OPEN_CREATE
                 | F::SQLITE_OPEN_READ_WRITE
                 | F::SQLITE_OPEN_NOFOLLOW

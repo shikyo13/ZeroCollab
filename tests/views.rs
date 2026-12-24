@@ -287,6 +287,8 @@ fn as_app() -> WgpuTestRenderer {
 mod board;
 #[path = "views/review.rs"]
 mod review;
+#[path = "views/settings.rs"]
+mod settings;
 #[path = "views/task.rs"]
 mod task;
 #[path = "views/team.rs"]

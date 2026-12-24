@@ -117,17 +117,7 @@ fn segments_row(g: &Painter, r: Rect, done: usize, of: usize, p: Paint) {
     let most = ((inner.width() / SEGMENT) as usize).min(SEGMENTS_MOST);
     let n = of.clamp(1, most.max(1));
     let on = if of > n { done * n / of } else { done };
-    let step = inner.width() / n as f32;
-    let lit = inner.with_max_x(inner.left() + on as f32 * step);
-    if on > 0 {
-        let halo = RectShape::filled(lit.expand(1.), 2., design::alpha(GREEN, 90));
-        g.add(halo.with_blur_width(6.));
-    }
-    for i in 0..n {
-        let x = inner.left() + i as f32 * step + 1.;
-        let part = rect(x, inner.top(), step - 2., inner.height());
-        g.rect_filled(part, 1.5, if i < on { GREEN } else { UNLIT });
-    }
+    lights(g, inner, on, n, GREEN);
 }
 /// The last module, with words on it while it is `alone`. Returns whether it
 /// was pressed.
