@@ -6,6 +6,8 @@ use scheduler::claim;
 mod handing_out;
 #[path = "room_member_tests.rs"]
 mod leaving;
+#[path = "room_message_tests.rs"]
+mod asking;
 #[path = "room_preset_tests.rs"]
 mod keeping_teams;
 #[path = "room_start_tests.rs"]

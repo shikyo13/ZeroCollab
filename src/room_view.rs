@@ -182,7 +182,7 @@ impl Room {
         let is_paused = paused(db)?;
         let jobs = rows(
             db,
-            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'failures',json_extract(j.info,'$.failures'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'steps',(SELECT count(*) FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message')),'step_at',(SELECT e.created FROM tool_events e WHERE e.token=j.token ORDER BY e.id DESC LIMIT 1),'bytes',json_extract(j.info,'$.bytes'),'parent',json_extract(j.info,'$.parent'),'scope_warning',json_extract(j.info,'$.scope_warning'),'model',json_extract(j.info,'$.model'),'effort',(SELECT effort FROM attempts a WHERE a.token=j.token),'sealed',EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0),'draft',CASE WHEN j.state='running' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) THEN (SELECT substr(group_concat(piece,'' ORDER BY idx),-650) FROM (SELECT e.id as idx, json_extract(event,'$.text') AS piece FROM tool_events e WHERE e.token=j.token AND e.label='Message' ORDER BY e.id DESC LIMIT 32) AS tail) END,'tool',(SELECT label FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) ORDER BY e.id DESC LIMIT 1)) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
+            "SELECT json_object('id',j.id,'title',w.title,'chat',EXISTS(SELECT 1 FROM chat_dispatch q WHERE q.task=j.task),'asker',(SELECT r.actor FROM between_teammates m JOIN records r ON r.id=m.record WHERE m.task=j.task),'task_id',j.task,'phase',j.phase,'agent',j.actor,'state',j.state,'due',j.due,'remaining',max(0,j.due-unixepoch()),'reason',json_extract(j.info,'$.reason'),'step',json_extract(j.info,'$.step'),'failures',json_extract(j.info,'$.failures'),'automatic',json_extract(j.info,'$.automatic'),'started',json_extract(j.info,'$.started'),'steps',(SELECT count(*) FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message')),'step_at',(SELECT e.created FROM tool_events e WHERE e.token=j.token ORDER BY e.id DESC LIMIT 1),'bytes',json_extract(j.info,'$.bytes'),'parent',json_extract(j.info,'$.parent'),'scope_warning',json_extract(j.info,'$.scope_warning'),'model',json_extract(j.info,'$.model'),'effort',(SELECT effort FROM attempts a WHERE a.token=j.token),'sealed',EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0),'draft',CASE WHEN j.state='running' AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) THEN (SELECT substr(group_concat(piece,'' ORDER BY idx),-650) FROM (SELECT e.id as idx, json_extract(event,'$.text') AS piece FROM tool_events e WHERE e.token=j.token AND e.label='Message' ORDER BY e.id DESC LIMIT 32) AS tail) END,'tool',(SELECT label FROM tool_events e WHERE e.token=j.token AND e.label NOT IN ('Result','Message') AND NOT EXISTS(SELECT 1 FROM panel_turns t WHERE t.task=j.task AND t.visible=0) ORDER BY e.id DESC LIMIT 1)) FROM jobs j JOIN work w ON w.id=j.task ORDER BY (j.state='running') DESC,w.priority,j.due",
         )?;
         let sessions = rows(
             db,
@@ -343,7 +343,7 @@ impl Room {
         let tasks = state["tasks"].as_array_mut().context("No board")?;
         let archived = rows(
             db,
-            "SELECT json_object('id',w.id,'title',w.title) FROM archived_cards a JOIN work w ON a.task=w.id ORDER BY a.archived DESC",
+            "SELECT json_object('id',w.id,'title',w.title) FROM archived_cards a JOIN work w ON a.task=w.id WHERE NOT EXISTS(SELECT 1 FROM between_teammates m WHERE m.task=w.id) ORDER BY a.archived DESC",
         )?;
         if !archived.is_empty() {
             let hidden: BTreeSet<_> = archived.iter().map(|v| text(v, "id")).collect();
@@ -401,6 +401,22 @@ impl Room {
                     .as_array_mut()
                     .context("Task labels")?
                     .push(row["label"].clone());
+            }
+        }
+        // The board does not have the messages a card waits for, so they come
+        // with it.
+        for row in rows(
+            db,
+            "SELECT json_object('task',e.task,'id',w.id,'title',w.title) FROM edge e JOIN between_teammates m ON m.task=e.dependency JOIN work w ON w.id=m.task WHERE w.status!='done'",
+        )? {
+            if let Some(i) = by_task.get(text(&row, "task")) {
+                if tasks[*i]["after_messages"].is_null() {
+                    tasks[*i]["after_messages"] = json!([]);
+                }
+                tasks[*i]["after_messages"]
+                    .as_array_mut()
+                    .context("Task messages")?
+                    .push(json!({"id":row["id"],"title":row["title"]}));
             }
         }
         // Card signals. Counts only; the inspector reads the rows themselves.
@@ -476,7 +492,7 @@ impl Room {
         let release_manager = release::manager(db).unwrap_or_default();
         #[cfg(not(windows))]
         let release_manager = String::new();
-        let runtime = json!({"release_manager":release_manager,"agents":cfg,"looks":c["looks"],"paused":is_paused,"project_id":self.id,"runs":runs,"waiting":waiting::list(db)?,"answered":waiting::answered(db)?,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
+        let runtime = json!({"release_manager":release_manager,"agents":cfg,"looks":c["looks"],"paused":is_paused,"project_id":self.id,"runs":runs,"waiting":waiting::list(db)?,"messages":messages::closed(db,None)?,"jobs":jobs,"link":connection,"limits":c["limits"],"exceptions":c["exceptions"],"responders":{"lead":first,"configured":{"lead":c["lead"],"backup":c["backup"]}},"goal":c["goal"]});
         let folders = rows(
             &self.catalog.db,
             "SELECT json_object('path',f.path) FROM linked_folders f JOIN projects p ON f.project=p.id WHERE p.active=1 ORDER BY f.path",

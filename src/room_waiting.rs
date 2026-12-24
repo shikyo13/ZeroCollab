@@ -5,187 +5,121 @@ use super::*;
 /// Seconds in which a decision can be taken back. The work it starts begins
 /// after them, so that taking it back never stops a turn.
 pub(crate) const UNDO: i64 = 7;
-/// Why a turn runs that answers a review or a follow-up.
-pub(super) const REQUEST: &str = "Assigned request";
-
 /// Requests between teammates have a card each, which keeps their turn and their
-/// answer. It is no work of its own, so the board leaves it out unless it needs
-/// the owner: its turn stopped or asks something, or it is in review because it
-/// turned out to be more than an answer.
-pub(super) fn schema() -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS messages(task TEXT PRIMARY KEY REFERENCES work(id),record INTEGER NOT NULL REFERENCES records(id));
-         DROP VIEW IF EXISTS off_board;
-         DROP VIEW IF EXISTS between_teammates;
-         CREATE VIEW between_teammates AS SELECT m.task FROM messages m
-         WHERE NOT EXISTS(SELECT 1 FROM history h WHERE h.task=m.task AND (
-             h.actor='user' AND h.kind IN ('revise','steer_task')
-             OR h.kind='wake' AND (instr(h.body,' • answer • ')=0 OR instr(h.body,'{}')=1)));
-         CREATE VIEW off_board AS SELECT b.task FROM between_teammates b JOIN work w ON w.id=b.task LEFT JOIN jobs j ON j.task=b.task
-         WHERE w.status!='review' AND coalesce(j.state,w.status) NOT IN ('blocked','failed','budget','interrupted');",
-        handout::ASSIGNED
-    )
+/// answer. It is no work, so the board never has it, whatever becomes of it.
+/// `work` marks the ones that a teammate or the owner made work of: they were
+/// handed out, renamed or rewritten, or the owner steered them. From then on
+/// they are cards like any other. `asked_on` is the card whose turn asked.
+const LISTS: &str = "
+CREATE TABLE IF NOT EXISTS {place}.messages(task TEXT PRIMARY KEY REFERENCES work(id),record INTEGER NOT NULL REFERENCES records(id),asked_on TEXT,work INTEGER NOT NULL DEFAULT 0);
+DROP VIEW IF EXISTS {place}.between_teammates;
+CREATE VIEW {place}.between_teammates AS SELECT task,record,asked_on FROM messages WHERE work=0;";
+/// What makes work of a message, whoever does it: other words on its card, or a
+/// turn that does not answer the request.
+const TAKEN: &str = "
+DROP TRIGGER IF EXISTS rewritten_message;
+CREATE TRIGGER rewritten_message AFTER UPDATE OF title,details ON work
+WHEN NEW.title!=OLD.title OR NEW.details!=OLD.details BEGIN
+ UPDATE messages SET work=1 WHERE task=NEW.id;
+END;
+DROP TRIGGER IF EXISTS message_at_work;
+CREATE TRIGGER message_at_work AFTER INSERT ON jobs
+WHEN json_extract(NEW.info,'$.record') IS NULL BEGIN
+ UPDATE messages SET work=1 WHERE task=NEW.task;
+END;";
+
+/// Keeps the messages of a project from here on, and finds the earlier ones.
+pub(super) fn prepare(db: &Connection) -> Result<()> {
+    db.execute_batch(&LISTS.replace("{place}", "main"))?;
+    db.execute_batch(TAKEN)?;
+    enlist(db)
 }
-/// Makes the card of a teammate's request, with a turn to answer it.
-pub(super) fn ask(
-    db: &Connection,
-    c: &V,
-    record: i64,
-    about: &str,
-    who: &str,
-    channel: &str,
-) -> Result<()> {
-    let (kind, reference, body): (String, String, String) = db.query_row(
-        "SELECT kind,ref,body FROM records WHERE id=?1",
-        [record],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    // [`enlist`] knows the requests of earlier versions by these words.
-    let brief = format!("Original task {about}. {kind} #{record}. Revision {reference}\n{body}");
-    let card = ops::create(db, &format!("{kind} · {body}"), &brief, who)?;
-    db.execute(
-        "INSERT INTO subtasks(parent,child) VALUES(?1,?2)",
-        params![about, card],
-    )?;
-    db.execute(
-        "INSERT INTO messages(task,record) VALUES(?1,?2)",
-        params![card, record],
-    )?;
-    let more =
-        json!({"record":record,"channel":channel,"scope_warning":providers::scope_warning(&body)});
-    scheduler::enqueue(db, c, &card, who, ("answer", REQUEST), 0, &more)
-}
-/// Keeps an answer with its request, and with the card that was asked about.
-/// Whoever answered from another turn already has done so.
-pub(super) fn answer_request(db: &Connection, record: i64, who: &str, answer: &str) -> Result<()> {
-    let asked: Option<(String, String)> = db
-        .query_row(
-            "UPDATE records SET state='answered',result=?1 WHERE id=?2 AND state='open' AND recipient=?3
-             RETURNING coalesce(task,''),kind",
-            params![answer, record, who],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((about, kind)) = asked.filter(|(about, _)| !about.is_empty()) {
-        activity(db, &about, who, &kind, answer)?;
+/// Finds the messages of a project that is only read, and that no version since
+/// 1.2.0 has opened. The list is gone with the connection.
+pub(super) fn recall(db: &Connection) -> Result<()> {
+    if overview::known(db, "between_teammates")? || !overview::known(db, "records")? {
+        return Ok(());
     }
-    Ok(())
+    // A list outside the file cannot refer to its tables.
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    db.execute_batch(&LISTS.replace("{place}", "temp"))?;
+    enlist(db)
+}
+/// The text on the card of a request. [`enlist`] knows the requests of earlier
+/// versions by it.
+pub(super) fn brief(about: &str, kind: &str, record: i64, reference: &str, body: &str) -> String {
+    format!("Original task {about}. {kind} #{record}. Revision {reference}\n{body}")
 }
 /// Finds the requests between teammates that were made up to version 1.2.0. A
-/// card is one only if its whole text is that of its request.
-pub(super) fn enlist(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT OR IGNORE INTO messages(task,record) SELECT w.id,r.id FROM work w
-         JOIN records r ON r.id=CAST(substr(w.details,instr(w.details,' #')+2) AS INTEGER)
+/// card is one only if its whole text is that of its request, and its history
+/// says whether it became work: a turn that was no answer, a new title, or the
+/// owner's word. Words right after the room held a turn answered a question.
+fn enlist(db: &Connection) -> Result<()> {
+    let sql = format!(
+        "INSERT OR IGNORE INTO messages(task,record,work) SELECT w.id,r.id,
+            EXISTS(SELECT 1 FROM jobs j WHERE j.task=w.id AND json_extract(j.info,'$.record') IS NULL)
+            OR EXISTS(SELECT 1 FROM history h WHERE h.task=w.id AND (
+                h.kind='wake' AND (instr(h.body,' • answer • ')=0 OR instr(h.body,'{}')=1)
+                OR h.kind='delegate' AND instr(h.body,' → @')!=0
+                OR h.kind='create' AND h.body!=w.title
+                OR h.actor='user' AND h.kind='revise'
+                OR h.actor='user' AND h.kind='steer_task' AND coalesce((SELECT b.actor FROM history b
+                    WHERE b.task=h.task AND b.id<h.id ORDER BY b.id DESC LIMIT 1),'')!='room'))
+         FROM work w JOIN records r ON r.id=CAST(substr(w.details,instr(w.details,' #')+2) AS INTEGER)
          WHERE r.kind IN ('review','followup') AND r.actor!='user'
          AND w.details='Original task '||coalesce(r.task,'')||'. '||r.kind||' #'||r.id||'. Revision '||r.ref||char(10)||r.body",
-        [],
-    )?;
+        handout::ASSIGNED
+    );
+    db.execute(&sql, [])?;
+    Ok(())
+}
+/// The owner gives a message a new direction, so it is work from now on.
+pub(super) fn takes_over(db: &Connection, card: &str) -> Result<()> {
+    db.execute("UPDATE messages SET work=1 WHERE task=?1", [card])?;
     Ok(())
 }
 
-/// Cards that wait for the owner, the next one first: questions, since their
+/// All that waits for the owner, the next one first: questions, since their
 /// agents stand still, then finished work. A `question` was asked by an agent,
-/// `stopped` work was held by the room, and a `review` is a result to decide.
+/// `stopped` work was held by the room, a `stuck` message has nobody who
+/// answers it, and a `review` is a result to decide.
 pub(super) fn list(db: &Connection) -> Result<Vec<V>> {
     let mut all = questions(db)?;
-    all.extend(results(db, false)?);
+    all.extend(results(db)?);
     Ok(all)
 }
 
-/// Requests between teammates that were answered, the newest first. The board
-/// does not have them, so each comes with what there is to read on its card.
-pub(super) fn answered(db: &Connection) -> Result<Vec<V>> {
-    let sql = "SELECT json_object('id',w.id,'kind','answered','by',w.owner,'asker',r.actor,'at',said.created,'text',said.body,
-            'card',json_object('id',w.id,'title',w.title,'owner',w.owner,'status',w.status,'priority',w.priority,'updated',w.updated,'details',r.body))
-         FROM off_board o JOIN work w ON w.id=o.task JOIN messages m ON m.task=w.id JOIN records r ON r.id=m.record
-         JOIN history said ON said.id=(SELECT max(h.id) FROM history h WHERE h.task=w.id AND h.actor NOT IN ('user','room') AND h.kind IN ('submit',r.kind))
-         WHERE w.status='done' AND NOT EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=w.id)
-         ORDER BY said.id DESC";
-    read(db, sql, [])
-}
-
-/// Results without a decision. An answer from one teammate to another is told
-/// apart by its card, as long as it did no other work and the owner had no part
-/// in it. Anything else is for the owner, and so is an answer that is not the
-/// one that was handed in. A card without a sound result comes with the text
-/// there is on it.
-fn results(db: &Connection, between_teammates: bool) -> Result<Vec<V>> {
-    // A project that no version since 1.2.0 opened has no such list.
-    let message = if overview::known(db, "between_teammates")? {
-        "EXISTS(SELECT 1 FROM between_teammates b WHERE b.task=w.id)"
-    } else {
-        "0"
-    };
+/// Results without a decision. An answer between teammates is none. A card
+/// without a sound result comes with the text there is on it.
+fn results(db: &Connection) -> Result<Vec<V>> {
     let sql = format!(
         "SELECT json_object('id',w.id,'by',w.owner,'at',w.updated,'submitted',w.submitted,
             'text',iif(w.submitted IS NULL,(SELECT h.body FROM history h WHERE h.task=w.id AND h.kind IN ('update','question','blocker')
-                AND h.actor NOT IN ('user','room') AND instr(h.body,'review  ')!=1 ORDER BY h.id DESC LIMIT 1),NULL),
-            'between',{message})
+                AND h.actor NOT IN ('user','room') AND instr(h.body,'review  ')!=1 ORDER BY h.id DESC LIMIT 1),NULL))
          FROM work w
          WHERE {} AND w.status='review' AND w.approved IS NULL
          ORDER BY w.priority,w.changed DESC",
         overview::on_board(db)?
     );
-    let mut all = Vec::new();
-    for mut card in read(db, &sql, [])? {
+    let mut all = read(db, &sql, [])?;
+    for card in &mut all {
         let digest = card["submitted"].take();
-        let mut between = card["between"] == 1 && digest.is_string();
         if digest.is_string() {
-            let result = handed_in(db, text(&card, "id"))?;
+            let result = handed_in(db, text(card, "id"))?;
             if !submission_matches(digest.as_str(), result.as_deref()) {
                 card["text"] = json!(result);
-                between = false;
             }
         }
-        if between != between_teammates {
-            continue;
-        }
         card["kind"] = json!("review");
-        let fields = card.as_object_mut().context("No card")?;
-        fields.remove("submitted");
-        fields.remove("between");
-        all.push(card);
+        card.as_object_mut().context("No card")?.remove("submitted");
     }
     Ok(all)
 }
 
-/// Closes answers between teammates: the one on this card, or all that stand in
-/// review. Whoever asked has the answer with the request and with the card, and
-/// waits for its turn to end and not for the card.
-pub(super) fn close_answers(db: &Connection, only: Option<&str>) -> Result<()> {
-    for card in results(db, true)? {
-        let id = text(&card, "id");
-        if only.is_some_and(|one| one != id) || files::load(db, id)?.is_some() {
-            continue;
-        }
-        db.execute("UPDATE work SET status='done' WHERE id=?1", [id])?;
-        let note = "A teammate asked for this answer and has it. Nobody waits for the user.";
-        activity(db, id, "room", "answered", note)?;
-    }
-    Ok(())
-}
-/// Closes the card of a request that was answered before its own turn began. Its
-/// turn is gone, so nothing would ever happen on it. The answer is kept there.
-pub(super) fn close_unread(
-    db: &Connection,
-    id: &str,
-    (who, kind, answer): (&str, &str, &str),
-) -> Result<()> {
-    let closed = db.execute(
-        "UPDATE work SET status='done' WHERE id=?1 AND id IN (SELECT task FROM between_teammates)
-         AND NOT EXISTS(SELECT 1 FROM edge e JOIN work d ON d.id=e.dependency WHERE e.task=?1 AND d.status!='done')",
-        [id],
-    )?;
-    if closed == 1 {
-        activity(db, id, who, kind, answer)?;
-    }
-    Ok(())
-}
-
-/// Work that stands still until the owner says something: an agent asked and
-/// stopped, the room held a turn, or an agent put the card on Blocked. What the
-/// owner stopped, and what waits for another card, is not among it.
+/// What stands still until the owner says something: an agent asked and
+/// stopped, the room held a turn, an agent put the card on Blocked, or a
+/// message got stuck. Work that the owner stopped, and what waits for another
+/// card, is not among it.
 fn questions(db: &Connection) -> Result<Vec<V>> {
     let sql = format!(
         "SELECT json_object('id',w.id,
@@ -207,12 +141,20 @@ fn questions(db: &Connection) -> Result<Vec<V>> {
         board = overview::on_board(db)?
     );
     let mut all = read(db, &sql, [])?;
+    all.extend(messages::calls(db)?);
     // The one that has stood still longest comes first.
     all.sort_by(|a, b| {
         let at = |v: &V| v["at"].as_f64().unwrap_or_default();
         at(a).total_cmp(&at(b))
     });
     Ok(all)
+}
+/// What a teammate said last on a card, and who.
+pub(super) fn last_word(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
+    let sql = "SELECT actor,body FROM history WHERE task=?1 AND kind IN ('update','question','blocker') AND actor NOT IN ('user','room')
+         AND instr(body,'blocked  ')!=1 AND instr(body,'open  ')!=1 ORDER BY id DESC LIMIT 1";
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    Ok(db.query_row(sql, [card], row).optional()?)
 }
 fn read(db: &Connection, sql: &str, with: impl rusqlite::Params) -> Result<Vec<V>> {
     let mut q = db.prepare_cached(sql)?;
@@ -291,6 +233,8 @@ pub(super) fn answer(db: &Connection, c: &mut V, b: &V, folder: &str) -> Result<
     let asked = open["kind"] == "question";
     ensure!(!asked || !words.is_empty(), "Write your answer first");
     let undo = ops::before(db, id)?;
+    // A message may have lost its turn, and then gets another one.
+    let message = messages::resend(db, c, id, UNDO)?;
     let said = if words.is_empty() {
         None
     } else {
@@ -317,7 +261,7 @@ pub(super) fn answer(db: &Connection, c: &mut V, b: &V, folder: &str) -> Result<
                 [id, note],
             )?;
         }
-    } else {
+    } else if !message {
         let owner = text(&undo, "owner");
         let who = if owner.is_empty() {
             text(open, "by")

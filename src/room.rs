@@ -32,6 +32,8 @@ mod legacy;
 pub(crate) mod materials;
 #[path = "room_members.rs"]
 pub(crate) mod members;
+#[path = "room_messages.rs"]
+mod messages;
 #[path = "room_ops.rs"]
 mod ops;
 #[path = "room_overview.rs"]
@@ -234,8 +236,7 @@ fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
     tx.execute_batch(browser::SCHEMA)?;
     tx.execute_batch(decisions::SCHEMA)?;
     tx.execute_batch(handout::SCHEMA)?;
-    tx.execute_batch(&waiting::schema())?;
-    waiting::enlist(&tx)?;
+    waiting::prepare(&tx)?;
     // Chat uses the same durable queue and receipt foreign keys as tasks.
     // Keep its rows for audit and retry, outside the board and approval inbox.
     // Import only unmodified legacy questions, never an assignment with a
@@ -329,8 +330,9 @@ fn prepare(mut d: Workspace, initial: Option<&V>) -> Result<Workspace> {
             "Interrupted turns without a saved session are in the queue.",
         )?;
     }
-    // Up to version 1.2.0 answers between teammates waited for the user's word.
-    waiting::close_answers(&tx, None)?;
+    // A restart takes turns away, and up to version 1.2.0 messages between
+    // teammates could lose theirs or wait for the user's word.
+    messages::settle(&tx, &config(&tx)?)?;
     tx.commit()?;
     Ok(d)
 }
@@ -732,6 +734,7 @@ impl Room {
                 activity(&tx, "", "user", "resume", "Team resumed")?;
             }
         }
+        messages::settle(&tx, &c)?;
         save(&tx, &c)?;
         #[cfg(windows)]
         for gone in &leaving {
@@ -1341,6 +1344,8 @@ pub(crate) fn run(
                     "devices" => Ok(providers::devices()),
                     "journal" => view::journal(&room.data.db, b),
                     "message" => view::message(&room.data.db, b),
+                    "teammates" => messages::closed(&room.data.db, b["before"].as_i64()),
+                    "teammate" => messages::open(&room.data.db, text(b, "task_id")),
                     "page_messages" => view::page_messages(&room.data.db, b),
                     "member" => members::facts(&room.data.db, text(b, "agent")),
                     "members" => strings(b, "agents")?

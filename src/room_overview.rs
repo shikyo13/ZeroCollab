@@ -16,7 +16,7 @@ pub(super) fn on_board(db: &Connection) -> Result<String> {
     let mut sql = String::from("1");
     for list in [
         "chat_dispatch",
-        "off_board",
+        "between_teammates",
         "deleted_cards",
         "archived_cards",
     ] {
@@ -27,10 +27,11 @@ pub(super) fn on_board(db: &Connection) -> Result<String> {
     Ok(sql)
 }
 
-/// Whether a project has this list.
+/// Whether a project has this list, in its file or recalled for this connection.
 pub(super) fn known(db: &Connection, list: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=?1)",
+        "SELECT EXISTS(SELECT 1 FROM (SELECT type,name FROM main.sqlite_schema UNION ALL SELECT type,name FROM temp.sqlite_schema)
+         WHERE type IN ('table','view') AND name=?1)",
         [list],
         |r| r.get(0),
     )?)
@@ -72,6 +73,7 @@ fn closed(root: &Path, id: &str) -> Result<V> {
     )?;
     db.busy_timeout(Duration::from_millis(200))?;
     db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    waiting::recall(&db)?;
     facts(&db)
 }
 
