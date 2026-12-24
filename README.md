@@ -47,7 +47,7 @@ Use Rust 1.94 or later with the MSVC toolchain, Windows build tools, CMake and W
 ```powershell
 cargo test --locked --release
 cargo build --locked --release
-wix build -arch x64 -bindpath build/cargo/release -bindpath . -intermediatefolder build/cargo/wix -pdbtype none -o build/ZeroCollab-1.2.0-x64.msi installer.wxs
+wix build -arch x64 -bindpath build/cargo/release -bindpath . -intermediatefolder build/cargo/wix -pdbtype none -o build/ZeroCollab-1.2.1-x64.msi installer.wxs
 ```
 
 `cargo run --release --locked` starts the desktop during development. Build all binaries before using provider workers. Live account and installed UI checks are opt-in.

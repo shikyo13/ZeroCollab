@@ -204,7 +204,7 @@ impl Studio {
             self.admin.direct = false;
             self.change(json!({"action":"control","op":kind,"body":body,"project":self.board.project,"agent":agent}));
         } else if self.connected {
-            self.receipt = "The last change is still saving. Try again in a moment.".into();
+            self.error = "The last change is still saving. Try again in a moment.".into();
         } else {
             self.error = "The room is not connected, so nothing changed.".into();
         }
@@ -250,7 +250,7 @@ impl Studio {
                 }
                 if let Some(rx)=&self.admin.pending{
                     match rx.try_recv(){
-                        Ok(true)=>{self.admin.pending=None;self.receipt="Room closed cleanly".into();}
+                        Ok(true)=>{self.admin.pending=None;self.confirm.show("Room closed cleanly","");}
                         Err(mpsc::TryRecvError::Empty)=>{ui.small("Room window active or opening");}
                         _=>{self.admin.pending=None;self.error="Room did not open or close cleanly. Check the folder, other open rooms and desktop diagnostics.".into();}
                     }

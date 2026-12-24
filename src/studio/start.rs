@@ -62,7 +62,10 @@ impl Studio {
             if ui.button("Dismiss").clicked() {
                 self.error.clear();
             }
-            ui.colored_label(p.stages[2], &self.error);
+            let said = ui.colored_label(p.stages[2], &self.error);
+            ui.ctx().accesskit_node_builder(said.id, |node| {
+                node.set_live(egui::accesskit::Live::Assertive);
+            });
             if let Some(missing) = Missing::said(&self.error) {
                 self.fixes(ui, missing);
             }

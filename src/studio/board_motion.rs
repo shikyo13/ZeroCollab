@@ -70,6 +70,8 @@ pub struct Placed {
     pub alpha: f32,
 }
 
+/// Name of the area with the key that takes a move or a decision back.
+pub const UNDO: &str = "board-undo";
 /// A move or a decision the owner can take back for a few seconds once the room
 /// has confirmed it.
 pub struct MoveUndo {
@@ -78,8 +80,6 @@ pub struct MoveUndo {
     pub done: String,
     /// The owner's words that went with it.
     pub words: String,
-    /// Said across the page once it is confirmed.
-    pub cheer: &'static str,
     pub confirmed: bool,
     pub shown: Option<f64>,
 }

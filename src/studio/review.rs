@@ -606,7 +606,8 @@ impl Studio {
             && let Some(card) = self.board.all.get(before)
         {
             let title = field(&card.data, "title");
-            self.receipt =
+            // It must not go unread, because their words were not sent.
+            self.error =
                 format!("“{title}” no longer waits for you. What you wrote is kept on its card.");
         }
     }
@@ -1031,17 +1032,18 @@ impl Studio {
         } else {
             json!({"task_id":id,"text":words,"run":true})
         };
+        let ready = self.available();
         self.control(op, "", body);
-        if !self.pending {
+        if !(ready && self.pending) {
             return;
         }
         self.reviews.sent = id.to_owned();
+        self.confirm.next = Some((done.clone(), cheer));
         let goal = self.runtime["goal"]["id"] == id;
         self.motion.undo = (!goal).then(|| MoveUndo {
             task: id.to_owned(),
             done,
             words,
-            cheer,
             confirmed: false,
             shown: None,
         });
