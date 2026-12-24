@@ -60,6 +60,7 @@ use std::sync::Arc;
 use crate::{
     board::{Board, field, items},
     live::Live,
+    one_window::{OneWindow, Start},
     session::{Session, Source},
 };
 use eframe::egui::{self, Align, Button, Color32 as C, Frame, Layout, Margin, RichText as T, Vec2};
@@ -154,6 +155,8 @@ fn acknowledge_message(
 pub struct Studio {
     source: Option<Source>,
     room_source: Option<(std::path::PathBuf, bool)>,
+    /// Keeps the room to one window. Pages in tests have none.
+    place: Option<Arc<OneWindow>>,
     history_page: V,
     media: Option<crate::media::Media>,
     zoom: Option<egui::TextureHandle>,
@@ -249,6 +252,33 @@ pub struct Studio {
     quitting: bool,
 }
 impl Studio {
+    /// The window of a start, or nothing when the room's window was open
+    /// already and came to the front.
+    pub fn open(source: Source) -> Option<Self> {
+        let place = match &source {
+            Source::Room { path, .. } => Some(OneWindow::of(path)),
+            _ => None,
+        };
+        let start = place.as_ref().map_or(Start::First, |p| p.take());
+        let mut app = Self::new(source);
+        app.place = place;
+        match start {
+            Start::First => {}
+            Start::Shown => return None,
+            Start::Held => {
+                app.source = None;
+                app.loading = false;
+                app.error = crate::workspace::room::TAKEN.into();
+            }
+        }
+        Some(app)
+    }
+    /// Says which window a second start brings to the front.
+    pub fn shown_in(&self, window: &impl eframe::wgpu::rwh::HasWindowHandle) {
+        if let Some(place) = &self.place {
+            place.shown_in(window);
+        }
+    }
     #[cfg(not(windows))]
     fn dictating(&self) -> bool {
         false
@@ -268,6 +298,7 @@ impl Studio {
                 Source::Room { path, create } => Some((path.clone(), *create)),
                 _ => None,
             },
+            place: None,
             history_page: V::Null,
             source: Some(source),
             board: Board::default(),
@@ -1281,10 +1312,23 @@ impl Studio {
                     }))
     }
     fn handle_close(&self, ctx: &egui::Context) {
-        if self.keep_running() && ctx.input(|i| i.viewport().close_requested()) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.keep_running() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        } else if self.place.as_ref().is_some_and(|p| !p.may_leave()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+    /// Closes the window, also while there is work.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        if let Some(place) = &self.place {
+            place.leave();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     pub fn draw(&mut self, ctx: &egui::Context) {
         self.handle_close(ctx);
@@ -1299,14 +1343,16 @@ impl Studio {
             if let Source::Hosted { port, ref token } = source {
                 self.media = Some(crate::media::Media::start(port, token.clone(), ctx.clone()));
             }
-            self.session = Some(Session::start(source, ctx.clone()));
+            self.session = Some(Session::start(source, self.place.clone(), ctx.clone()));
         }
         for i in 0..64 {
             let Some(s) = &self.session else { break };
             match s.incoming.try_recv() {
-                Ok(v) if v["type"] == "install_release" && self.native => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                Ok(v)
+                    if self.native
+                        && matches!(field(&v, "type"), "install_release" | "shown_elsewhere") =>
+                {
+                    self.quit(ctx);
                     return;
                 }
                 Ok(v) => self.accept(v),
@@ -1408,8 +1454,12 @@ impl Studio {
                         ui.spinner();
                         ui.heading("Opening project…");
                     } else {
+                        /// Widest line of the reason, so that it stays easy to read.
+                        const READABLE: f32 = 520.;
                         ui.heading("Couldn’t open project");
-                        ui.label(&self.error);
+                        ui.allocate_ui(Vec2::new(ui.available_width().min(READABLE), 0.), |ui| {
+                            ui.vertical_centered(|ui| ui.label(&self.error));
+                        });
                         if self.session.is_none()
                             && let Some((path, create)) = &self.room_source
                             && ui.button("Try again").clicked()
@@ -1604,6 +1654,8 @@ fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
     });
     assert!(studio.page == Page::Board);
     studio.runtime = json!({"jobs":[{"state":"running"}],"paused":false});
+    let place = OneWindow::of(std::path::Path::new("Room"));
+    studio.place = Some(place.clone());
     let ctx = egui::Context::default();
     let mut input = egui::RawInput::default();
     input
@@ -1612,12 +1664,23 @@ fn closing_a_busy_room_minimizes_but_explicit_quit_still_exits() {
         .unwrap()
         .events
         .push(egui::ViewportEvent::Close);
-    let result = ctx.run(input, |ctx| studio.handle_close(ctx));
+    let result = ctx.run(input.clone(), |ctx| studio.handle_close(ctx));
     let controls = &result.viewport_output[&egui::ViewportId::ROOT].commands;
     assert!(controls.contains(&egui::ViewportCommand::CancelClose));
     assert!(controls.contains(&egui::ViewportCommand::Minimized(true)));
+    assert!(!place.leaving(), "A second start brings it back");
     studio.quitting = true;
     assert!(!studio.keep_running());
+    assert!(place.promise(), "A second start is sent to this window");
+    let result = ctx.run(input.clone(), |ctx| studio.handle_close(ctx));
+    let controls = &result.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(controls.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!place.leaving());
+    studio.quit(&ctx);
+    let result = ctx.run(input, |ctx| studio.handle_close(ctx));
+    let controls = &result.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(!controls.contains(&egui::ViewportCommand::CancelClose));
+    assert!(place.leaving() && !place.promise());
     studio.quitting = false;
     studio.runtime["jobs"][0]["state"] = json!("queued");
     assert!(!studio.keep_running());

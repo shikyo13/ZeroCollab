@@ -188,8 +188,7 @@ impl Studio {
                 "Quit ZeroCollab"
             };
             if ui.button(label).clicked() {
-                self.quitting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                self.quit(ui.ctx());
                 ui.close();
             }
         });
