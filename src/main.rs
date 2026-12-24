@@ -33,12 +33,7 @@ fn source() -> Result<Source> {
             args.next().context("Provide a .zcwork file")?,
         ))),
         mode @ (None | Some("--personal")) => {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")))
-                .context("No local data folder")?;
-            let base = zerocollab::data_root(base);
+            let base = zerocollab::local_data()?;
             std::fs::create_dir_all(&base)?;
             if mode.is_some() {
                 return Ok(Source::Local(base.join("Workspace.zcwork")));

@@ -100,7 +100,7 @@ impl Tab {
             Self::Backups => "back up restore copy",
             Self::Connections => "workers invite computers",
             Self::Tools => "mcp linework local",
-            Self::General => "look theme motion alerts agents at once",
+            Self::General => "look theme motion alerts agents at once processor cpu limit",
             Self::Timeline => "events chart done",
         }
     }

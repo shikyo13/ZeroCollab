@@ -2,7 +2,7 @@
 use super::{
     super::{
         files::Access,
-        preferences::{Prefs, Set},
+        preferences::{Prefs, Processor, Set},
         rooms::Tab,
     },
     *,
@@ -20,7 +20,12 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
     let columns = ((width + GAP) / (PANEL + GAP)).floor().clamp(1., 3.);
     let w = (width - GAP * (columns - 1.)) / columns;
     let rows = (6. / columns).ceil();
-    let area = design::block(ui, rows * (TALL + GAP));
+    let panels = rows * (TALL + GAP);
+    let under = prefs.processor.as_ref().map_or(0., |_| under(width));
+    let area = design::block(ui, panels + under);
+    // Every key drawn moves egui's own place on, which would leave the page with
+    // empty room to scroll into. In here it moves nothing outside.
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
     let mut set = None;
     for (i, name) in [
         "Agents at once",
@@ -55,7 +60,66 @@ pub fn draw(ui: &mut Ui, prefs: &Prefs, free: bool, p: Paint) -> Option<Set> {
         };
         set = answer.or(set);
     }
+    if let Some(now) = &prefs.processor {
+        let r = rect(area.left(), area.top() + panels, width, under);
+        set = processor(ui, r, now, p, &c).or(set);
+    }
     set
+}
+/// Least width of the strip under the panels with its bar beside its keys.
+const WIDE: f32 = 640.;
+/// Height of that strip on a page of this width.
+fn under(width: f32) -> f32 {
+    if width >= WIDE { 134. } else { 232. }
+}
+/// The strip under the panels: keys and the share, a bar and what it means.
+fn processor(ui: &mut Ui, r: Rect, now: &Processor, p: Paint, c: &Palette) -> Option<Set> {
+    const KEYS: Vec2 = vec2(236., 58.);
+    const KEY: Vec2 = vec2(60., 50.);
+    const BAR: f32 = 28.;
+    let wide = r.width() >= WIDE;
+    let inner = design::captioned(ui, r, Processor::NAME, p);
+    let mut set = None;
+    let down = Rect::from_min_size(inner.min, KEY);
+    let up = down.translate(vec2(KEYS.x - KEY.x, 0.));
+    for (b, sign, name) in [
+        (down, "–", "Less processor for agents"),
+        (up, "+", "More processor for agents"),
+    ] {
+        let step = now.stepped(sign == "+");
+        ui.add_enabled_ui(step.is_some(), |ui| {
+            if pow_at(ui, b, name, sign, Pow::Plain, 30., c).clicked() {
+                set = step;
+            }
+        });
+    }
+    let middle = (down.right() + up.left()) / 2.;
+    let share = format!("{}%", now.share);
+    let font = lettering(38.);
+    design::center(ui.painter(), middle, down.center().y, share, font, c.words);
+
+    let rest = if wide {
+        inner.with_min_x(inner.left() + KEYS.x + 26.)
+    } else {
+        inner.with_min_y(inner.top() + KEYS.y + 10.)
+    };
+    let bar = rest.with_max_y(rest.top() + BAR);
+    let (level, res, picked) = now.slide(ui, bar);
+    let g = ui.painter();
+    g.rect_filled(bar, 0., c.balloon);
+    let step = bar.width() / f32::from(Processor::STEPS);
+    let filled = bar.with_max_x(bar.left() + level * step);
+    g.rect_filled(filled, 0., if res.hovered() { c.orange } else { c.yellow });
+    for i in 1..Processor::STEPS {
+        let x = bar.left() + f32::from(i) * step;
+        g.vline(x, bar.y_range(), (1.5, c.ink));
+    }
+    g.rect_stroke(bar, 0., (3., c.ink), StrokeKind::Inside);
+    focus(ui, &res, bar, c);
+    let words = rest.with_min_y(bar.bottom() + 9.);
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(words));
+    note(ui, &now.meaning(), p);
+    picked.or(set)
 }
 fn note(ui: &mut Ui, text: &str, p: Paint) {
     ui.add(egui::Label::new(egui::RichText::new(text).font(hand(16.)).color(p.quiet)).wrap());
