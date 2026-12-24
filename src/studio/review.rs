@@ -587,13 +587,15 @@ impl Studio {
         let shown = ui.scope_builder(
             egui::UiBuilder::new().max_rect(column.with_max_y(column.top() + most)),
             |ui| {
-                // The line above the keys is close below.
-                end_at_edge(ui);
                 ScrollArea::vertical()
                     .id_salt(("review", s.card.id()))
                     .max_height(most)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        // Ends at the line above the keys, not a little below.
+                        let margin = ui.visuals().clip_rect_margin;
+                        let clip = ui.clip_rect();
+                        ui.set_clip_rect(clip.with_max_y(clip.bottom() - margin));
                         match p.look.style {
                             Style::Comic => comic::review::text(ui, s, area.width(), p),
                             Style::Console => console::review::text(ui, s, p),
