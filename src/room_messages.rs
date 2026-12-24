@@ -256,7 +256,7 @@ pub(super) fn settle(db: &Connection, c: &V) -> Result<()> {
     db.execute(
         "UPDATE records SET state='cancelled',result=?1 WHERE state='open' AND id IN (
             SELECT m.record FROM between_teammates m JOIN work w ON w.id=m.task
-            WHERE w.status='done' OR EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=m.task))",
+            WHERE w.submitted IS NULL AND (w.status='done' OR EXISTS(SELECT 1 FROM deleted_cards d WHERE d.task=m.task)))",
         ["The user closed this before it was answered."],
     )?;
     leave_goal(db, c)?;

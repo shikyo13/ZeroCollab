@@ -390,6 +390,26 @@ fn a_stopped_teammate_keeps_the_message_and_goes_on_when_resumed() -> Result<()>
 }
 
 #[test]
+fn a_message_the_owner_paused_waits_for_the_owner() -> Result<()> {
+    let mut goal = Goal::start(MAIN)?;
+    let lead = goal.next()?.unwrap();
+    let (_, card) = goal.follow_up(&lead, "gemini", "Pick a journal")?;
+    goal.turn_of("gemini")?;
+    control(&mut goal.room, "pause_task", json!({"task_id":card}))?;
+    goal.on_board(&ONLY)?;
+    assert_eq!(goal.calls()?, [("stuck".into(), "Paused by user".into())]);
+    // It goes on with what the owner adds, and that makes no work of it.
+    let again = json!({"task_id":card,"text":"Leave out the first one","run":true});
+    control(&mut goal.room, "answer", again)?;
+    goal.calls_owner(&[])?;
+    let gemini = goal.turn_of("gemini")?;
+    assert!(text(&gemini, "prompt").contains("Leave out the first one"));
+    goal.answer(&gemini, "The second one")?;
+    goal.on_board(&ONLY)?;
+    goal.calls_owner(&[])
+}
+
+#[test]
 fn messages_go_on_after_a_pause_and_a_restart() -> Result<()> {
     let mut goal = Goal::start(MAIN)?;
     let lead = goal.next()?.unwrap();
@@ -556,13 +576,22 @@ fn a_message_to_nobody_on_the_team_is_refused() -> Result<()> {
 fn a_teammate_who_leaves_ends_the_messages_to_them() -> Result<()> {
     let mut goal = Goal::start(MAIN)?;
     let lead = goal.next()?.unwrap();
-    let (request, card) = goal.follow_up(&lead, "gemini", "Pick a journal")?;
-    goal.end(&lead, "continue")?;
+    // It is about another card, so only the message knows who waits for it.
+    let other = goal.card(json!({"title":"Old paper"}))?;
+    let about =
+        json!({"action":"create","task_id":other,"assigned_to":"gemini","text":"What was left?"});
+    let (request, card) = goal.ask(&lead, "room_followup", about)?;
+    let wait = json!({"action":"continue","wait_seconds":1800});
+    goal.tool(&lead, "room_turn", wait)?;
+    goal.reply(&lead)?;
     goal.owner(members::LEFT, "gemini")?;
     assert_eq!(goal.state_of(request)?, "cancelled");
     assert_eq!(goal.look(&card)["status"], "done");
-    goal.on_board(&[(MAIN, "open")])?;
-    let lead = goal.turn_of("codex")?;
+    goal.on_board(&[(MAIN, "open"), ("Old paper", "open")])?;
+    let lead = goal
+        .next()?
+        .context("The end of the message ends the wait")?;
+    assert_eq!(lead["provider"], "codex");
     assert!(text(&lead, "prompt").contains("was removed from the team before answering"));
     Ok(())
 }

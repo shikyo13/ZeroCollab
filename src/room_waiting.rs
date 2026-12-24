@@ -149,10 +149,11 @@ fn questions(db: &Connection) -> Result<Vec<V>> {
     });
     Ok(all)
 }
-/// What a teammate said last on a card, and who.
+/// What a teammate said last on a card, and who. A change of its column or its
+/// owner says nothing.
 pub(super) fn last_word(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
     let sql = "SELECT actor,body FROM history WHERE task=?1 AND kind IN ('update','question','blocker') AND actor NOT IN ('user','room')
-         AND instr(body,'blocked  ')!=1 AND instr(body,'open  ')!=1 ORDER BY id DESC LIMIT 1";
+         AND body!='released' AND instr(body,'open  ')!=1 AND instr(body,'working  ')!=1 AND instr(body,'blocked  ')!=1 ORDER BY id DESC LIMIT 1";
     let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
     Ok(db.query_row(sql, [card], row).optional()?)
 }
