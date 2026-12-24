@@ -454,6 +454,11 @@ impl Studio {
             text: text.trim().into(),
         };
         let words = result.unwrap_or(field(entry, "text"));
+        // Without a result it is the last that anybody wrote on the card.
+        let (writer, did) = match field(entry, "wrote") {
+            "" => (who.as_str(), ""),
+            other => (other, "wrote"),
+        };
         let also = field(entry, "also");
         let said = match voices(words) {
             _ if !asked.is_empty() => vec![say(field(entry, "asker"), "", &asked)],
@@ -464,7 +469,7 @@ impl Studio {
                 say(checker, "checked it", check),
             ],
             None if words.trim().is_empty() => Vec::new(),
-            None => vec![say(&who, "", words)],
+            None => vec![say(writer, did, words)],
         };
         let name = if who.is_empty() {
             "This card".to_owned()
@@ -476,7 +481,20 @@ impl Studio {
                 "{name} needs your answer to go on with what {} asked.",
                 sentence(field(entry, "asker"))
             ),
-            (Kind::Question, _) => format!("{name} asks you something and waits for your answer."),
+            (Kind::Question, _) => {
+                let asks = if said.is_empty() {
+                    "put this card on Blocked"
+                } else {
+                    "asks you something"
+                };
+                match field(entry, "goes_on") {
+                    "" => format!("{name} {asks} and waits for your answer."),
+                    owner => {
+                        let owner = sentence(owner);
+                        format!("{name} {asks}. {owner} goes on with your answer.")
+                    }
+                }
+            }
             (Kind::Stopped, _) => {
                 format!("{name} stopped. Let it go on, or write what to do differently.")
             }
@@ -522,6 +540,9 @@ impl Studio {
                 "This result is not the one that was handed in, so it cannot be approved.",
                 true,
             )),
+            _ if kind == Kind::Question && said.is_empty() => {
+                Some(("Nothing was written with it.", false))
+            }
             _ => None,
         };
         let waits = age(entry["at"].as_f64().unwrap_or_default());

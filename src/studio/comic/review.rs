@@ -150,7 +150,7 @@ pub fn text(ui: &mut Ui, s: &Sheet, width: f32, p: Paint) {
     );
     narrated(ui, &s.ask, &c);
     for (i, said) in s.said.iter().enumerate() {
-        speech(ui, said, staged && i == 0, since, p);
+        speech(ui, said, staged && i == 0 && said.who == s.who, since, p);
     }
     if let Some((words, bad)) = s.note {
         note(ui, words, bad, &c);
