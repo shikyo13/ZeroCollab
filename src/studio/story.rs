@@ -217,10 +217,43 @@ impl Story {
                 .map_or("", |card| field(&card.data, "title"));
             Event::read(row, task, title)
         }));
+        // What a card brings along is in the project's history too. The row that
+        // says more stays.
+        self.events.sort_unstable_by(|a, b| {
+            (b.id, &b.task, b.text.len()).cmp(&(a.id, &a.task, a.text.len()))
+        });
         self.events
-            .sort_unstable_by_key(|e| std::cmp::Reverse(e.id));
+            .dedup_by(|next, kept| next.id == kept.id && next.task == kept.task);
+        let mut again = (0..self.events.len())
+            .map(|i| self.told_elsewhere(i))
+            .collect::<Vec<_>>()
+            .into_iter();
+        self.events.retain(|_| !again.next().unwrap());
         self.events.truncate(KEPT);
         self.made_for = Some(key);
+    }
+
+    /// Whether another row tells the same step. The room writes a message down
+    /// for its card, for every request it makes or answers, and as the result of
+    /// the turn. A request is not on the board, so the row of the card stays, or
+    /// the oldest one. One step on several cards is told for each of them.
+    fn told_elsewhere(&self, row: usize) -> bool {
+        let event = &self.events[row];
+        if !event.title.is_empty() || event.text.is_empty() {
+            return false;
+        }
+        // A request is called by its kind and the beginning of its message.
+        let called = (event.beat == Beat::Start)
+            .then_some([" · ", " • "])
+            .and_then(|marks| marks.iter().find_map(|m| event.text.split_once(m)))
+            .map(|(_, message)| message.trim_end_matches('…'));
+        self.events.iter().enumerate().any(|(i, other)| {
+            let same = match called {
+                Some(message) => other.beat != Beat::Start && other.text.contains(message),
+                None => other.text == event.text && (i > row || !other.title.is_empty()),
+            };
+            same && other.who == event.who && (other.time - event.time).abs() < 1.
+        })
     }
 }
 
@@ -264,5 +297,106 @@ mod tests {
             read("submit", "## Result\n\n- **Two** passes\n```rust\n").says(),
             "Result Two passes"
         );
+    }
+
+    fn told(updates: V, history: V) -> Story {
+        let mut board = Board::default();
+        board
+            .reset(json!({
+                "stream_id":"s","project_id":"p","rev":1,"events":history,
+                "tasks":[{"id":"t","title":"Mend the fence","status":"open","updates":updates}]
+            }))
+            .unwrap();
+        let mut story = Story::default();
+        story.refresh(&board);
+        story
+    }
+
+    #[test]
+    fn an_event_of_a_card_and_of_the_project_is_told_once() {
+        let short = "The posts are in…";
+        let whole = "The posts are in and the boards are cut";
+        let card = |id: i64, text: &str| json!({"id":id,"task":"t","by":"opus","kind":"update","text":text,"time":5.});
+        let room = |id: i64, text: &str| json!({"id":id,"task":"t","actor":"opus","kind":"update","body":text,"created":5.});
+        let mut story = told(
+            json!([card(7, short), card(8, whole)]),
+            json!([room(8, short), room(7, whole)]),
+        );
+        let said = |story: &Story| -> Vec<_> {
+            story
+                .events
+                .iter()
+                .map(|e| (e.id, e.text.clone()))
+                .collect()
+        };
+        assert_eq!(said(&story), [(8, whole.into()), (7, whole.into())]);
+        assert!(story.events.iter().all(|e| e.title == "Mend the fence"));
+
+        // Two events of the same second and words, and one without a card.
+        story = told(
+            json!([card(3, whole), card(2, whole)]),
+            json!([{"id":4,"task":"","actor":"user","kind":"message","body":"Hello team","created":5.}]),
+        );
+        let ids: Vec<_> = story.events.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [4, 3, 2]);
+    }
+
+    #[test]
+    fn a_message_written_for_its_card_and_for_requests_is_told_once() {
+        let room = |id: i64, task: &str, kind: &str, text: &str, time: f64| json!({"id":id,"task":task,"actor":"opus","kind":kind,"body":text,"created":time});
+        let left = |rows: V| -> Vec<_> {
+            let story = told(json!([]), rows);
+            story.events.iter().map(|e| e.id).collect()
+        };
+        let thanks = "Thank you, it goes in";
+        assert_eq!(
+            left(json!([
+                // Said again later.
+                room(9, "r1", "followup", thanks, 65.),
+                // Without a card the oldest one stays.
+                room(8, "r2", "followup", "Please go on", 6.),
+                room(7, "r1", "followup", "Please go on", 6.),
+                // The result of the turn, two requests it answers, and its card.
+                room(5, "r1", "submit", thanks, 5.003),
+                room(4, "r2", "followup", thanks, 5.002),
+                room(3, "t", "followup", thanks, 5.001),
+                room(2, "r1", "followup", thanks, 5.),
+                // Other words of the same moment.
+                room(1, "r1", "submit", "Two points are open", 5.),
+            ])),
+            [9, 7, 3, 1]
+        );
+        // What a new request is called repeats its message.
+        assert_eq!(
+            left(json!([
+                room(6, "r2", "create", "@helper • Good morn", 9.),
+                room(5, "", "message", "@helper Good morning", 9.),
+                room(4, "t", "review", "Please look\nat the fence", 5.),
+                room(3, "r1", "create", "review · Please look\nat the f…", 5.),
+                // Nobody else says this, and a card of the board always stays.
+                room(2, "r3", "create", "Paint the gate", 5.),
+                room(1, "t", "create", "Please look", 5.),
+            ])),
+            [5, 4, 2, 1]
+        );
+        // One click that starts several cards again.
+        assert_eq!(
+            left(json!([
+                room(2, "t", "retry", "retry", 5.),
+                room(1, "t", "retry", "retry", 5.)
+            ])),
+            [2, 1]
+        );
+    }
+
+    #[test]
+    fn doubles_take_no_places() {
+        let rows = |who: &str, said: &str| -> V {
+            let row = |id: i64| json!({"id":id,"task":"t",who:"opus","kind":"update",said:format!("Step {id}")});
+            (1..=300).rev().map(row).collect()
+        };
+        let story = told(rows("by", "text"), rows("actor", "body"));
+        assert_eq!(story.events.len(), KEPT);
+        assert_eq!(story.events.last().unwrap().id, 301 - KEPT as i64);
     }
 }
