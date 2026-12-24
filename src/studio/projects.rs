@@ -400,7 +400,9 @@ impl Studio {
     }
     /// Creates a project, opens a folder as one, or brings one back.
     fn add_window(&mut self, ctx: &egui::Context, p: Paint) {
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        // The first Escape closes a list that is open in the form.
+        let list = egui::Popup::is_any_open(ctx);
+        let mut close = !list && ctx.input(|i| i.key_pressed(Key::Escape));
         let mut restore = None;
         design::dialog(ctx, p, "Add a project", DIALOG, |ui| {
             let room = (ctx.content_rect().height() - 170.).max(96.);

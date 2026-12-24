@@ -294,3 +294,38 @@ fn every_tile_shows_the_looks_of_its_own_project() {
     let usual = crew::Look::initial("gardener").kept();
     assert_eq!(shown, [json!([1, 4]), json!([2, 5]), usual]);
 }
+#[test]
+fn escape_closes_the_list_of_teams_before_the_form() {
+    let mut app = Studio::new(Source::Room {
+        path: Default::default(),
+        create: false,
+    });
+    app.source = None;
+    app.loading = false;
+    arrive(&mut app, "garden");
+    app.accept(json!({"type":"overview","data":{"projects":[]}}));
+    app.admin.value = json!({"presets":[{"id":"main","name":"Main team","agents":{}}]});
+    app.page = Page::Projects;
+    let mut desk = Desk::with(app);
+    let escape = |desk: &mut Desk| {
+        desk.time += 0.02;
+        let key = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        step(&desk.ctx, &mut desk.app, vec![key], desk.time);
+    };
+    desk.click("Add a project");
+    desk.app.admin.project_name = "Attic".into();
+    desk.click("Empty team");
+    assert!(desk.shows("Main team"));
+    escape(&mut desk);
+    assert!(!desk.shows("Main team") && desk.shows("Create project"));
+    assert_eq!(desk.app.admin.project_name, "Attic");
+    escape(&mut desk);
+    assert!(!desk.shows("Create project"));
+    assert!(desk.app.admin.project_name.is_empty());
+}
