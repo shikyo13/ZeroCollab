@@ -355,7 +355,7 @@ fn master_module(
     module(&g, r, p);
     screws(&g, r, p);
     let inner = r.shrink2(vec2(PAD, 14.));
-    let (name, count) = match (&home.waiting, home.reviews) {
+    let (name, count) = match (&home.waiting, home.waits) {
         (Some(_), 0..=1) => ("Needs you", String::new()),
         (Some(_), n) => ("Needs you", format!("1 of {n}")),
         (None, _) => ("Goal", String::new()),
@@ -398,12 +398,10 @@ fn master_module(
         home.run
     };
     let quick = home.waiting.as_ref().is_some_and(|w| w.quick);
-    let (first, act) = if quick {
-        ("Approve", Choice::Approve)
-    } else if home.waiting.is_some() {
-        ("Look closer", Choice::LookCloser)
-    } else {
-        (home.next, Choice::Next)
+    let (first, act) = match &home.waiting {
+        Some(w) if w.quick => ("Approve", Choice::Approve),
+        Some(w) => (w.kind.key(), Choice::LookCloser),
+        None => (home.next, Choice::Next),
     };
     let mut keys = vec![(first, true, act)];
     if quick {

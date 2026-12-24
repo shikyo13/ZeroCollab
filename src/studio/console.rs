@@ -14,6 +14,7 @@ pub mod history;
 pub mod home;
 pub mod live;
 pub mod projects;
+pub mod review;
 pub mod settings;
 pub mod sheet;
 pub mod task;

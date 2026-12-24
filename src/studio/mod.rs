@@ -35,6 +35,7 @@ mod projects_tests;
 mod prose;
 mod queue;
 mod resources;
+mod review;
 mod rooms;
 mod shell;
 mod stage;
@@ -86,6 +87,8 @@ pub enum Page {
     /// Home of the open project.
     Overview,
     Board,
+    /// Everything that waits for the owner.
+    Review,
     Live,
     Chat,
     Files,
@@ -181,6 +184,7 @@ pub struct Studio {
     hosted: bool,
     native: bool,
     desk: workbench::Desk,
+    reviews: review::Reviews,
     views: views::Views,
     page_turn: page_turn::PageTurn,
     cheer: cheer::Cheer,
@@ -287,6 +291,7 @@ impl Studio {
             hosted,
             native,
             desk: workbench::Desk::default(),
+            reviews: Default::default(),
             views: views::Views::default(),
             motion: board_motion::Motion::default(),
             page_turn: Default::default(),
@@ -573,7 +578,6 @@ impl Studio {
             self.tab = 6;
         }
         self.desk.delay = 0;
-        self.desk.review_tab = 0;
         self.selected = id.into();
         self.trail.clear();
         self.trail();
@@ -600,6 +604,7 @@ impl Studio {
         self.live = Live::default();
         self.team = V::Null;
         self.motion.undo = None;
+        self.reviews = Default::default();
         self.files = files::Files::default();
         self.resources = Default::default();
         self.tools = Default::default();
@@ -918,21 +923,17 @@ impl Studio {
                         self.scroll_to_end = true;
                     }
                     "steer_task" => self.note.clear(),
-                    "move_card" | "delete_card" => {
+                    "move_card" | "delete_card" | "decide" | "answer" => {
                         if let Some(u) = self.motion.undo.as_mut() {
                             u.confirmed = true;
-                            if let Some(c) = self.board.all.get(&u.task)
-                                && u.to == 4
-                            {
-                                self.cheer.say(if board_view::approves_on_move(c, u.to) {
-                                    "Approved!"
-                                } else {
-                                    "Done!"
-                                });
-                            }
+                            self.cheer.say(u.cheer);
                         }
+                        self.decided();
                     }
-                    "undo_move" => self.receipt = "Undone".into(),
+                    "undo_move" => {
+                        self.receipt = "Undone".into();
+                        self.taken_back();
+                    }
                     "skill" => self.desk.skill_source.clear(),
                     "lead" | "limits" if self.admin.direct => {}
                     "lead" => self.admin.lead_dirty = false,
@@ -971,6 +972,7 @@ impl Studio {
                 if self.motion.undo.as_ref().is_some_and(|u| !u.confirmed) {
                     self.motion.undo = None;
                 }
+                self.reviews.refused();
                 self.error = field(&v, "text").into();
             }
             "saved" => {
@@ -1021,7 +1023,12 @@ impl Studio {
                     }
                     "publish_file" | "approve" | "revise" if self.page == Page::Files => {
                         self.files.decision();
-                        if v["action"] == "revise" {
+                        // A change opened from the page of all that waits
+                        // leads back there, unless a branch comes next.
+                        let away = std::mem::take(&mut self.reviews.away);
+                        if v["action"] == "revise" && away {
+                            self.page = Page::Review;
+                        } else if v["action"] == "revise" {
                             self.admin.tab = 4;
                             self.page = Page::Rooms;
                         }
@@ -1100,6 +1107,7 @@ impl Studio {
             }
             "refused" => {
                 self.pending = false;
+                self.reviews.refused();
                 self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
                 self.refresh();
@@ -1107,6 +1115,7 @@ impl Studio {
             "offline" => {
                 self.connected = false;
                 self.pending = false;
+                self.reviews.refused();
                 self.projects.stay(self.clock);
                 self.error = field(&v, "text").to_owned();
                 self.loading = false;
@@ -1176,12 +1185,13 @@ impl Studio {
             Page::Projects => 0,
             Page::Overview => 1,
             Page::Board => 2,
-            Page::Chat => 3,
-            Page::Live => 4,
-            Page::Files => 5,
-            Page::Crew => 6,
-            Page::Rooms if self.showing(Page::Rooms, "History") => 7,
-            Page::Rooms => 8,
+            Page::Review => 3,
+            Page::Chat => 4,
+            Page::Live => 5,
+            Page::Files => 6,
+            Page::Crew => 7,
+            Page::Rooms if self.showing(Page::Rooms, "History") => 8,
+            Page::Rooms => 9,
         }
     }
     fn set_motion(&mut self, on: bool) {
@@ -1198,7 +1208,7 @@ impl Studio {
         match self.page {
             Page::Overview => self.native,
             Page::Board => self.board_shown(),
-            Page::Projects | Page::Crew | Page::Files => true,
+            Page::Projects | Page::Review | Page::Crew | Page::Files => true,
             Page::Rooms => self.hosted && self.native,
             Page::Chat => !self.show_history || self.hosted,
             Page::Live => {
@@ -1485,6 +1495,7 @@ impl Studio {
                     }
                     Page::Board if !self.selected.is_empty() => self.story(ui, p),
                     Page::Board => self.board_view(ui, p),
+                    Page::Review => self.review_page(ui, p),
                     Page::Live => self.live_view(ui, p),
                     Page::Chat if self.show_history && !self.hosted => self.journal_feed(ui, p),
                     Page::Chat => self.chat_view(ui, p),

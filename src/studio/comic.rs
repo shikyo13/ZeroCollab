@@ -16,6 +16,7 @@ pub mod history;
 pub mod home;
 pub mod live;
 pub mod projects;
+pub mod review;
 pub mod settings;
 pub mod task;
 pub mod team;
@@ -683,6 +684,7 @@ pub enum Pow {
     Orange,
     Red,
     Blue,
+    Green,
     Plain,
 }
 /// A lettered button that sits on a hard shadow: it lifts on hover and is
@@ -708,16 +710,33 @@ pub fn pow_at(
     size: f32,
     p: &Palette,
 ) -> Response {
+    let free = ui.is_enabled();
+    pow_face(ui, body, name, (kind, free), p, |g, body, ink| {
+        let words = g.layout_job(lettered(text, size, ink, 0.05));
+        g.galley(body.center() - words.size() / 2., words, ink);
+    })
+}
+/// The button with `face` drawn on it, and whether it can be pressed.
+fn pow_face(
+    ui: &Ui,
+    body: Rect,
+    name: &str,
+    (kind, enabled): (Pow, bool),
+    p: &Palette,
+    face: impl FnOnce(&Painter, Rect, C),
+) -> Response {
+    /// How much darker green is under white lettering.
+    const DEEPER: f32 = 0.2;
     let (fill, ink) = match kind {
         Pow::Yellow => (p.yellow, p.ink),
         Pow::Orange => (p.orange, p.ink),
         Pow::Red => (p.red, C::WHITE),
         Pow::Blue => (p.blue, C::WHITE),
+        Pow::Green => (p.green.lerp_to_gamma(p.ink, DEEPER), C::WHITE),
         Pow::Plain => (p.balloon, p.words),
     };
     let place = (body.left().round() as i32, body.top().round() as i32);
     let res = design::hit(ui, body, name, (name, place));
-    let enabled = ui.is_enabled();
     let (lift, drop) = if !enabled {
         (0., HARD_SHADOW)
     } else if res.is_pointer_button_down_on() {
@@ -740,8 +759,7 @@ pub fn pow_at(
         Stroke::new(LINE_INK, p.ink),
         StrokeKind::Inside,
     );
-    let words = g.layout_job(lettered(text, size, ink, 0.05));
-    g.galley(body.center() - words.size() / 2., words, ink);
+    face(&g, body, ink);
     res
 }
 

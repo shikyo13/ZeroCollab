@@ -58,18 +58,22 @@ const MOST: f32 = 760.;
 const LEAST: f32 = 300.;
 const PAD: Vec2 = vec2(19., 11.);
 
-pub fn post(ui: &mut Ui, m: &Post, p: Paint) -> Option<Tap> {
-    let c = Palette::new(p.look);
-    let room = ui.available_width() - 14.;
-    let most = (room - SPEAKER - 30.).min(MOST) - PAD.x * 2.;
-    let face = Face {
+/// How the words in a balloon are set.
+pub fn face(c: &Palette) -> Face {
+    Face {
         body: hand(16.5),
         bold: bold(16.5),
         code: FontId::monospace(13.5),
         ink: c.words,
         shade: alpha(c.words, 22),
-    };
-    let words = ui.painter().layout_job(prose::layout(m.text, &face, most));
+    }
+}
+pub fn post(ui: &mut Ui, m: &Post, p: Paint) -> Option<Tap> {
+    let c = Palette::new(p.look);
+    let room = ui.available_width() - 14.;
+    let most = (room - SPEAKER - 30.).min(MOST) - PAD.x * 2.;
+    let words = prose::layout(m.text, &face(&c), most);
+    let words = ui.painter().layout_job(words);
     let width = words.size().x.max(LEAST.min(most)) + PAD.x * 2.;
     let top = ui.cursor().min + vec2(0., 5.);
     let left = if m.mine {

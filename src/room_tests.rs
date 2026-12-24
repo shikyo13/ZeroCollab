@@ -10,6 +10,8 @@ mod leaving;
 mod keeping_teams;
 #[path = "room_start_tests.rs"]
 mod starting;
+#[path = "room_waiting_tests.rs"]
+mod waiting;
 
 // Test workers issue the same tools as signed-in providers. Keep the assertion
 // boundary at the scheduler so a reply alone can never supply an operation.
@@ -57,6 +59,21 @@ pub(crate) fn with_studio(root: PathBuf) -> Result<Room> {
     room.select_project("home")?;
     seat_everyone(&room)?;
     Ok(room)
+}
+/// A room with a card on which an agent asked the owner something. The agent is
+/// a local model behind a port that nobody serves, so no program starts for it.
+pub(crate) fn with_question(root: PathBuf, title: &str, question: &str) -> Result<()> {
+    let mut room = with_studio(root)?;
+    let mut c = config(&room.data.db)?;
+    c["agents"]["helper"] =
+        json!({"engine":"local","model":"none","port":1,"paused":false,"role":""});
+    save(&room.data.db, &c)?;
+    let card = json!({"action":"create","owner":"helper","title":title});
+    let id = send(&mut room, card)?;
+    let db = &room.data.db;
+    db.execute("UPDATE work SET status='blocked' WHERE id=?1", [&id])?;
+    activity(db, &id, "helper", "question", question)?;
+    Ok(())
 }
 pub(super) fn home() -> (tempfile::TempDir, Room) {
     let t = temporary_room().unwrap();
@@ -840,7 +857,7 @@ fn questions_preserve_turns_and_never_stand_in_for_assignments() {
                         assert_eq!(v["data"]["tasks"].as_array().unwrap().len(), tasks)
                     }
                     "runtime_state" => {
-                        assert_eq!(v["data"]["approvals"].as_array().unwrap().len(), approvals);
+                        assert_eq!(v["data"]["waiting"].as_array().unwrap().len(), approvals);
                         assert_eq!(v["data"]["jobs"].as_array().unwrap().len(), jobs);
                     }
                     "management" => {

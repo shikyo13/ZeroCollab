@@ -1,7 +1,17 @@
 use super::{projects::Entry, *};
 use egui::vec2;
 impl Studio {
+    /// Opens a card where the owner can act on it: on the page of all that
+    /// waits, or on the board.
     pub(super) fn open_task(&mut self, key: &str, tab: usize) {
+        if self.asks(key) {
+            self.open_review(key);
+        } else {
+            self.show_task(key, tab);
+        }
+    }
+    /// Opens a card on the board.
+    pub(super) fn show_task(&mut self, key: &str, tab: usize) {
         self.select(key);
         if self.selected == key {
             self.tab = tab;
@@ -37,9 +47,10 @@ impl Studio {
         entries.push((Page::Rooms, if native { "Settings" } else { "Rooms" }));
         entries
     }
-    /// History and Settings are both sections of the project page.
+    /// History and Settings are both sections of the project page, and what
+    /// waits for the owner is work from the board.
     pub(super) fn showing(&self, page: Page, name: &str) -> bool {
-        self.page == page
+        (self.page == page || page == Page::Board && self.page == Page::Review)
             && (!self.native
                 || page != Page::Rooms
                 || (name == "History") == rooms::Tab::PAST.iter().any(|t| *t as u8 == self.admin.tab))
@@ -67,11 +78,9 @@ impl Studio {
             self.select("");
         }
     }
-    pub(super) fn first_review(&self) -> Option<String> {
-        projects::first_review(&self.runtime).map(str::to_owned)
-    }
-    pub(super) fn review_count(&self) -> usize {
-        projects::review_count(&self.runtime)
+    /// How many cards wait for the owner.
+    pub(super) fn waiting_count(&self) -> usize {
+        projects::waiting(&self.runtime).len()
     }
     /// Where the logo leads, in words.
     pub(super) fn logo_name(&self) -> &'static str {

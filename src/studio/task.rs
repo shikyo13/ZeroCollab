@@ -90,16 +90,12 @@ impl Studio {
             Place::Beside
         })
     }
-    /// The board stays in view while a task is open, except in a review or
-    /// when its activity was asked for.
+    /// The board stays in view while a task is open, unless its activity was
+    /// asked for. Only the team in one window decides on a page of its own.
     pub(super) fn board_shown(&self) -> bool {
+        let open = self.board.all.get(&self.selected);
         self.selected.is_empty()
-            || self.tab == 4
-                && self
-                    .board
-                    .all
-                    .get(&self.selected)
-                    .is_some_and(|c| c.lane != 3)
+            || self.tab == 4 && open.is_some_and(|c| self.native || c.lane != 3)
     }
     fn summary<'a>(&'a self, c: &'a Card) -> Summary<'a> {
         let t = &c.data;
@@ -312,8 +308,19 @@ impl Studio {
             return;
         }
         let team = c.lane == 1 && c.owner() == "team" && (!self.hosted || self.native);
-        if c.lane != 4 && !team {
-            self.task_note(ui, p, c, place);
+        let waits = self.asks(c.id());
+        if waits {
+            let label = if c.lane == 3 {
+                "Look closer"
+            } else {
+                "Answer"
+            };
+            if main(ui, p, label, true) {
+                self.open_review(c.id());
+            }
+        }
+        if c.lane != 4 && !team && !(waits && c.lane == 3) {
+            self.task_note(ui, p, c);
             if self.hosted && c.owner() != "team" && c.lane != 3 {
                 self.start_keys(ui, p, c);
             }
@@ -424,11 +431,11 @@ impl Studio {
     }
 
     /// The note field, and everything that is sent with a note.
-    fn task_note(&mut self, ui: &mut Ui, p: Paint, c: &Card, place: Place) {
+    fn task_note(&mut self, ui: &mut Ui, p: Paint, c: &Card) {
         let t = &c.data;
         let reviewing = (!self.hosted || self.native) && c.lane == 3;
         if reviewing {
-            self.evidence_line(ui, p, c, place);
+            self.evidence_line(ui, p, c);
         }
         let digest = if reviewing { field(t, "submitted") } else { "" };
         if self.note.is_empty() && self.review_digest != digest {
@@ -466,11 +473,8 @@ impl Studio {
         });
         ui.spacing_mut().interact_size.y = height;
     }
-    fn evidence_line(&self, ui: &mut Ui, p: Paint, c: &Card, place: Place) {
+    fn evidence_line(&self, ui: &mut Ui, p: Paint, c: &Card) {
         let t = &c.data;
-        if self.beside_review(c, place) && t["evidence"].is_string() {
-            return;
-        }
         subhead(ui, "Submitted evidence");
         if let Some(body) = t["evidence"].as_str() {
             if !items(&self.inspected, "turns").is_empty() {
@@ -486,10 +490,6 @@ impl Studio {
                 "The original evidence is missing or changed. Review is unavailable.",
             );
         }
-    }
-    /// The submission, its brief and its history fill the page next to this.
-    fn beside_review(&self, c: &Card, place: Place) -> bool {
-        self.native && c.lane == 3 && c.owner() != "team" && place != Place::Alone
     }
     fn note_keys(&mut self, ui: &mut Ui, p: Paint, c: &Card, active: bool) {
         let t = &c.data;
@@ -738,15 +738,14 @@ impl Studio {
     /// The brief, what it touches and waits for, and what happened so far.
     fn task_facts(&mut self, ui: &mut Ui, p: Paint, c: &Card, place: Place) {
         let t = &c.data;
-        let review = self.beside_review(c, place);
         let brief = field(t, "details");
-        if !review && !brief.is_empty() {
+        if !brief.is_empty() {
             subhead(ui, "Brief");
             ui.label(brief);
         }
         // The summary says it already, unless something newer took its place.
         let said = place == Place::Below && field(&t["job"], "draft").is_empty();
-        if !review && !said && !field(t, "next_action").is_empty() {
+        if !said && !field(t, "next_action").is_empty() {
             subhead(ui, "Next action");
             ui.label(field(t, "next_action"));
         }
@@ -784,9 +783,7 @@ impl Studio {
         if self.native && !team {
             self.exception(ui, p, c.id());
         }
-        if !review {
-            self.task_history(ui, p, c, place);
-        }
+        self.task_history(ui, p, c, place);
     }
     fn task_history(&self, ui: &mut Ui, p: Paint, c: &Card, place: Place) {
         let events = if self.hosted {

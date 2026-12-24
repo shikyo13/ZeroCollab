@@ -70,12 +70,16 @@ pub struct Placed {
     pub alpha: f32,
 }
 
-/// A card move the owner can take back for a few seconds once the room has
-/// confirmed it.
+/// A move or a decision the owner can take back for a few seconds once the room
+/// has confirmed it.
 pub struct MoveUndo {
     pub task: String,
-    pub title: String,
-    pub to: usize,
+    /// What was done, in a sentence.
+    pub done: String,
+    /// The owner's words that went with it.
+    pub words: String,
+    /// Said across the page once it is confirmed.
+    pub cheer: &'static str,
     pub confirmed: bool,
     pub shown: Option<f64>,
 }

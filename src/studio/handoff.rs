@@ -110,10 +110,6 @@ impl Studio {
             .id_salt(("story", c.id()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.native && c.lane == 3 {
-                    self.review_work(ui, p, &c);
-                    return;
-                }
                 ui.add_space(10.);
                 super::design::boxed(p, 20).show(ui, |ui| {
                     ui.set_width(ui.available_width());

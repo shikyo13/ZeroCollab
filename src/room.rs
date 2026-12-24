@@ -49,6 +49,8 @@ mod scheduler;
 mod sessions;
 #[path = "room_start.rs"]
 pub(crate) mod start;
+#[path = "room_waiting.rs"]
+pub(crate) mod waiting;
 #[cfg(test)]
 #[path = "room_tests.rs"]
 pub(crate) mod tests;
@@ -547,12 +549,12 @@ impl Room {
         let b = &cmd["body"];
         // Projects and presets are kept in the catalogue, whatever the open
         // project's team has written meanwhile, and a look changes nothing
-        // about its work.
+        // about its work. A decision and an answer check their own card.
         let append = action == "message"
             || action == "control"
                 && (op.starts_with("project_")
                     || op.starts_with("preset_")
-                    || op == "look"
+                    || matches!(op, "look" | "decide" | "answer")
                     || op == "goal" && b["action"] == "steer");
         if action != "pause" {
             ensure!(
@@ -598,7 +600,9 @@ impl Room {
                 "Project folder changed"
             );
         }
-        let folder = if cmd["next_action_state"] == "ready" {
+        let folder = if cmd["next_action_state"] == "ready"
+            || action == "control" && matches!(op, "decide" | "answer")
+        {
             self.repository()?
         } else {
             String::new()
@@ -657,6 +661,10 @@ impl Room {
                     presets::apply(&tx, &mut c, preset, &leaving)?;
                 } else if op == "run" {
                     start::check(start::team(&c["agents"]))?;
+                } else if op == "decide" {
+                    waiting::decide(&tx, &mut c, b, &folder)?;
+                } else if op == "answer" {
+                    waiting::answer(&tx, &mut c, b, &folder)?;
                 } else {
                     ops::control(&tx, &mut c, op, text(cmd, "agent"), b)?;
                 }
@@ -755,7 +763,7 @@ fn starts_team(cmd: &V) -> bool {
     match text(cmd, "action") {
         "control" => {
             cmd["op"] == "run"
-                || (matches!(text(cmd, "op"), "goal" | "retry" | "team_draft") && cmd["body"]["run"] == true)
+                || (matches!(text(cmd, "op"), "goal" | "retry" | "team_draft" | "answer") && cmd["body"]["run"] == true)
         }
         "create" | "update" | "message" => cmd["run"] == true,
         _ => false,

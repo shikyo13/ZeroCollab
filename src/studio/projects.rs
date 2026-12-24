@@ -32,18 +32,16 @@ pub const ADD: &str = "Create or open a project";
 pub fn running(runtime: &V) -> bool {
     runtime["paused"] != true && runtime["link"]["connected"] == true
 }
-/// The finished task that waits for the owner's decision next.
-pub fn first_review(runtime: &V) -> Option<&str> {
-    items(runtime, "approvals").iter().find_map(V::as_str)
-}
-pub fn review_count(runtime: &V) -> usize {
-    items(runtime, "approvals").len()
+/// What waits for the owner, the next first: questions, then finished work. The
+/// room keeps this list, and everything that calls the owner reads it here.
+pub fn waiting(runtime: &V) -> &[V] {
+    items(runtime, "waiting")
 }
 /// Work that stopped and goes on only once the owner has looked at it.
-pub fn stuck(runtime: &V) -> Option<&V> {
+pub fn stuck(runtime: &V) -> impl Iterator<Item = &V> {
     items(runtime, "jobs")
         .iter()
-        .find(|j| !matches!(field(j, "state"), "queued" | "running"))
+        .filter(|j| !matches!(field(j, "state"), "queued" | "running"))
 }
 
 /// An agent at work, and what on.
@@ -97,14 +95,26 @@ pub struct Need {
 }
 impl Need {
     fn read(runtime: &V) -> Option<Self> {
-        let blocked = stuck(runtime).map(|job| format!("Needs attention: {}", field(job, "title")));
-        let (words, about) = match (review_count(runtime), blocked) {
-            (0, None) => return None,
-            (0, Some(about)) => ("Needs attention".into(), about),
-            (1, _) => ("1 to review".into(), "Finished work waits for you".into()),
-            (n, _) => (
+        let of = |kind: &str| waiting(runtime).iter().filter(|w| w["kind"] == kind).count();
+        let (words, about) = match (of("question"), of("review")) {
+            (0, 0) => {
+                let job = stuck(runtime).next()?;
+                let about = format!("Needs attention: {}", field(job, "title"));
+                ("Needs attention".into(), about)
+            }
+            (0, 1) => ("1 to review".into(), "Finished work waits for you".into()),
+            (0, n) => (
                 format!("{n} to review"),
                 format!("{n} finished tasks wait for you"),
+            ),
+            (1, 0) => ("1 question".into(), "An agent waits for your answer".into()),
+            (n, 0) => (
+                format!("{n} questions"),
+                format!("{n} questions wait for your answer"),
+            ),
+            (asked, done) => (
+                format!("{} for you", asked + done),
+                format!("Waiting for you: {asked} to answer, {done} to review"),
             ),
         };
         Some(Self { words, about })
@@ -301,7 +311,7 @@ impl Studio {
             Entry::Member(name) => self.open_team(&name),
             Entry::Decision => match self.waiting() {
                 Some(w) => self.look_closer(&w),
-                None if stuck(&self.runtime).is_some() => self.open_queue(),
+                None if stuck(&self.runtime).next().is_some() => self.open_queue(),
                 None => {}
             },
         }

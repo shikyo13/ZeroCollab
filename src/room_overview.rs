@@ -11,7 +11,7 @@ pub(super) fn turn<'a>(jobs: &'a [V], who: &str) -> Option<&'a V> {
 
 /// The condition for work `w` that is on the board: neither put away nor a
 /// question from the chat. An older project may lack one of these lists.
-fn on_board(db: &Connection) -> Result<String> {
+pub(super) fn on_board(db: &Connection) -> Result<String> {
     let mut sql = String::from("1");
     for list in ["chat_dispatch", "deleted_cards", "archived_cards"] {
         let known: bool = db.query_row(
@@ -24,18 +24,6 @@ fn on_board(db: &Connection) -> Result<String> {
         }
     }
     Ok(sql)
-}
-
-/// Finished work that waits for the owner's decision, the next one first.
-pub(super) fn approvals(db: &Connection) -> Result<Vec<V>> {
-    let sql = format!(
-        "SELECT w.id FROM work w WHERE {} AND w.status='review' AND w.approved IS NULL
-         ORDER BY w.priority,w.changed DESC",
-        on_board(db)?
-    );
-    let mut q = db.prepare_cached(&sql)?;
-    let ids = q.query_map([], |r| Ok(V::String(r.get(0)?)))?;
-    Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The part of a project's running state that its tile needs.
@@ -58,7 +46,7 @@ fn facts(db: &Connection) -> Result<V> {
     )?;
     Ok(
         json!({"paused":paused(db)?,"members":team.len(),"looks":c["looks"],"runs":runs,"jobs":jobs,
-        "approvals":approvals(db)?,"done":done,"total":total}),
+        "waiting":waiting::list(db)?,"done":done,"total":total}),
     )
 }
 

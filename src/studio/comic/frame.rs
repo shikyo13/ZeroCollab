@@ -147,7 +147,9 @@ impl Studio {
         let top = self.comic_project(ui, r, c, size);
         let foot = self.comic_foot(ui, r, c, size);
         let entries = self.destinations().len().max(1) as f32;
-        let waiting = (size == Room::Wide).then(|| self.waiting()).flatten();
+        // The page of all that waits shows the same with more room.
+        let shown = size == Room::Wide && self.page != Page::Review;
+        let waiting = shown.then(|| self.waiting()).flatten();
         let room = foot - top;
         let card = waiting.filter(|_| room - DECISION >= ROW_LEAST * entries);
         let taken = if card.is_some() { DECISION } else { 0. };
@@ -288,7 +290,7 @@ impl Studio {
                 center(g, at.x, row.bottom() - 11., name, plain(12.), ink);
             }
             let lamp = match name {
-                "Board" if self.review_count() > 0 => Some((c.red, true)),
+                "Board" if self.waiting_count() > 0 => Some((c.red, true)),
                 "Live" if running => Some((c.green, false)),
                 _ => None,
             };
@@ -316,7 +318,7 @@ impl Studio {
         let title = g.layout_job(lettered("Needs you:", 25., c.yellow, 0.03));
         let at = pos2(inner.left() + title.size().x / 2., inner.top() + 13.);
         effect(g, at, "Needs you:", 25., c.yellow, HEADING_TILT, c);
-        let count = self.review_count();
+        let count = self.waiting_count();
         if count > 1 {
             let words = format!("1 of {count}");
             design::right(g, inner.right(), at.y, words, plain(13.), c.chrome_quiet);
@@ -324,7 +326,7 @@ impl Studio {
         let from = if w.who.is_empty() {
             "Ready for you".to_owned()
         } else {
-            format!("{} finished", dashboard::sentence(&w.who))
+            format!("{} {}", dashboard::sentence(&w.who), w.kind.did())
         };
         let y = inner.top() + 42.;
         label(g, inner.left(), y, from, plain(13.5), c.chrome_quiet);
@@ -343,7 +345,7 @@ impl Studio {
             inner.width() - 2.,
             DECISION_KEY,
         );
-        let closer = format!("Look closer at {}", w.title);
+        let closer = format!("{}: {}", w.kind.key(), w.title);
         let mut open = false;
         if w.quick {
             let approve = format!("Approve {}", w.title);
@@ -357,7 +359,7 @@ impl Studio {
             };
             open = ghost(ui, quiet, &closer, &face, c).clicked();
         } else {
-            open |= pow_at(ui, bright, &closer, "Look closer", Pow::Yellow, 21., c).clicked();
+            open |= pow_at(ui, bright, &closer, w.kind.key(), Pow::Yellow, 21., c).clicked();
         }
         if open {
             self.look_closer(w);
@@ -454,15 +456,15 @@ impl Studio {
                 }
                 self.comic_team(ui, None, status, paused, c);
                 if size == Room::Medium {
-                    if let Some(id) = self.first_review() {
-                        let words = format!("Review  {}", self.review_count());
+                    if self.waiting_count() > 0 {
+                        let words = format!("Review  {}", self.waiting_count());
                         let face = Ghost {
                             words: &words,
                             symbol: "",
                             lamp: Some(c.red),
                         };
                         if ghost_key(ui, &words, &face, c).clicked() {
-                            self.open_task(&id, 4);
+                            self.open_reviews();
                         }
                     }
                     if ui.available_width() > 300. {

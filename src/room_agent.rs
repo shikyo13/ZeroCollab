@@ -593,7 +593,7 @@ fn invoke(
                         &c,
                         &child,
                         who,
-                        ("answer", "Assigned request"),
+                        ("answer", waiting::REQUEST),
                         0,
                         &json!({"record":id,"channel":channel,"scope_warning":providers::scope_warning(body)}),
                     )?;

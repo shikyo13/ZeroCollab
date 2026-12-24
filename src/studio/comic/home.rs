@@ -303,8 +303,8 @@ fn figures(home: &Home) -> (String, &'static str, String) {
             "on it now".into()
         };
         (home.working.to_string(), "Working", more)
-    } else if home.reviews > 0 {
-        (home.reviews.to_string(), "Finished", "to look over".into())
+    } else if home.waits > 0 {
+        (home.waits.to_string(), "Waiting", "for you".into())
     } else if home.queued > 0 {
         (home.queued.to_string(), "Queued", home.state.to_lowercase())
     } else {
@@ -454,7 +454,7 @@ fn news(ui: &mut Ui, home: &Home, events: &[Event], c: &Palette, p: Paint) -> Op
     ui.spacing_mut().item_spacing.y = 0.;
     let mut choice = None;
     if let Some(w) = &home.waiting {
-        choice = needs_you(ui, w, home.reviews, c);
+        choice = needs_you(ui, w, home.waits, c);
     }
     if !home.crew.is_empty() {
         let picked = news_panel(ui, "The crew right now", c, false, |ui| {
@@ -484,9 +484,9 @@ fn news(ui: &mut Ui, home: &Home, events: &[Event], c: &Palette, p: Paint) -> Op
     }
     choice
 }
-fn needs_you(ui: &mut Ui, w: &Waiting, reviews: usize, c: &Palette) -> Option<Choice> {
-    let heading = if reviews > 1 {
-        format!("Needs you!  1 of {reviews}")
+fn needs_you(ui: &mut Ui, w: &Waiting, waits: usize, c: &Palette) -> Option<Choice> {
+    let heading = if waits > 1 {
+        format!("Needs you!  1 of {waits}")
     } else {
         "Needs you!".into()
     };
@@ -512,7 +512,8 @@ fn needs_you(ui: &mut Ui, w: &Waiting, reviews: usize, c: &Palette) -> Option<Ch
             if w.quick && pow(ui, "Approve", Pow::Yellow, 19., c).clicked() {
                 choice = Some(Choice::Approve);
             }
-            if pow(ui, "Look closer", Pow::Plain, 16., c).clicked() {
+            let main = if w.quick { Pow::Plain } else { Pow::Yellow };
+            if pow(ui, w.kind.key(), main, 16., c).clicked() {
                 choice = Some(Choice::LookCloser);
             }
         });

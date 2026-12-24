@@ -193,7 +193,7 @@ fn arrive(app: &mut Studio, id: &str) {
         ("settings", json!({"project_id":id,"project_name":id})),
         (
             "runtime_state",
-            json!({"project_id":id,"paused":true,"agents":{"opus":{}},"approvals":["t"]}),
+            json!({"project_id":id,"paused":true,"agents":{"opus":{}},"waiting":[{"id":"t","kind":"review","by":"opus"}]}),
         ),
     ] {
         app.accept(json!({"type":kind,"data":data}));
@@ -224,8 +224,8 @@ fn a_tile_opens_the_agent_or_the_decision_that_was_pressed() {
     desk.app.open_project("garden", Entry::Decision);
     arrive(&mut desk.app, "garden");
     desk.frame();
-    assert!(desk.app.page == Page::Board);
-    assert_eq!(desk.app.selected, "t");
+    assert!(desk.app.page == Page::Review);
+    assert!(desk.shows("Approve"));
 
     // An error of another project's team does not hold it up.
     desk.app.open_project("attic", Entry::Home);

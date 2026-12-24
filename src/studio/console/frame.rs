@@ -342,7 +342,7 @@ impl Studio {
             let n = self.board.lane(i).len().to_string();
             lit(&g, pos2(end, at.y), Align2::LEFT_CENTER, &n, 10.8, AMBER);
         }
-        let n = self.review_count();
+        let n = self.waiting_count();
         let y = inner.bottom() - 11.;
         let blink = n > 0 && self.blinking(ui);
         let c = if n > 0 { ORANGE } else { GREEN };
@@ -360,10 +360,10 @@ impl Studio {
             design::caption(12.5),
             p.quiet,
         );
-        if let Some(id) = self.first_review() {
+        if n > 0 {
             let key = rect(inner.right() - 92., y - 15., 92., 28.);
             if action(ui, key, "Review", "", p, true) {
-                self.open_task(&id, 4);
+                self.open_reviews();
             }
         }
     }
@@ -429,7 +429,7 @@ impl Studio {
             if !on && name == "Live" && !items(&self.runtime, "runs").is_empty() {
                 lamp(&g, corner, 3., AMBER, true);
             }
-            if !on && name == "Board" && self.review_count() > 0 {
+            if !on && name == "Board" && self.waiting_count() > 0 {
                 lamp(&g, corner, 3., ORANGE, !self.blinking(ui));
             }
             if res.clicked() {
