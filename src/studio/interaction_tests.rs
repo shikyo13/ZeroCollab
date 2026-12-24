@@ -155,12 +155,16 @@ fn open_room(
         create: false,
     });
     until(ctx, &mut app, time, "the first sync", |app| {
-        app.connected
-            && !app.channel.is_empty()
-            && app.settings["project_id"] == app.board.project
-            && !app.board.project.is_empty()
+        app.connected && !app.channel.is_empty() && !app.board.project.is_empty() && complete(app)
     });
     app
+}
+/// Whether everything the room sends about the open project has arrived. It
+/// comes in several parts, and a slow machine draws in between.
+fn complete(app: &Studio) -> bool {
+    let project = app.board.project.as_str();
+    let parts = [&app.settings, &app.runtime, &app.admin.value["audit"]];
+    parts.iter().all(|part| part["project_id"] == project)
 }
 /// Lets the window run until `reached`.
 fn until(
@@ -313,14 +317,10 @@ fn a_saved_team_starts_a_new_project() {
     });
     assert!(app.admin.preset.is_empty());
     press(&ctx, &mut app, "Open Next", &mut t);
-    let opened = |app: &Studio| {
-        app.available()
-            && app.board.project != first
-            && app.runtime["project_id"] == app.board.project
-    };
+    let opened = |app: &Studio| app.available() && app.board.project != first && complete(app);
     until(&ctx, &mut app, &mut t, "new project", opened);
 
-    let complete = |app: &Studio| {
+    let whole_team = |app: &Studio| {
         let team = &app.runtime["agents"];
         assert_eq!(app.roster(), ["codex", "gemini", "opus"]);
         assert_eq!(team["codex"]["model"], "gpt-5.5");
@@ -332,7 +332,7 @@ fn a_saved_team_starts_a_new_project() {
         assert_eq!(looks.map(|(name, _)| (name, app.crew.look(name))), looks);
         assert_eq!(app.kept_teams()[0]["name"], "Claude team");
     };
-    complete(&app);
+    whole_team(&app);
     // Another look, chosen here, stays in this project.
     app.dress("opus", look(1, 1));
     until(&ctx, &mut app, &mut t, "look", |app| {
@@ -342,7 +342,7 @@ fn a_saved_team_starts_a_new_project() {
     until(&ctx, &mut app, &mut t, "look", |app| {
         app.available() && app.crew.look("opus") == look(0, 9)
     });
-    complete(&reopen(&ctx, app, path, &mut t));
+    whole_team(&reopen(&ctx, app, path, &mut t));
 }
 
 /// The confirmation names who leaves, and only then does the team change.
@@ -369,18 +369,12 @@ fn a_preset_replaces_the_team_of_a_project() {
     assert!(app.runtime["agents"].get("neu").is_some());
     press(&ctx, &mut app, "Use here: Everyone", &mut t);
     // The key waits until the room has said what is open for neu.
-    let deadline = Instant::now() + PATIENCE;
-    while app.runtime["agents"].get("neu").is_some() {
-        assert!(Instant::now() < deadline, "neu stayed: {}", app.error);
-        if app.available() {
-            press(&ctx, &mut app, "Use this team", &mut t);
-        }
-        t += 0.02;
-        step(&ctx, &mut app, vec![], t);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until(&ctx, &mut app, &mut t, "open work", |app| {
+        app.available() && app.presets.answered()
+    });
+    press(&ctx, &mut app, "Use this team", &mut t);
     until(&ctx, &mut app, &mut t, "end of the dialog", |app| {
-        app.available() && !app.presets.shown()
+        app.available() && !app.presets.shown() && app.runtime["agents"].get("neu").is_none()
     });
     assert_eq!(app.roster(), ["codex", "gemini", "opus"]);
 }
