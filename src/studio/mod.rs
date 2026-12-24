@@ -1544,19 +1544,7 @@ impl Studio {
                 self.zoom = None;
             }
         }
-        if let Some(focus) = ctx.memory(|m| m.focused())
-            && let Some(response) = ctx.read_response(focus)
-            && response.has_focus()
-            && response.interact_rect.is_positive()
-        {
-            let g = ctx.layer_painter(response.layer_id);
-            g.rect_stroke(
-                response.interact_rect.expand(2.),
-                5.,
-                (2., p.focus),
-                egui::StrokeKind::Outside,
-            );
-        }
+        looks::show_focus(ctx, p);
         if self.hosted && self.connected && self.busy() != self.busy_report {
             let busy = self.busy();
             if self.send(json!({"action":"composing","busy":busy})) {
